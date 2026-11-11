@@ -193,11 +193,11 @@ futures              = "0.3.34"
 futures-concurrency  = "7.7.1"
 futures-time         = "3.1.0"
 hex-literal          = "1.1.0"
-hopr-api             = "6.3.0"
-hopr-chain-connector = "0.36.1"
-hopr-network-graph   = "0.13.0"
+hopr-api             = { git = "https://github.com/hoprnet/hopr-api", rev = "80c77599cfb49c7929e69e6bf004237bf0d067b9" }
+hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", rev = "d3ea4d8c78c50c432f479b5d4bc62e6d5999b2de" }
+hopr-network-graph   = { git = "https://github.com/hoprnet/hopr-impls", rev = "d3ea4d8c78c50c432f479b5d4bc62e6d5999b2de" }
 hopr-strategy        = { path = "." }
-hopr-utils           = { package = "hopr-utilities", version = "0.22.0", default-features = false }
+hopr-utils           = { package = "hopr-utilities", git = "https://github.com/hoprnet/hopr-utilities", rev = "21c5cc4363243ab9ea32dd44e39bb82a8438ac8b", default-features = false }
 humantime-serde      = "1.1.1"
 insta                = "1.49.0"
 lazy_static          = "1.5.1"
