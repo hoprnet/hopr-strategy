@@ -2076,6 +2076,11 @@ async fn test_node() -> anyhow::Result<Arc<ChainNodeOf>> {
             XDaiBalance::new_base(1),
             HoprBalance::new_base(1000),
         )
+        // The Safe the node identity names, which a funding reads the balance of.
+        .with_balances([(
+            hopr_api::node::NodeOnchainIdentity::default().safe_address,
+            HoprBalance::new_base(1000),
+        )])
         .build_dynamic_client(Address::from(SAFE));
     let connector = create_test_blokli_connector(&me, sim, Address::from(SAFE)).await?;
     Ok(Arc::new(ChainNode(Arc::new(connector))))
@@ -3110,6 +3115,25 @@ async fn a_funding_sends_a_shield_again_only_on_its_first_attempt() -> anyhow::R
     // The next funding is a first attempt again.
     harness.pool.fund(ten()).await?;
     assert_eq!(harness.adapter.resends.lock().last(), Some(&ShieldResend::AfterGrace));
+    Ok(())
+}
+
+/// A refill the Safe cannot pay sends nothing: the shield would revert on chain, and the refill
+/// would repeat it on every retry. The refusal is told apart from a failed funding, so that the
+/// strategy keeps the refill owed without reporting an error.
+#[test_log::test(tokio::test)]
+async fn funding_is_not_sent_when_the_safe_cannot_pay_it() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let error = harness
+        .pool
+        .fund(HoprBalance::new_base(1_000_000))
+        .await
+        .expect_err("the Safe holds far less than a million wxHOPR");
+    assert!(error.is_safe_balance_too_low(), "{error}");
+    assert!(harness.adapter.funded.lock().is_empty(), "nothing was sent");
+
+    harness.pool.fund(ten()).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 1, "a Safe that can pay funds");
     Ok(())
 }
 

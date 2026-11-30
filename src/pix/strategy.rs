@@ -1704,6 +1704,16 @@ where
     );
     match pool.fund(policy.top_up).await.map_err(Into::<StrategyError>::into) {
         Ok(()) => refill_owed.store(false, Ordering::Relaxed),
+        Err(error) if error.is_safe_balance_too_low() => {
+            // Nothing was sent. The refill stays owed and is retried on the timer.
+            refill_owed.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                top_up = %policy.top_up,
+                retry_in = ?REFILL_RETRY_PERIOD,
+                "skipping the deposit pool refill: the Safe cannot cover it"
+            );
+        }
         Err(error) => {
             refill_owed.store(true, Ordering::Relaxed);
             tracing::error!(

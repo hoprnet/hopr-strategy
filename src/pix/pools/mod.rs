@@ -59,3 +59,14 @@ pub(crate) fn error_is_reconciliation_pending(error: &anyhow::Error) -> bool {
     let _ = error;
     false
 }
+
+/// Asks a bundled pool whether a failed funding was refused up front because the Safe cannot pay
+/// it. Called from [`StrategyError::is_safe_balance_too_low`](crate::errors::StrategyError::is_safe_balance_too_low).
+pub(crate) fn error_is_safe_balance_too_low(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "strategy-pix-curvy")]
+    if let Some(curvy) = error.downcast_ref::<curvy::CurvyDepositPoolError>() {
+        return curvy.is_safe_balance_too_low();
+    }
+    let _ = error;
+    false
+}
