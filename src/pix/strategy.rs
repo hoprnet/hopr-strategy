@@ -1704,6 +1704,16 @@ where
     );
     match pool.fund(policy.top_up).await.map_err(Into::<StrategyError>::into) {
         Ok(()) => refill_owed.store(false, Ordering::Relaxed),
+        Err(error) if error.is_safe_balance_too_low() => {
+            // Nothing was sent. The refill stays owed and is retried on the timer.
+            refill_owed.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                top_up = %policy.top_up,
+                retry_in = ?REFILL_RETRY_PERIOD,
+                "skipping the deposit pool refill: the Safe cannot cover it"
+            );
+        }
         Err(error) => {
             refill_owed.store(true, Ordering::Relaxed);
             tracing::error!(
@@ -5884,6 +5894,8 @@ mod tests {
         fund_attempts: Arc<std::sync::atomic::AtomicUsize>,
         /// What the pool answers to `accepts_funding`.
         accepts_funding: bool,
+        /// When set, a refused `fund` fails as a Curvy pool whose Safe cannot cover the top-up.
+        safe_balance_low: bool,
     }
 
     #[async_trait::async_trait]
@@ -5906,6 +5918,15 @@ mod tests {
         async fn fund(&self, amount: HoprBalance) -> std::result::Result<(), StrategyError> {
             self.fund_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.refuse_funding.load(std::sync::atomic::Ordering::SeqCst) {
+                #[cfg(feature = "strategy-pix-curvy")]
+                if self.safe_balance_low {
+                    return Err(StrategyError::other(
+                        crate::pix::pools::curvy::CurvyDepositPoolError::SafeBalanceTooLow {
+                            safe_balance: HoprBalance::zero(),
+                            requested: amount,
+                        },
+                    ));
+                }
                 return Err(StrategyError::CriteriaNotSatisfied);
             }
             if let Some(hold) = &self.hold {
@@ -5982,6 +6003,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let cfg = PixStrategyConfig {
             funding,
@@ -6026,6 +6048,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let cfg = PixStrategyConfig {
             funding: Some(crate::pix::strategy::PixFundingPolicy {
@@ -6087,6 +6110,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let cfg = PixStrategyConfig {
             funding: Some(crate::pix::strategy::PixFundingPolicy {
@@ -6132,6 +6156,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
         let amount = HoprBalance::new_base(1);
@@ -6175,6 +6200,7 @@ mod tests {
                 refuse_funding: Default::default(),
                 fund_attempts: Default::default(),
                 accepts_funding,
+                safe_balance_low: false,
             });
 
             let result = PixStrategy::new(funding_cfg())
@@ -6206,6 +6232,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let cfg = PixStrategyConfig {
             funding: Some(crate::pix::strategy::PixFundingPolicy {
@@ -6323,6 +6350,7 @@ mod tests {
             refuse_funding: Arc::clone(&refuse_funding),
             fund_attempts: Arc::clone(&fund_attempts),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, Arc::new(SilentEvents), cfg, *BOB, None);
         let run = tokio::spawn(async move {
@@ -6353,6 +6381,35 @@ mod tests {
         tokio::time::sleep(3 * super::REFILL_RETRY_PERIOD).await;
         assert_eq!(probe.attempts(), 2, "nothing is retried once the refill succeeded");
         probe.run.abort();
+        Ok(())
+    }
+
+    /// A Safe too low to cover the top-up is not a failed funding: the refill stays owed, nothing
+    /// is recorded and the timer retries it.
+    #[cfg(feature = "strategy-pix-curvy")]
+    #[test_log::test(tokio::test)]
+    async fn a_safe_too_low_for_the_refill_keeps_it_owed() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pool = FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: None,
+            refuse_funding: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            fund_attempts: Arc::clone(&attempts),
+            accepts_funding: true,
+            safe_balance_low: true,
+        };
+        let policy = funding_cfg().funding.expect("funding policy");
+        let owed = std::sync::atomic::AtomicBool::new(false);
+
+        super::fund_below_floor::<_, _>(&pool, &policy, &owed).await;
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(owed.load(std::sync::atomic::Ordering::SeqCst), "the refill stays owed");
+        assert!(funded.lock().is_empty(), "nothing was funded");
         Ok(())
     }
 
@@ -6400,6 +6457,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
         let id = pix_id(1);
@@ -6436,6 +6494,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), lazy_funding_cfg(), *BOB, None);
 
@@ -6484,6 +6543,7 @@ mod tests {
                 refuse_funding: Default::default(),
                 fund_attempts: Default::default(),
                 accepts_funding: true,
+                safe_balance_low: false,
             });
             let cfg = PixStrategyConfig {
                 funding: Some(crate::pix::strategy::PixFundingPolicy {
@@ -6536,6 +6596,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), funding_cfg(), *BOB, None);
         let gate = Arc::clone(&strategy.funding_gate);
@@ -6566,6 +6627,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), funding_cfg(), *BOB, None);
 
@@ -6599,6 +6661,7 @@ mod tests {
             refuse_funding: Default::default(),
             fund_attempts: Default::default(),
             accepts_funding: true,
+            safe_balance_low: false,
         });
         let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
         let gate = Arc::clone(&strategy.funding_gate);

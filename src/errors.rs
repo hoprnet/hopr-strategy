@@ -104,6 +104,17 @@ impl StrategyError {
         }
     }
 
+    /// Whether a funding was refused before anything was sent because the Safe cannot pay it.
+    ///
+    /// The funding did not fail and the refill stays owed.
+    pub(crate) fn is_safe_balance_too_low(&self) -> bool {
+        match self {
+            #[cfg(feature = "strategy-pix")]
+            Self::Other(error) => crate::pix::pools::error_is_safe_balance_too_low(error),
+            _ => false,
+        }
+    }
+
     /// Whether a failed deposit only waits for an earlier pool operation to be reconciled.
     ///
     /// Nothing about the deposit itself failed: the pool refused to start another aggregation

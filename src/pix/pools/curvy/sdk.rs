@@ -468,6 +468,12 @@ pub trait CurvySdkAdapter: Send + Sync + 'static {
         resend: ShieldResend,
     ) -> Result<(), Self::Error>;
 
+    /// Whether a shield is journalled as in flight, so that the next [`fund`](Self::fund) resumes it
+    /// with its own amount instead of sending a new one. The Safe may already have paid for it.
+    async fn shield_in_flight(&self) -> bool {
+        false
+    }
+
     /// What one allocation can draw on from the pool's funding notes, as the pool's own ledger
     /// has them, net of allocations.
     ///
@@ -3661,6 +3667,11 @@ where
         self.shield(balance_u128(gross)?, &recovery_address.to_string(), resend)
             .await
             .map(|_| ())
+    }
+
+    async fn shield_in_flight(&self) -> bool {
+        let state = self.state.lock();
+        state.direct_shield_in_flight.is_some() || state.shield_in_flight.is_some()
     }
 
     async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {

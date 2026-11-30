@@ -128,7 +128,7 @@ pub use detect::RsCoreCurvyNoteDetector;
 use futures::future::BoxFuture;
 use hopr_api::{
     chain::{
-        BatchOutcomes, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
+        BatchOutcomes, ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
         SubmissionFailure,
     },
     node::{HasChainApi, PixAddressId, PixDepositData},
@@ -138,7 +138,7 @@ use hopr_api::{
             BjjKeypair, BjjPublicKey, Bn254Keypair, CURVY_SCAN_PUBLIC_KEY_SIZE, CurvyScanPublicKey, CurvyScanSecret,
             Keypair,
         },
-        primitive::prelude::{Address, HoprBalance, IntoEndian, U256},
+        primitive::prelude::{Address, HoprBalance, IntoEndian, U256, WxHOPR},
     },
 };
 pub use lifecycle::{BlokliIndex, CurvyIndexSource, PendingNotesPage};
@@ -687,6 +687,11 @@ pub enum CurvyDepositPoolError {
          state_path for a new deployment"
     )]
     ReconciliationPending,
+    #[error("the Safe holds {safe_balance}, less than the {requested} the pool refill asks for")]
+    SafeBalanceTooLow {
+        safe_balance: HoprBalance,
+        requested: HoprBalance,
+    },
     #[error("Curvy indexer query failed: {0}")]
     Indexer(String),
     #[error("timed out waiting for a Curvy deposit to be committed")]
@@ -720,7 +725,9 @@ impl CurvyDepositPoolError {
             },
             // A batch item rejected for naming another allocation never joined `allocate`, and a
             // funding transfer with no amount is refused before the adapter is touched.
-            Self::MismatchedDepositData { .. } | Self::FundingTransferNeedsAmount => true,
+            Self::MismatchedDepositData { .. } | Self::FundingTransferNeedsAmount | Self::SafeBalanceTooLow { .. } => {
+                true
+            }
             // Everything else is ambiguous: `Adapter` usually wraps a submitted aggregation whose
             // outcome was lost, and the rest leave the allocation in a state a later retry can
             // still spend.
@@ -734,6 +741,12 @@ impl CurvyDepositPoolError {
             | Self::ScanIdentity(_)
             | Self::UnsupportedPoolTransfer => false,
         }
+    }
+
+    /// Whether this error is the refill refused up front because the Safe cannot pay it: nothing
+    /// was sent, so it is not a failed funding, and the refill stays owed until the Safe holds enough.
+    pub(crate) fn is_safe_balance_too_low(&self) -> bool {
+        matches!(self, Self::SafeBalanceTooLow { .. })
     }
 
     /// Whether this error only means an earlier Curvy operation still has to be reconciled.
@@ -1883,6 +1896,26 @@ where
     async fn fund(&self, amount: HoprBalance) -> Result<(), Self::Error> {
         self.ensure_reconciled().await?;
         let safe_address = self.node.identity().safe_address;
+        // A shield the Safe cannot pay reverts on chain, and the refill would repeat it on every
+        // retry. Nothing is sent when the Safe is short. A channel open can still spend the Safe
+        // between this read and the send, so this narrows the window rather than closing it.
+        //
+        // A journalled shield in flight is resumed with its own amount, and the Safe may already
+        // have paid for it, so a short Safe says nothing about it: no check then.
+        if !self.adapter.shield_in_flight().await {
+            let safe_balance = self
+                .node
+                .chain_api()
+                .balance::<WxHOPR, _>(safe_address)
+                .await
+                .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))?;
+            if safe_balance < amount {
+                return Err(StrategyError::other(CurvyDepositPoolError::SafeBalanceTooLow {
+                    safe_balance,
+                    requested: amount,
+                }));
+            }
+        }
         // Only the first attempt may send a shield again whose grace is over. A retry comes after a
         // sleep and the reads that precede the shield, and could cross the grace on the way: it
         // only looks, so that one funding never pays twice for a shield whose first copy may
