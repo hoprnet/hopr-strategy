@@ -1940,6 +1940,8 @@ struct RecordingAdapter {
     withdraw_attempts: parking_lot::Mutex<usize>,
     consistent: parking_lot::Mutex<bool>,
     resets: parking_lot::Mutex<usize>,
+    /// Whether a shield is journalled as in flight, which a funding resumes.
+    shield_in_flight: parking_lot::Mutex<bool>,
 }
 
 impl RecordingAdapter {
@@ -1990,6 +1992,10 @@ impl CurvySdkAdapter for RecordingAdapter {
         }
         *self.available.lock() += gross;
         Ok(())
+    }
+
+    async fn shield_in_flight(&self) -> bool {
+        *self.shield_in_flight.lock()
     }
 
     async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {
@@ -3134,6 +3140,18 @@ async fn funding_is_not_sent_when_the_safe_cannot_pay_it() -> anyhow::Result<()>
 
     harness.pool.fund(ten()).await?;
     assert_eq!(harness.adapter.funded.lock().len(), 1, "a Safe that can pay funds");
+    Ok(())
+}
+
+/// A journalled shield in flight may already have been paid by the Safe, so a Safe below the
+/// requested amount does not stop it from being resumed.
+#[test_log::test(tokio::test)]
+async fn a_journalled_shield_is_resumed_when_the_safe_is_below_the_amount() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    *adapter.shield_in_flight.lock() = true;
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    harness.pool.fund(HoprBalance::new_base(1_000_000)).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 1, "the resume reached the adapter");
     Ok(())
 }
 

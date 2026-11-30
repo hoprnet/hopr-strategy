@@ -1899,17 +1899,22 @@ where
         // A shield the Safe cannot pay reverts on chain, and the refill would repeat it on every
         // retry. Nothing is sent when the Safe is short. A channel open can still spend the Safe
         // between this read and the send, so this narrows the window rather than closing it.
-        let safe_balance = self
-            .node
-            .chain_api()
-            .balance::<WxHOPR, _>(safe_address)
-            .await
-            .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))?;
-        if safe_balance < amount {
-            return Err(StrategyError::other(CurvyDepositPoolError::SafeBalanceTooLow {
-                safe_balance,
-                requested: amount,
-            }));
+        //
+        // A journalled shield in flight is resumed with its own amount, and the Safe may already
+        // have paid for it, so a short Safe says nothing about it: no check then.
+        if !self.adapter.shield_in_flight().await {
+            let safe_balance = self
+                .node
+                .chain_api()
+                .balance::<WxHOPR, _>(safe_address)
+                .await
+                .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))?;
+            if safe_balance < amount {
+                return Err(StrategyError::other(CurvyDepositPoolError::SafeBalanceTooLow {
+                    safe_balance,
+                    requested: amount,
+                }));
+            }
         }
         // Only the first attempt may send a shield again whose grace is over. A retry comes after a
         // sleep and the reads that precede the shield, and could cross the grace on the way: it
