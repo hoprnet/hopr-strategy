@@ -39,7 +39,10 @@ pub(crate) fn error_moved_no_funds(error: &anyhow::Error) -> bool {
     }
     #[cfg(feature = "strategy-pix-test")]
     if let Some(plain) = error.downcast_ref::<plain::PlainDepositError>() {
-        return matches!(plain, plain::PlainDepositError::Unaffordable { after_attempt: false });
+        return matches!(
+            plain,
+            plain::PlainDepositError::Unaffordable { after_attempt: false } | plain::PlainDepositError::NotSent(_)
+        );
     }
     let _ = error;
     false

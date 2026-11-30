@@ -3354,6 +3354,8 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
             RsSdkCurvyAdapterError::AfterSubmission {
                 source: anyhow::anyhow!("boom"),
                 out_of_funding: false,
+                settled: Vec::new(),
+                unsubmitted: Vec::new(),
             }
             .into(),
         ),
@@ -3444,6 +3446,8 @@ fn only_fund_free_failures_release_the_spend_budget() {
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
             out_of_funding: true,
+            settled: Vec::new(),
+            unsubmitted: Vec::new(),
         }
         .into(),
     )
@@ -3490,6 +3494,31 @@ fn a_tagged_drain_is_still_out_of_funding() {
     )));
     let error: StrategyError = super::CurvyDepositPoolError::Adapter(not_drained.into()).into();
     assert!(!super::is_out_of_funding(&error));
+}
+
+/// A partly settled batch: the journal's split decides each item, and an item it does not place,
+/// such as one an in-flight aggregation carries, stays ambiguous.
+#[test]
+fn a_partly_settled_batch_is_told_apart_per_item() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
+            out_of_funding: true,
+            settled: vec![landed],
+            unsubmitted: vec![unpaid],
+        }
+        .into(),
+    )
+    .into();
+
+    assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
+    let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
+    assert!(unpaid.moved_no_funds(), "{unpaid}");
+    let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(!in_flight.moved_no_funds(), "{in_flight}");
 }
 
 /// Exhaustion is a narrower signal than "fund-free": a consumer must not read a fee-key
