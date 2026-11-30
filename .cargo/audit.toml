@@ -17,6 +17,7 @@ ignore = [
   "RUSTSEC-2026-0441", # `pin-utils` unmaintained; wasmtimer 0.4.3 -> alloy-transport/alloy-provider/alloy-contract -> alloy. wasm32-only (`cargo tree -i pin-utils` is empty for native targets) and wasmtimer 0.4.3 is its latest release. Needs wasmtimer to drop it, or alloy to drop wasmtimer.
   "RUSTSEC-2026-0542", # `humantime` unmaintained; humantime-serde 1.1.1 (its latest release) -> hopr-strategy, for the config durations. Needs a different duration (de)serializer.
   "RUSTSEC-2026-0543", # `chrono` unmaintained; used directly by blokli-client, hopr-api, hopr-types and serde_with. Needs those upstreams to move off it.
+  "RUSTSEC-2026-0620", # `curve25519-dalek` 4.1.3 and 5.0.0 AVX-512 scalar multiplication bug, fixed in >=5.1.0; both copies come in via hopr-types 5.0.0 (through blokli-client 0.38.1) and hopr-types 6.0.1, with ed25519-dalek 3.0.0. Needs hopr-types and ed25519-dalek to move to curve25519-dalek >=5.1.0.
 ]
 informational_warnings = ["unmaintained"]
 severity_threshold = "low"
