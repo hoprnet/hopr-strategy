@@ -1585,6 +1585,13 @@ where
             )
             .await;
             abandon_deposits::<D, K>(given_up, &in_flight_destinations, &spend_ledger);
+            // Released before the refill, which can take minutes: a guard or reservation held
+            // through it would refuse a new deposit for nothing.
+            let now = std::time::Instant::now();
+            let (failed, expired): (Vec<_>, Vec<_>) = failed
+                .into_iter()
+                .partition(|((.., spend), _)| now < spend.at + requeue_window);
+            abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
             // A closed signal is a dropped strategy or an ended run, which is stopping as well.
             let stopped = *stop.borrow() || stop.has_changed().is_err();
             // Refill now, not at the next deposit's flush, which would wait out the shield and the commitment.
@@ -6524,9 +6531,13 @@ mod tests {
             stop,
             failed,
         ));
-        while pool.deposits.lock().is_empty() {
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
         if shutdown {
             stop_tx.send_replace(true);
         } else {
@@ -6729,9 +6740,13 @@ mod tests {
             stop,
             failed,
         ));
-        while pool.deposits.lock().is_empty() {
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
         *pool.deposit_failure.lock() = None;
         tokio::time::timeout(StdDuration::from_secs(600), requeue).await??;
 
@@ -6855,7 +6870,10 @@ mod tests {
         in_flight.run_pending_tasks();
         assert_eq!(in_flight.entry_count(), 0, "the destination is freed");
         assert!(
-            ledger.lock().spent(window, std::time::Instant::now()).is_zero(),
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
+                .is_zero(),
             "the spend is handed back"
         );
         Ok(())
@@ -6923,13 +6941,21 @@ mod tests {
             stop,
             failed,
         ));
-        while pool.deposits.lock().is_empty() {
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
         hold.notify_one();
-        while pool.deposits.lock().len() < 2 {
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().len() < 2 {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second retry never reached the pool");
 
         in_flight.run_pending_tasks();
         assert!(!in_flight.contains_key(&Address::from([0x42u8; 20])));
@@ -7110,6 +7136,55 @@ mod tests {
 
         assert!(strategy.deposit_buffer.is_empty(), "shutdown flushed the buffer");
         assert!(funded.lock().is_empty(), "and funded nothing");
+        Ok(())
+    }
+
+    /// With requeueing off, a fund-free failure frees its destination and spend before the tail
+    /// refill, which can take minutes, not after it.
+    #[test_log::test(tokio::test)]
+    async fn a_failure_with_requeueing_off_is_released_before_the_tail_refill() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let refill = Arc::new(tokio::sync::Notify::new());
+        let deposit = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&refill)), Some(Arc::clone(&deposit)));
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        // The head funding is refused, so only the tail refill reaches `fund` and waits on `refill`.
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cfg = PixStrategyConfig {
+            deposit_requeue_window: StdDuration::ZERO,
+            ..funding_cfg()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        strategy.in_flight_destinations.insert(*BOB, ());
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.detach_flush_deposits();
+        settle(|| !pool.deposits.lock().is_empty()).await;
+        pool.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        deposit.notify_one();
+        settle(|| pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 2).await;
+
+        strategy.in_flight_destinations.run_pending_tasks();
+        assert!(
+            !strategy.in_flight_destinations.contains_key(&*BOB),
+            "the destination is freed while the refill is on the chain"
+        );
+        assert!(
+            strategy
+                .spend_ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
+                .is_zero(),
+            "and so is the spend"
+        );
+        refill.notify_one();
         Ok(())
     }
 
