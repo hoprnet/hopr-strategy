@@ -3441,14 +3441,13 @@ where
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let mut receipts = Vec::new();
         {
+            let token = self.token().await.map_err(before_submission)?;
             // A relayed aggregation carries a gas-reimbursement note for the relayer's operator;
             // a self-submitted one pays its own gas and carries none.
             let relay_fee = match (self.config.submission, self.relay.as_ref()) {
-                (CurvySubmission::Relayer, Some(relay)) => {
-                    Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?)
-                        .await
-                        .map_err(before_submission)?
-                }
+                (CurvySubmission::Relayer, Some(relay)) => Self::relay_fee_recipient(relay, endpoints.chain_id, token)
+                    .await
+                    .map_err(before_submission)?,
                 (CurvySubmission::Relayer, None) => {
                     return Err(RsSdkCurvyAdapterError::InvalidValue(
                         "relayed submission was selected but the pool was built without a relayer".to_owned(),
@@ -3476,7 +3475,7 @@ where
             // `NoFunding` — so an exhausted pool would not be recognised as one.
             let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
             let minimum = client
-                .pix_minimum_input(&Fr::from(self.token().await?), total, relayer_amount)
+                .pix_minimum_input(&Fr::from(token), total, relayer_amount)
                 .await?;
             let mut candidates = self
                 .state
