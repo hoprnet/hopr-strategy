@@ -4271,15 +4271,15 @@ mod tests {
                     };
                     return Some((200, relayer::http_tests::paymaster_body(price)));
                 }
-                assert!(path.starts_with("/networks"), "{path}");
+                assert_eq!(path, "/networks/100");
                 Some((
                     200,
-                    serde_json::json!({"data":[{
+                    serde_json::json!({"data":{
                         "slug":"gnosis","chainId":"100","currencies":[
                             {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
                             {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
                              "vaultTokenId":"2","nativeCurrency":false}
-                        ]}],"error":null}),
+                        ]},"error":null}),
                 ))
             }
         })
@@ -4331,15 +4331,15 @@ mod tests {
         let server = relayer::http_tests::Server::new(|path, body| {
             Some(if path.starts_with("/relay/paymaster") {
                 (200, relayer::http_tests::paymaster_body("118"))
-            } else if path == "/networks" {
+            } else if path == "/networks/100" {
                 (
                     200,
-                    serde_json::json!({"data":[{
+                    serde_json::json!({"data":{
                         "slug":"gnosis","chainId":"100","currencies":[
                             {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
                             {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
                              "vaultTokenId":"4","nativeCurrency":false}
-                        ]}],"error":null}),
+                        ]},"error":null}),
                 )
             } else if path == "/protocol" {
                 (200, serde_json::json!({"data":{"feeCollector":null}}))

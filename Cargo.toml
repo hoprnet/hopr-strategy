@@ -134,6 +134,7 @@ curvy-core = { workspace = true, optional = true }
 curvy-sdk = { workspace = true, optional = true }
 curvy-types = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, default-features = false, features = [
+  "gzip",
   "json",
   "rustls",
 ] }

@@ -254,7 +254,7 @@ impl PaymasterInfo {
     }
 }
 
-/// A currency of a network as `GET /networks` lists it, reduced to what pricing a fee note needs.
+/// A currency of a network as the gateway serves it, reduced to what pricing a fee note needs.
 #[derive(Clone, Debug, Deserialize)]
 pub struct NetworkCurrency {
     pub symbol: String,
@@ -268,7 +268,7 @@ pub struct NetworkCurrency {
     pub native_currency: bool,
 }
 
-/// A network as `GET /networks` lists it.
+/// A network as the gateway's `GET /networks/{chainId}` serves it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct NetworkInfo {
     pub slug: String,
@@ -277,28 +277,32 @@ pub struct NetworkInfo {
     pub currencies: Vec<NetworkCurrency>,
 }
 
-/// The gateway's `{data, error}` envelope around the network list.
+/// The gateway's `{data, error}` envelope around one network.
 #[derive(Deserialize)]
-struct NetworksEnvelope {
-    data: Option<Vec<NetworkInfo>>,
+struct NetworkEnvelope {
+    data: Option<NetworkInfo>,
     error: Option<serde_json::Value>,
 }
 
-impl NetworksEnvelope {
+impl NetworkEnvelope {
+    /// The enveloped network, which must be the one of `chain_id`. A missing or mismatched
+    /// network is a [`RelayError::Transport`].
     fn into_network(self, chain_id: u64) -> Result<NetworkInfo, RelayError> {
-        let networks = self.data.ok_or_else(|| {
+        let network = self.data.ok_or_else(|| {
             RelayError::Transport(format!(
-                "the gateway published no networks: {}",
+                "the gateway published no network for chain id {chain_id}: {}",
                 self.error
                     .map(|error| error.to_string())
                     .unwrap_or_else(|| "no error given".to_owned())
             ))
         })?;
-        let wanted = chain_id.to_string();
-        networks
-            .into_iter()
-            .find(|network| network.chain_id == wanted)
-            .ok_or_else(|| RelayError::Rejected(format!("the gateway lists no network with chain id {chain_id}")))
+        if network.chain_id != chain_id.to_string() {
+            return Err(RelayError::Transport(format!(
+                "asked the gateway for chain id {chain_id} and was served the network of chain id {}",
+                network.chain_id
+            )));
+        }
+        Ok(network)
     }
 }
 
@@ -570,6 +574,25 @@ impl RelayError {
     }
 }
 
+/// `error`'s message followed by the message of each of its sources, joined by `: `.
+///
+/// reqwest's own message names only the failing step ("error sending request", "error decoding
+/// response body"); the reset, refusal, timeout or truncation behind it is in the sources. A
+/// source that is empty or that the text already ends with is left out.
+fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !message.ends_with(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 impl From<RelayError> for StrategyError {
     fn from(error: RelayError) -> Self {
         StrategyError::other(error)
@@ -658,7 +681,7 @@ impl RelayClient {
             .header(reqwest::header::PRAGMA, "no-cache")
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -805,22 +828,33 @@ impl RelayClient {
             .timeout(self.request_timeout)
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         Self::decode::<ProtocolEnvelope>(response).await?.into_info()
     }
 
     /// The network `chain_id` as the gateway describes it: its currencies with the USD prices
     /// the relayer converts gas into a fee-note amount with.
+    ///
+    /// Reads `GET /networks/{chain_id}`. A `404` is a [`RelayError::Rejected`] that names the
+    /// chain id and quotes the gateway's message.
     pub async fn network(&self, chain_id: u64) -> Result<NetworkInfo, RelayError> {
-        let url = self.endpoint("/networks")?;
+        let url = self.endpoint(&format!("/networks/{chain_id}"))?;
         let response = self
             .http
             .get(url)
             .timeout(self.request_timeout)
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
-        Self::decode::<NetworksEnvelope>(response).await?.into_network(chain_id)
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let body = response.text().await.unwrap_or_default();
+            return Err(RelayError::Rejected(format!(
+                "the gateway lists no network with chain id {chain_id} ({})",
+                Self::describe(status, &body)
+            )));
+        }
+        Self::decode::<NetworkEnvelope>(response).await?.into_network(chain_id)
     }
 
     /// Queues a proof for submission.
@@ -884,13 +918,12 @@ impl RelayClient {
             .json(&body)
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         if response.status() == reqwest::StatusCode::CONFLICT {
             // The relayer answers a conflict with the submission already holding the spend.
-            return response
-                .json::<RelaySubmission>()
-                .await
-                .map_err(|error| RelayError::Transport(format!("invalid relayer conflict response: {error}")));
+            return response.json::<RelaySubmission>().await.map_err(|error| {
+                RelayError::Transport(format!("invalid relayer conflict response: {}", with_causes(&error)))
+            });
         }
         Self::decode(response).await
     }
@@ -904,7 +937,7 @@ impl RelayClient {
             .timeout(self.request_timeout)
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(RelayError::MissingRequest(request_id.to_owned()));
         }
@@ -924,7 +957,7 @@ impl RelayClient {
             .timeout(self.request_timeout)
             .send()
             .await
-            .map_err(|error| RelayError::Transport(error.to_string()))?;
+            .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -995,10 +1028,9 @@ impl RelayClient {
     /// without triggering proof replacement; transport faults likewise leave the proof intact.
     async fn decode<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, RelayError> {
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| RelayError::Transport(format!("reading the relayer's response: {error}")))?;
+        let body = response.text().await.map_err(|error| {
+            RelayError::Transport(format!("reading the relayer's response: {}", with_causes(&error)))
+        })?;
         if matches!(status.as_u16(), 401 | 403) {
             return Err(RelayError::AccessDenied(Self::describe(status, &body)));
         }
@@ -1094,8 +1126,64 @@ mod tests {
         Ok(())
     }
 
-    /// `GET /networks` on Curvy staging, 2026-09-13, reduced to the Gnosis entry.
-    const STAGING_NETWORKS: &str = r#"{"data":[{"slug":"gnosis","chainId":"100","currencies":[{"id":39,"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},{"id":40,"symbol":"WXHOPR","price":"0.011918","decimals":18,"vaultTokenId":"2","nativeCurrency":false},{"id":6,"symbol":"USDC","price":"0.9998271138189069","decimals":6,"vaultTokenId":null,"nativeCurrency":false}]}],"error":null}"#;
+    /// The Gnosis entry `GET /networks` listed on Curvy staging on 2026-09-13, in the envelope
+    /// `GET /networks/100` serves it in.
+    const STAGING_NETWORK: &str = r#"{"data":{"slug":"gnosis","chainId":"100","currencies":[{"id":39,"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},{"id":40,"symbol":"WXHOPR","price":"0.011918","decimals":18,"vaultTokenId":"2","nativeCurrency":false},{"id":6,"symbol":"USDC","price":"0.9998271138189069","decimals":6,"vaultTokenId":null,"nativeCurrency":false}]},"error":null}"#;
+
+    /// One error in a chain, for building one without a transport.
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+
+    #[test]
+    fn an_error_is_described_with_its_causes() {
+        let error = Layer(
+            "error decoding response body",
+            Some(Box::new(Layer(
+                "error reading a body from connection",
+                Some(Box::new(Layer("end of file before message length reached", None))),
+            ))),
+        );
+        assert_eq!(
+            with_causes(&error),
+            "error decoding response body: error reading a body from connection: end of file before message length \
+             reached"
+        );
+        // A cause the text already ends with, and an empty one, are not repeated.
+        let error = Layer(
+            "connect failed: refused",
+            Some(Box::new(Layer("refused", Some(Box::new(Layer("", None)))))),
+        );
+        assert_eq!(with_causes(&error), "connect failed: refused");
+        assert_eq!(with_causes(&Layer("alone", None)), "alone");
+    }
+
+    #[test]
+    fn the_network_envelope_must_carry_the_requested_chain() -> anyhow::Result<()> {
+        let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
+        assert_eq!((network.slug.as_str(), network.currencies.len()), ("gnosis", 3));
+        let error = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?
+            .into_network(1)
+            .expect_err("another chain's network is an error");
+        assert!(matches!(error, RelayError::Transport(_)), "{error}");
+        let error = serde_json::from_str::<NetworkEnvelope>(r#"{"data":null,"error":"registry unavailable"}"#)?
+            .into_network(100)
+            .expect_err("no data is an error");
+        assert!(matches!(error, RelayError::Transport(_)), "{error}");
+        assert!(error.to_string().contains("registry unavailable"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn usd_prices_are_scaled_to_eight_places_and_truncated() -> anyhow::Result<()> {
@@ -1132,7 +1220,7 @@ mod tests {
         assert_eq!(paymaster("1", "1", 0).required_fee_in_token(&native, &odd)?, 9);
         // Staging's Gnosis numbers: the wxHOPR note is about 84x the native gas cost, times the
         // headroom.
-        let network = serde_json::from_str::<NetworksEnvelope>(STAGING_NETWORKS)?.into_network(100)?;
+        let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
         let (native, wxhopr) = fee_note_valuations(&network, 2)?;
         let staging_quote = 56637019634166807_u128;
         assert_eq!(
@@ -1147,7 +1235,7 @@ mod tests {
     /// against 15 wei).
     #[test]
     fn the_fee_note_covers_the_other_gas_price_mode() -> anyhow::Result<()> {
-        let network = serde_json::from_str::<NetworksEnvelope>(STAGING_NETWORKS)?.into_network(100)?;
+        let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
         let (native, wxhopr) = fee_note_valuations(&network, 2)?;
         // The lowest quote the prod paymaster was observed to serve, and the highest the chain
         // was paying at the same moment.
@@ -1225,13 +1313,8 @@ mod tests {
 
     #[test]
     fn fee_note_valuations_need_a_priced_native_and_token_currency() -> anyhow::Result<()> {
-        let network = serde_json::from_str::<NetworksEnvelope>(STAGING_NETWORKS)?.into_network(100)?;
+        let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
         assert!(fee_note_valuations(&network, 7).is_err(), "no such vault token");
-        assert!(
-            serde_json::from_str::<NetworksEnvelope>(STAGING_NETWORKS)?
-                .into_network(1)
-                .is_err()
-        );
         let mut unpriced = network.clone();
         unpriced.currencies[1].price = None;
         assert!(
@@ -1455,6 +1538,20 @@ pub(super) mod http_tests {
                     if let Some((status, response)) = handler(&request.path, request.body) {
                         respond(&mut socket, status, response).await;
                     }
+                }
+            });
+            Self { url, task }
+        }
+
+        /// Answers every connection with `response`, written as given, then closes it.
+        pub async fn raw(response: &'static [u8]) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_request(&mut socket).await;
+                    let _ = socket.write_all(response).await;
                 }
             });
             Self { url, task }
@@ -1900,6 +1997,101 @@ pub(super) mod http_tests {
         assert_eq!(seen.len(), 2);
         for (path, marker) in seen.iter() {
             assert_eq!(marker.as_deref(), Some("injected"), "{path}");
+        }
+        Ok(())
+    }
+
+    /// `network` reads its chain's own route and asks for a gzipped answer, from a client built
+    /// here and from an injected one; a `404` is a refusal that names the chain id and quotes the
+    /// gateway.
+    #[tokio::test]
+    async fn the_network_is_read_from_its_chain_route() -> anyhow::Result<()> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = Server::concurrent({
+            let seen = seen.clone();
+            move |request| {
+                let gzip = request
+                    .header("accept-encoding")
+                    .is_some_and(|value| value.split(',').any(|coding| coding.trim() == "gzip"));
+                let path = request.path.clone();
+                seen.lock().unwrap().push((path.clone(), gzip));
+                async move {
+                    Some(if path == "/networks/100" {
+                        (
+                            200,
+                            serde_json::json!({"data":{"slug":"gnosis","chainId":"100","currencies":[]},"error":null}),
+                        )
+                    } else {
+                        (
+                            404,
+                            serde_json::json!({"error":"Not Found","message":"No network with chain id 1"}),
+                        )
+                    })
+                }
+            }
+        })
+        .await;
+        for client in [
+            RelayClient::new(server.url.clone(), Duration::from_secs(2))?,
+            RelayClient::with_http_client(server.url.clone(), reqwest::Client::new(), Duration::from_secs(2)),
+        ] {
+            assert_eq!(client.network(100).await?.slug, "gnosis");
+            match client.network(1).await {
+                Err(RelayError::Rejected(message)) => assert_eq!(
+                    message,
+                    "the gateway lists no network with chain id 1 (HTTP 404 Not Found: No network with chain id 1)"
+                ),
+                other => panic!("expected a rejection, got {other:?}"),
+            }
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            [
+                ("/networks/100".to_owned(), true),
+                ("/networks/1".to_owned(), true),
+                ("/networks/100".to_owned(), true),
+                ("/networks/1".to_owned(), true),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A transport error names its cause after reqwest's own message, both when the request
+    /// cannot be sent and when the response is cut off before its declared length.
+    #[tokio::test]
+    async fn transport_errors_carry_their_cause() -> anyhow::Result<()> {
+        // The text after `({url}): `, which must be there and not be empty.
+        fn cause_after(message: &str, url: &str) -> Option<String> {
+            let (_, cause) = message.split_once(&format!("({url}): "))?;
+            (!cause.is_empty()).then(|| cause.to_owned())
+        }
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let client = RelayClient::new(format!("http://{closed}/").parse()?, Duration::from_secs(2))?;
+        match client.network(100).await {
+            Err(RelayError::Transport(message)) => assert!(
+                cause_after(&message, &format!("http://{closed}/networks/100")).is_some(),
+                "{message}"
+            ),
+            other => panic!("expected a transport error, got {other:?}"),
+        }
+
+        let server = Server::raw(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: \
+              close\r\n\r\n{\"data\":",
+        )
+        .await;
+        let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
+        match client.protocol().await {
+            Err(RelayError::Transport(message)) => {
+                assert!(message.starts_with("reading the relayer's response: "), "{message}");
+                assert!(
+                    cause_after(&message, &format!("{}protocol", server.url)).is_some(),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a transport error, got {other:?}"),
         }
         Ok(())
     }
