@@ -677,8 +677,20 @@ pub enum RsSdkCurvyAdapterError {
     /// `out_of_funding` keeps the exhaustion meaning of a tagged [`Self::NoFunding`], so a pool
     /// running dry is still recognisable by [`super::is_out_of_funding`] after an earlier chunk
     /// submitted.
+    ///
+    /// `settled` and `unsubmitted` split the call's deposits where the journal can tell: the ones
+    /// an earlier chunk completed, and the ones no aggregation ever carried.
     #[error("Curvy allocation failed after an earlier chunk was submitted: {source}")]
     AfterSubmission {
+        source: anyhow::Error,
+        out_of_funding: bool,
+        settled: Vec<PixAddressId>,
+        unsubmitted: Vec<PixAddressId>,
+    },
+    /// A failure raised before this call submitted anything, such as a fee lookup the relayer
+    /// could not answer, so it proves the call moved no funds.
+    #[error("Curvy allocation failed before anything was submitted: {source}")]
+    BeforeSubmission {
         source: anyhow::Error,
         out_of_funding: bool,
     },
@@ -1317,6 +1329,7 @@ fn stealth_identity(keys: &relayer::CurvyPublicKeys, who: &str) -> Result<Identi
 pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
     let (fund_free_looking, out_of_funding) = match &error {
         RsSdkCurvyAdapterError::NoFunding { .. } => (true, true),
+        RsSdkCurvyAdapterError::BeforeSubmission { out_of_funding, .. } => (true, *out_of_funding),
         RsSdkCurvyAdapterError::Sdk(inner) => (super::is_pre_submission_refusal(&inner.to_string()), false),
         _ => (false, false),
     };
@@ -1324,9 +1337,18 @@ pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyA
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("{error}"),
             out_of_funding,
+            settled: Vec::new(),
+            unsubmitted: Vec::new(),
         }
     } else {
         error
+    }
+}
+
+fn before_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::BeforeSubmission {
+        source: error.into(),
+        out_of_funding: false,
     }
 }
 
@@ -3295,6 +3317,7 @@ where
         deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let _chain = self.chain.lock().await;
+        let call_ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
         let (client, endpoints) = self.client().await?;
         // Reconciliation resumes an aggregation an earlier run may have broadcast, and a rebuild
         // re-proves one it may still land. Whatever the error, it is not a pre-submission
@@ -3364,12 +3387,49 @@ where
             let chunk_result = self.allocate_chunk(client, endpoints, chunk).await;
             // A failure here may follow an aggregation a previous chunk (or this one, before the
             // failure) already submitted, so it does not prove the call moved no funds.
-            let chunk_result =
-                chunk_result.map_err(|error| if submitted { tag_after_submission(error) } else { error });
+            let chunk_result = chunk_result.map_err(|error| {
+                if submitted {
+                    self.with_batch_progress(tag_after_submission(error), &call_ids)
+                } else {
+                    error
+                }
+            });
             submitted = true;
             receipts.extend(chunk_result?);
         }
         Ok(receipts)
+    }
+
+    /// Fills in which of `ids` an `AfterSubmission` failure settled and which no aggregation
+    /// carried. Every allocation record is saved before its aggregation is submitted, so an id with
+    /// no record moved nothing. A store that cannot be read leaves both lists empty: ambiguous.
+    fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            source, out_of_funding, ..
+        } = error
+        else {
+            return error;
+        };
+        let progress = ids
+            .iter()
+            .try_fold((Vec::new(), Vec::new()), |(mut settled, mut unsubmitted), id| {
+                match self.store.allocation(&id_bytes(id))? {
+                    Some(record) if record.stage == StoredAllocationStage::Completed => settled.push(*id),
+                    Some(_) => {}
+                    None => unsubmitted.push(*id),
+                }
+                Ok::<_, RsSdkCurvyAdapterError>((settled, unsubmitted))
+            });
+        let (settled, unsubmitted) = progress.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the allocation journal; the batch stays ambiguous");
+            Default::default()
+        });
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source,
+            out_of_funding,
+            settled,
+            unsubmitted,
+        }
     }
 
     /// Allocates one chunk, the body of [`Self::allocate_all`]'s loop.
@@ -3381,12 +3441,13 @@ where
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let mut receipts = Vec::new();
         {
+            let token = self.token().await.map_err(before_submission)?;
             // A relayed aggregation carries a gas-reimbursement note for the relayer's operator;
             // a self-submitted one pays its own gas and carries none.
             let relay_fee = match (self.config.submission, self.relay.as_ref()) {
-                (CurvySubmission::Relayer, Some(relay)) => {
-                    Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?).await?
-                }
+                (CurvySubmission::Relayer, Some(relay)) => Self::relay_fee_recipient(relay, endpoints.chain_id, token)
+                    .await
+                    .map_err(before_submission)?,
                 (CurvySubmission::Relayer, None) => {
                     return Err(RsSdkCurvyAdapterError::InvalidValue(
                         "relayed submission was selected but the pool was built without a relayer".to_owned(),
@@ -3394,7 +3455,7 @@ where
                 }
                 (CurvySubmission::Operator, _) => None,
             };
-            let fee_recipient = self.fee_recipient().await?;
+            let fee_recipient = self.fee_recipient().await.map_err(before_submission)?;
 
             let allocations = chunk
                 .iter()
@@ -3414,7 +3475,7 @@ where
             // `NoFunding` — so an exhausted pool would not be recognised as one.
             let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
             let minimum = client
-                .pix_minimum_input(&Fr::from(self.token().await?), total, relayer_amount)
+                .pix_minimum_input(&Fr::from(token), total, relayer_amount)
                 .await?;
             let mut candidates = self
                 .state
@@ -4642,7 +4703,11 @@ mod tests {
                 scan_key("07", "0b")?,
                 note.deposit.amount,
             )];
-            assert!(adapter.allocate_all(&deposits).await.is_err());
+            let error = adapter.allocate_all(&deposits).await.unwrap_err();
+            assert!(
+                crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds(),
+                "a fee lookup that failed before anything was submitted can be retried"
+            );
             assert!(adapter.store.allocation(&id_bytes(&note.deposit.id))?.is_none());
             assert!(!queried_chain.load(Ordering::SeqCst));
             fail.store(false, Ordering::SeqCst);
@@ -5328,7 +5393,24 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(!crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            unreachable!("matched above")
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        assert!(!error.moved_no_funds());
+
+        // Per item, the batch tells the landed deposit from the one a top-up can still pay.
+        let landed_outcome = crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id);
+        assert!(matches!(landed_outcome, Ok((id, ())) if id == landed.deposit.id));
+        let unpaid = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+        assert!(unpaid.moved_no_funds(), "{unpaid}");
+        assert!(crate::pix::pools::curvy::is_out_of_funding(&unpaid), "{unpaid}");
         Ok(())
     }
 
