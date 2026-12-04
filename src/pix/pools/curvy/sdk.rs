@@ -75,7 +75,7 @@ use super::{
     CommittedCurvyNote, CurvyNoteSource, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome,
     NOTE_CHECK_CONCURRENCY, Url,
     detect::{bjj_point, scan_public_key_dec},
-    indexer,
+    indexer, notes_cache,
     relayer::{self, RelayClient},
     state::{RedbCurvyDepositState, SPENDER_AAD, id_bytes},
     token::VaultToken,
@@ -641,7 +641,7 @@ impl RsSdkCurvyAdapterConfig {
 /// On a multi-thread runtime the future runs under [`tokio::task::block_in_place`], which hands
 /// the worker's core to another thread. On any other runtime flavor (the current-thread runtimes
 /// of the tests, where `block_in_place` panics) it is simply awaited.
-async fn off_runtime_workers<F: std::future::Future>(fut: F) -> F::Output {
+pub(super) async fn off_runtime_workers<F: std::future::Future>(fut: F) -> F::Output {
     let handle = tokio::runtime::Handle::current();
     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
         tokio::task::block_in_place(|| handle.block_on(fut))
@@ -1588,8 +1588,24 @@ where
                     chain_id = endpoints.chain_id,
                     "discovered the Curvy deployment through Blokli"
                 );
-                let notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>> = match self.config.note_source {
-                    CurvyNoteSource::Blokli => None,
+                let chain = Arc::new(match &self.blokli_http {
+                    Some(http) => curvy_chain_blokli::BlokliChain::with_client(self.blokli_url.clone(), http.clone()),
+                    None => curvy_chain_blokli::BlokliChain::new(self.blokli_url.clone()),
+                });
+                let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = match self.config.note_source {
+                    CurvyNoteSource::Blokli => {
+                        let cached: Arc<dyn curvy_chain_api::NoteIndexSource> = Arc::new(
+                            notes_cache::CachedBlokliNotes::new(chain.clone(), Arc::clone(&self.blokli)),
+                        );
+                        // Downloads the tree now, so the first deposit fetches only what was added since.
+                        let warm = Arc::clone(&cached);
+                        tokio::spawn(async move {
+                            if let Err(error) = warm.notes_tree_snapshot().await {
+                                tracing::warn!(%error, "could not prefetch the Curvy notes tree");
+                            }
+                        });
+                        cached
+                    }
                     CurvyNoteSource::CurvyIndexer => {
                         let url = self.config.curvy_indexer_url.clone().ok_or_else(|| {
                             RsSdkCurvyAdapterError::InvalidValue(
@@ -1609,17 +1625,13 @@ where
                             chain_id = endpoints.chain_id,
                             "reading Curvy notes from Curvy's indexer"
                         );
-                        Some(Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
+                        Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
                             api,
                             Arc::new(endpoints.chain_id),
-                        ))))
+                        )))
                     }
                 };
-                let chain = Arc::new(match &self.blokli_http {
-                    Some(http) => curvy_chain_blokli::BlokliChain::with_client(self.blokli_url.clone(), http.clone()),
-                    None => curvy_chain_blokli::BlokliChain::new(self.blokli_url.clone()),
-                });
-                let client = blokli_curvy_client(chain, &endpoints, notes);
+                let client = blokli_curvy_client(chain, &endpoints, Some(notes));
                 Ok((client, endpoints))
             })
             .await
