@@ -76,13 +76,55 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "read the Curvy notes tree"
         );
-        *cache = Some(CachedTree {
-            checkpoint: snapshot.checkpoint.clone(),
-            notes_root: snapshot.notes_root.clone(),
-            leaves: snapshot.leaves.clone(),
+        let cached = cache.insert(CachedTree {
+            checkpoint: snapshot.checkpoint,
+            notes_root: snapshot.notes_root,
+            leaves: snapshot.leaves,
             tree,
         });
-        Ok(Some(snapshot))
+        Ok(Some(cached.snapshot()))
+    }
+
+    /// Appends the leaves added since the previous read; `None` when the cache no longer matches Blokli.
+    async fn extend(&self, cached: &mut CachedTree) -> ChainResult<Option<usize>> {
+        let checkpoint = self
+            .blokli
+            .query_curvy_sync_checkpoint(None)
+            .await
+            .map_err(|error| ChainError::Transport(format!("curvySyncCheckpoint: {error}")))?;
+        let total = uint64(&checkpoint.note_count, "noteCount")?;
+        let notes_root = hex_to_dec(&checkpoint.notes_root.0).map_err(ChainError::Decode)?;
+        if total < cached.leaves.len() as u64 {
+            tracing::warn!(
+                cached = cached.leaves.len(),
+                total,
+                "the Curvy notes tree shrank below the cached one"
+            );
+            return Ok(None);
+        }
+        let new_leaves = self
+            .fetch_leaves(&checkpoint.block_hash.0, cached.leaves.len(), total)
+            .await?;
+        let new_fields = parse_leaves(&new_leaves)?;
+
+        // No await from here on, so a cancelled read leaves the cache untouched.
+        for field in new_fields {
+            cached.tree.insert(field);
+        }
+        cached.leaves.extend(new_leaves.iter().cloned());
+        let local_root = fr_to_dec(&cached.tree.root());
+        if local_root != notes_root {
+            tracing::warn!(
+                leaves = cached.leaves.len(),
+                %local_root,
+                checkpoint_root = %notes_root,
+                "the cached Curvy notes tree disagrees with the checkpoint root"
+            );
+            return Ok(None);
+        }
+        cached.checkpoint = checkpoint.block_hash.0;
+        cached.notes_root = notes_root;
+        Ok(Some(new_leaves.len()))
     }
 
     /// The decimal note ids of leaves `from..total`, all read at `checkpoint`.
@@ -148,64 +190,19 @@ impl<C: BlokliQueryClient + Send + Sync> NoteIndexSource for CachedBlokliNotes<C
         let Some(cached) = cache.as_mut() else {
             return self.download_whole_tree(&mut cache, started).await;
         };
-
-        let checkpoint = self
-            .blokli
-            .query_curvy_sync_checkpoint(None)
-            .await
-            .map_err(|error| ChainError::Transport(format!("curvySyncCheckpoint: {error}")))?;
-        let total = uint64(&checkpoint.note_count, "noteCount")?;
-        let notes_root = hex_to_dec(&checkpoint.notes_root.0).map_err(ChainError::Decode)?;
-        let tree_shrank = total < cached.leaves.len() as u64;
-        if tree_shrank {
-            tracing::warn!(
-                cached = cached.leaves.len(),
-                total,
-                "the Curvy notes tree shrank below the cached one; downloading it again"
-            );
+        let Some(fetched) = self.extend(cached).await? else {
+            // Cleared first: a cancelled download then leaves an empty cache, never a mismatched one.
             *cache = None;
             return self.download_whole_tree(&mut cache, started).await;
-        }
-        let new_leaves = self
-            .fetch_leaves(&checkpoint.block_hash.0, cached.leaves.len(), total)
-            .await?;
-        let new_fields = parse_leaves(&new_leaves)?;
+        };
 
-        // No await from here until the cache is consistent again, so a cancelled read leaves it as it was.
-        for field in new_fields {
-            cached.tree.insert(field);
-        }
-        cached.leaves.extend(new_leaves.iter().cloned());
-        let local_root = fr_to_dec(&cached.tree.root());
-        if local_root != notes_root {
-            tracing::warn!(
-                leaves = cached.leaves.len(),
-                %local_root,
-                checkpoint_root = %notes_root,
-                "the cached Curvy notes tree disagrees with the checkpoint root; downloading it again"
-            );
-            *cache = None;
-            return self.download_whole_tree(&mut cache, started).await;
-        }
-        cached.checkpoint = checkpoint.block_hash.0;
-        cached.notes_root = notes_root;
-
-        // Only reads that fetched something are logged at info: `sync()` re-reads up to 20 times while the tree lags.
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        if new_leaves.is_empty() {
-            tracing::debug!(
-                mode = "delta",
-                fetched = 0,
-                leaves = cached.leaves.len(),
-                elapsed_ms,
-                "read the Curvy notes tree"
-            );
-        } else {
+        // Silent when nothing was fetched: `sync()` re-reads up to 20 times while the tree lags.
+        if fetched > 0 {
             tracing::info!(
                 mode = "delta",
-                fetched = new_leaves.len(),
+                fetched,
                 leaves = cached.leaves.len(),
-                elapsed_ms,
+                elapsed_ms = started.elapsed().as_millis() as u64,
                 "read the Curvy notes tree"
             );
         }
