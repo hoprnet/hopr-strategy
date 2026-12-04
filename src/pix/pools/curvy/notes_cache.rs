@@ -1,10 +1,4 @@
-//! Blokli's Curvy notes index with the notes tree kept between reads.
-//!
-//! The SDK reads the whole committed-notes tree before every proof, and `curvy-chain-blokli`
-//! downloads it from leaf 0 each time: 41 sequential pages at 40k notes. The tree only grows at
-//! its end, so [`CachedBlokliNotes`] keeps the leaves and fetches only the ones added since the
-//! previous read. Every read is checked against the checkpoint's `notesRoot`; a mismatch (a reorg
-//! below the cached tip) downloads the whole tree once more and then fails.
+//! Blokli's Curvy notes index, keeping the tree between reads so each fetches only new leaves.
 
 use std::{sync::Arc, time::Instant};
 
