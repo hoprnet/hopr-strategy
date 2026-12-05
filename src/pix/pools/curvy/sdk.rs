@@ -1457,8 +1457,8 @@ pub(super) fn blokli_http_client(url: &Url, addr: std::net::SocketAddr) -> anyho
 }
 
 /// Constructs a Curvy client whose reads and submissions go through `blokli` — except, when
-/// `notes` is given, the note index the SDK rebuilds its tree from (see
-/// [`CurvyNoteSource::CurvyIndexer`]).
+/// `notes` is given, the note index the SDK rebuilds its tree from (the adapter passes
+/// `CachedBlokliNotes` or [`CurvyNoteSource::CurvyIndexer`]'s client).
 pub fn blokli_curvy_client(
     blokli: Arc<curvy_chain_blokli::BlokliChain>,
     endpoints: &CurvyChainEndpoints,
