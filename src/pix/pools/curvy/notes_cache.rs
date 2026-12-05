@@ -240,6 +240,7 @@ mod tests {
         leaves: Vec<u64>,
         wrong_root: bool,
         hold_new_leaves: bool,
+        empty_new_leaf_pages: bool,
         whole_tree_reads: usize,
         new_leaf_reads_from: Vec<u64>,
     }
@@ -328,7 +329,13 @@ mod tests {
                 if hold {
                     std::future::pending::<()>().await;
                 }
-                Some((200, notes_response(&state.lock(), from, first)))
+                let state = state.lock();
+                let first = if reads_new_leaves && state.empty_new_leaf_pages {
+                    0
+                } else {
+                    first
+                };
+                Some((200, notes_response(&state, from, first)))
             }
         })
         .await
@@ -421,6 +428,49 @@ mod tests {
 
         assert!(matches!(result, Err(ChainError::Decode(_))), "{result:?}");
         assert_eq!(state.lock().whole_tree_reads, 2);
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_tree_downloads_the_whole_tree_once() {
+        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
+            leaves: vec![11, 12, 13],
+            ..Default::default()
+        }));
+        let server = fake_blokli(state.clone()).await;
+        let cache = cache_for(&server);
+
+        read(&cache).await;
+        state.lock().leaves = vec![11, 12];
+        let snapshot = read(&cache).await;
+
+        assert_eq!(snapshot.leaves, decimal_ids(&[11, 12]));
+        let state = state.lock();
+        assert_eq!(state.whole_tree_reads, 2);
+        assert!(state.new_leaf_reads_from.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_notes_page_fails_and_leaves_the_cache_as_it_was() {
+        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
+            leaves: vec![11, 12, 13],
+            ..Default::default()
+        }));
+        let server = fake_blokli(state.clone()).await;
+        let cache = cache_for(&server);
+
+        read(&cache).await;
+        {
+            let mut state = state.lock();
+            state.leaves.push(14);
+            state.empty_new_leaf_pages = true;
+        }
+        let stalled = cache.notes_tree_snapshot().await;
+        assert!(matches!(stalled, Err(ChainError::Decode(_))), "{stalled:?}");
+        state.lock().empty_new_leaf_pages = false;
+        let snapshot = read(&cache).await;
+
+        assert_eq!(snapshot.leaves, decimal_ids(&[11, 12, 13, 14]));
+        assert_eq!(state.lock().whole_tree_reads, 1);
     }
 
     #[tokio::test]
