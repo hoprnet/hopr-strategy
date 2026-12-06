@@ -124,10 +124,14 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
     /// The decimal note ids of leaves `from..total`, all read at `checkpoint`.
     async fn fetch_leaves(&self, checkpoint: &str, from: usize, total: u64) -> ChainResult<Vec<String>> {
         let mut leaves = Vec::new();
-        while ((from + leaves.len()) as u64) < total {
+        loop {
+            let next = (from + leaves.len()) as u64;
+            if next >= total {
+                break;
+            }
             let page = self
                 .blokli
-                .query_curvy_sync_notes(checkpoint.to_owned(), Some((from + leaves.len()) as u64), PAGE_SIZE)
+                .query_curvy_sync_notes(checkpoint.to_owned(), Some(next), PAGE_SIZE)
                 .await
                 .map_err(|error| ChainError::Transport(format!("curvySyncNotes: {error}")))?;
             if page.checkpoint.0 != checkpoint {
@@ -140,8 +144,7 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
             }
             if page.notes.is_empty() {
                 return Err(ChainError::Decode(format!(
-                    "curvySyncNotes stalled at leaf {} of {total}",
-                    from + leaves.len()
+                    "curvySyncNotes stalled at leaf {next} of {total}"
                 )));
             }
             for note in &page.notes {
@@ -156,6 +159,20 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
             }
         }
         Ok(leaves)
+    }
+}
+
+impl<C: BlokliQueryClient + Send + Sync + 'static> CachedBlokliNotes<C> {
+    /// Like [`Self::new`], and starts downloading the tree so the first deposit fetches only what was added since.
+    pub fn new_prefetched(inner: Arc<dyn NoteIndexSource>, blokli: Arc<C>) -> Arc<Self> {
+        let cached = Arc::new(Self::new(inner, blokli));
+        let warm = Arc::clone(&cached);
+        tokio::spawn(async move {
+            if let Err(error) = warm.notes_tree_snapshot().await {
+                tracing::warn!(%error, "could not prefetch the Curvy notes tree");
+            }
+        });
+        cached
     }
 }
 

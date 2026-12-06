@@ -1593,17 +1593,7 @@ where
                 });
                 let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = match self.config.note_source {
                     CurvyNoteSource::Blokli => {
-                        let cached: Arc<dyn curvy_chain_api::NoteIndexSource> = Arc::new(
-                            notes_cache::CachedBlokliNotes::new(chain.clone(), Arc::clone(&self.blokli)),
-                        );
-                        // Downloads the tree now, so the first deposit fetches only what was added since.
-                        let warm = Arc::clone(&cached);
-                        tokio::spawn(async move {
-                            if let Err(error) = warm.notes_tree_snapshot().await {
-                                tracing::warn!(%error, "could not prefetch the Curvy notes tree");
-                            }
-                        });
-                        cached
+                        notes_cache::CachedBlokliNotes::new_prefetched(chain.clone(), Arc::clone(&self.blokli))
                     }
                     CurvyNoteSource::CurvyIndexer => {
                         let url = self.config.curvy_indexer_url.clone().ok_or_else(|| {
