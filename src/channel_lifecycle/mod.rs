@@ -74,7 +74,7 @@ mod pipeline;
 pub mod selector;
 mod strategy;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::Hash,
     sync::{
         Arc,
@@ -392,6 +392,15 @@ mod action_leases {
     }
 }
 
+/// What a spending write is aimed at. Two writes with the same key target the same channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SpendKey {
+    /// An open towards a peer.
+    Open(Address),
+    /// A top-up of a channel.
+    Fund(ChannelId),
+}
+
 /// Circuit breaker for the chain writes that spend from the Safe: opens and top-ups.
 ///
 /// [`ActionLeases`] bound how many writes are *in flight*. A slot is freed when its operation reports
@@ -399,11 +408,15 @@ mod action_leases {
 /// accepted anything. During a long silence that lets the strategy submit a full action budget of new
 /// writes again at every lease expiry, and each of them can still land once the chain recovers.
 ///
-/// The guard counts spending writes admitted since the last sign of progress and refuses more once the
-/// count reaches the action budget. Progress is a confirmation that resolved, a chain event for an own
-/// channel, or a change in the own channels that a tick reads. While it refuses, one probe write is
-/// admitted every `probe_interval`, so a node that lost every answer still finds out when the chain
-/// answers again. Closes and finalizations are not guarded: they return funds.
+/// The guard remembers the spending writes admitted since the last sign of progress, across the whole
+/// strategy. It refuses a second write for a channel that already has one unresolved, and refuses any
+/// write once the unresolved ones reach the action budget. Progress is a confirmation that resolved, a
+/// chain event for an own channel, or a change in the own channels that a tick reads; it forgets every
+/// unresolved write. While it refuses, one probe write is admitted per backoff period, always for a
+/// channel with no unresolved write. The period starts at
+/// [`StallMitigationConfig::initial_backoff`] and doubles with every probe up to
+/// [`StallMitigationConfig::max_backoff`], so a node that lost every answer still finds out when the
+/// chain answers again, at a falling cost. Closes and finalizations are not guarded: they return funds.
 #[derive(Debug, Default)]
 struct WriteStallGuard {
     state: Mutex<StallState>,
@@ -412,46 +425,66 @@ struct WriteStallGuard {
 #[derive(Debug, Default)]
 struct StallState {
     /// Spending writes admitted since the last progress.
-    unresolved: usize,
+    unresolved: HashSet<SpendKey>,
+    /// The current backoff period, once the budget has been reached.
+    backoff: Option<Duration>,
     /// When the next probe may be admitted. Set once the count reaches the budget.
     next_probe: Option<Instant>,
     /// Whether a write has been refused since the last progress. Makes the transition loggable once.
     holding_back: bool,
 }
 
+impl StallState {
+    fn hold_back(&mut self) {
+        if !self.holding_back {
+            self.holding_back = true;
+            tracing::warn!(
+                unresolved = self.unresolved.len(),
+                backoff = ?self.backoff,
+                "channel-lifecycle: no chain write has resolved; holding back new opens and top-ups"
+            );
+        }
+    }
+}
+
 impl WriteStallGuard {
-    /// Whether one more spending write may be dispatched now. Counts it when it may.
+    /// Whether the spending write for `key` may be dispatched now. Remembers it when it may.
     ///
-    /// `limit` is [`ConcurrencyConfig::max_concurrent_actions`]; `probe_interval` is
-    /// [`ConcurrencyConfig::stall_probe_interval`].
-    fn admit(&self, limit: usize, probe_interval: Duration) -> bool {
+    /// `limit` is [`ConcurrencyConfig::max_concurrent_actions`].
+    fn admit(&self, key: SpendKey, limit: usize, cfg: &StallMitigationConfig) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock();
 
-        if state.unresolved < limit {
-            state.unresolved += 1;
-            if state.unresolved == limit {
-                state.next_probe = Some(now + probe_interval);
+        if state.unresolved.contains(&key) {
+            state.hold_back();
+            return false;
+        }
+
+        if state.unresolved.len() < limit {
+            state.unresolved.insert(key);
+            if state.unresolved.len() == limit {
+                let backoff = *state.backoff.get_or_insert(cfg.initial_backoff);
+                state.next_probe = Some(now + backoff);
             }
             return true;
         }
 
         match state.next_probe {
             Some(at) if now >= at => {
-                state.unresolved += 1;
-                state.next_probe = Some(now + probe_interval);
-                tracing::debug!("channel-lifecycle: admitting a probe write while no chain write has resolved");
+                state.unresolved.insert(key);
+                let next = state
+                    .backoff
+                    .map_or(cfg.initial_backoff, |b| (b * 2).min(cfg.max_backoff));
+                state.backoff = Some(next);
+                state.next_probe = Some(now + next);
+                tracing::debug!(
+                    ?next,
+                    "channel-lifecycle: admitting a probe write while no chain write has resolved"
+                );
                 true
             }
             _ => {
-                if !state.holding_back {
-                    state.holding_back = true;
-                    tracing::warn!(
-                        unresolved = state.unresolved,
-                        ?probe_interval,
-                        "channel-lifecycle: no chain write has resolved; holding back new opens and top-ups"
-                    );
-                }
+                state.hold_back();
                 false
             }
         }
@@ -462,10 +495,10 @@ impl WriteStallGuard {
     /// A submission that errors outright queued nothing, so it cannot land later and says nothing about
     /// whether the chain answers. A confirmation that errors or times out is different: the write may
     /// still land, so it stays counted.
-    fn refund(&self, limit: usize) {
+    fn refund(&self, key: SpendKey, limit: usize) {
         let mut state = self.state.lock();
-        state.unresolved = state.unresolved.saturating_sub(1);
-        if state.unresolved < limit {
+        state.unresolved.remove(&key);
+        if state.unresolved.len() < limit {
             state.holding_back = false;
             state.next_probe = None;
         }
@@ -490,26 +523,53 @@ mod write_stall_guard {
     use super::*;
 
     const LIMIT: usize = 3;
-    const FAR: Duration = Duration::from_secs(3600);
+
+    fn key(n: u8) -> SpendKey {
+        SpendKey::Open(Address::from([n; 20]))
+    }
+
+    fn far() -> StallMitigationConfig {
+        StallMitigationConfig {
+            initial_backoff: Duration::from_secs(3600),
+            max_backoff: Duration::from_secs(7200),
+        }
+    }
+
+    fn fill(guard: &WriteStallGuard, cfg: &StallMitigationConfig) {
+        for n in 0..LIMIT as u8 {
+            assert!(guard.admit(key(n), LIMIT, cfg));
+        }
+    }
 
     #[test]
     fn write_stall_guard_should_admit_writes_up_to_the_limit_then_refuse() {
         let guard = WriteStallGuard::default();
+        fill(&guard, &far());
 
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR), "a write within the budget is admitted");
-        }
-        assert!(!guard.admit(LIMIT, FAR), "the write past the budget is refused");
+        assert!(
+            !guard.admit(key(100), LIMIT, &far()),
+            "the write past the budget is refused"
+        );
         assert!(guard.is_holding_back());
+    }
+
+    #[test]
+    fn write_stall_guard_should_refuse_a_second_write_for_the_same_channel() {
+        let guard = WriteStallGuard::default();
+
+        assert!(guard.admit(key(1), LIMIT, &far()));
+        assert!(
+            !guard.admit(key(1), LIMIT, &far()),
+            "a channel with an unresolved write is left alone even though the budget has room"
+        );
+        assert!(guard.admit(key(2), LIMIT, &far()), "another channel may still be tried");
     }
 
     #[test]
     fn write_stall_guard_should_not_hold_back_while_the_budget_is_merely_full() {
         let guard = WriteStallGuard::default();
+        fill(&guard, &far());
 
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR));
-        }
         assert!(
             !guard.is_holding_back(),
             "a full budget is the normal busy state; only a refused write is a hold"
@@ -519,47 +579,36 @@ mod write_stall_guard {
     #[test]
     fn write_stall_guard_should_admit_again_after_progress() {
         let guard = WriteStallGuard::default();
-
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR));
-        }
-        assert!(!guard.admit(LIMIT, FAR));
+        fill(&guard, &far());
+        assert!(!guard.admit(key(100), LIMIT, &far()));
 
         guard.progress();
 
         assert!(!guard.is_holding_back(), "progress lifts the hold");
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR), "progress restores the whole budget");
-        }
+        fill(&guard, &far());
     }
 
     #[test]
     fn write_stall_guard_should_free_a_slot_when_a_write_failed_to_submit() {
         let guard = WriteStallGuard::default();
-
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR));
-        }
-        guard.refund(LIMIT);
+        fill(&guard, &far());
+        guard.refund(key(0), LIMIT);
 
         assert!(
-            guard.admit(LIMIT, FAR),
-            "a write that never left the node frees its slot"
+            guard.admit(key(0), LIMIT, &far()),
+            "a write that never left the node frees its slot, and its channel"
         );
-        assert!(!guard.admit(LIMIT, FAR), "and only that one slot");
+        assert!(!guard.admit(key(100), LIMIT, &far()), "and only that one slot");
     }
 
     #[test]
     fn write_stall_guard_should_stop_holding_back_when_a_refund_leaves_room() {
         let guard = WriteStallGuard::default();
-
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, FAR));
-        }
-        assert!(!guard.admit(LIMIT, FAR));
+        fill(&guard, &far());
+        assert!(!guard.admit(key(100), LIMIT, &far()));
         assert!(guard.is_holding_back());
 
-        guard.refund(LIMIT);
+        guard.refund(key(0), LIMIT);
 
         assert!(
             !guard.is_holding_back(),
@@ -568,22 +617,61 @@ mod write_stall_guard {
     }
 
     #[test]
-    fn write_stall_guard_should_admit_one_probe_per_interval_while_refusing() {
-        const INTERVAL: Duration = Duration::from_millis(40);
+    fn write_stall_guard_should_back_off_exponentially_up_to_the_maximum() {
+        const INITIAL: Duration = Duration::from_millis(40);
+        let cfg = StallMitigationConfig {
+            initial_backoff: INITIAL,
+            max_backoff: INITIAL * 3,
+        };
         let guard = WriteStallGuard::default();
+        fill(&guard, &cfg);
+        assert!(!guard.admit(key(100), LIMIT, &cfg), "no probe before the first backoff");
 
-        for _ in 0..LIMIT {
-            assert!(guard.admit(LIMIT, INTERVAL));
+        // Each probe is admitted one backoff after the previous, and the wait after it is twice as long, capped.
+        let mut waited = [INITIAL, INITIAL * 2, INITIAL * 3, INITIAL * 3].into_iter();
+        let mut next_key = 100;
+        while let Some(period) = waited.next() {
+            std::thread::sleep(period + Duration::from_millis(10));
+            assert!(
+                guard.admit(key(next_key), LIMIT, &cfg),
+                "a probe is admitted once the {period:?} backoff has passed"
+            );
+            next_key += 1;
+            assert!(
+                !guard.admit(key(next_key), LIMIT, &cfg),
+                "only one probe is admitted per backoff"
+            );
+            if let Some(next) = waited.clone().next() {
+                std::thread::sleep(next / 2);
+                assert!(
+                    !guard.admit(key(next_key), LIMIT, &cfg),
+                    "the next backoff ({next:?}) is longer than {:?}",
+                    next / 2 + Duration::from_millis(10)
+                );
+            }
         }
-        assert!(!guard.admit(LIMIT, INTERVAL), "no probe before the interval has passed");
+    }
 
-        std::thread::sleep(INTERVAL * 2);
+    #[test]
+    fn write_stall_guard_should_restart_the_backoff_after_progress() {
+        const INITIAL: Duration = Duration::from_millis(40);
+        let cfg = StallMitigationConfig {
+            initial_backoff: INITIAL,
+            max_backoff: INITIAL * 8,
+        };
+        let guard = WriteStallGuard::default();
+        fill(&guard, &cfg);
+        std::thread::sleep(INITIAL * 2);
+        assert!(guard.admit(key(100), LIMIT, &cfg), "first probe");
+
+        guard.progress();
+        fill(&guard, &cfg);
+        std::thread::sleep(INITIAL * 2);
 
         assert!(
-            guard.admit(LIMIT, INTERVAL),
-            "a probe is admitted once the interval has passed"
+            guard.admit(key(101), LIMIT, &cfg),
+            "after progress the backoff is back at its initial period, not the doubled one"
         );
-        assert!(!guard.admit(LIMIT, INTERVAL), "only one probe is admitted per interval");
     }
 }
 

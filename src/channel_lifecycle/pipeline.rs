@@ -31,7 +31,7 @@ use hopr_api::{
 use tracing::{Instrument as _, debug, info, warn};
 
 use super::{
-    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache,
+    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache, SpendKey,
     config::{ResolvedFunding, StartupPhase},
     consolidation::{ConsolidationCandidate, consolidation_closes},
     selector::{
@@ -484,14 +484,14 @@ where
     /// outcome cannot drift apart between the four kinds of action.  A missed
     /// release strands the slot until its lease expires.
     ///
-    /// `spends` marks a write that moves wxHOPR out of the Safe (open, fund). Those also have to pass
+    /// `spends` names the target of a write that moves wxHOPR out of the Safe (open, fund). Those also have to pass
     /// the [`WriteStallGuard`], which refuses them while no write has resolved; closes and
     /// finalizations return funds and are never held back.
     fn spawn_leased<K, Fut>(
         &self,
         leases: &Arc<ActionLeases<K>>,
         key: K,
-        spends: bool,
+        spends: Option<SpendKey>,
         submit: impl FnOnce() -> Fut + Send + 'static,
     ) -> bool
     where
@@ -512,10 +512,11 @@ where
             leases.release_owned(&key, holder);
             return false;
         }
-        if spends
+        if let Some(spend) = spends
             && !self.write_stall.admit(
+                spend,
                 self.cfg.concurrency.max_concurrent_actions,
-                self.cfg.concurrency.stall_probe_interval,
+                &self.cfg.stall_mitigation,
             )
         {
             debug!("channel-lifecycle: no chain write has resolved, skipping spending dispatch");
@@ -548,33 +549,38 @@ where
         let write_stall = Arc::clone(&self.write_stall);
         let budget = self.cfg.concurrency.max_concurrent_actions;
 
-        self.spawn_leased(&self.fund_in_flight, channel_id, true, move || async move {
-            debug!(%channel, %topup, "channel-lifecycle: funding channel");
-            #[cfg(all(feature = "telemetry", not(test)))]
-            super::METRIC_CHANNEL_FUNDS.increment();
+        self.spawn_leased(
+            &self.fund_in_flight,
+            channel_id,
+            Some(SpendKey::Fund(channel_id)),
+            move || async move {
+                debug!(%channel, %topup, "channel-lifecycle: funding channel");
+                #[cfg(all(feature = "telemetry", not(test)))]
+                super::METRIC_CHANNEL_FUNDS.increment();
 
-            match chain.fund_channel(&channel_id, topup).await {
-                Ok(confirmation) => {
-                    let _ = confirmation
-                        .await
-                        .inspect(|_| {
-                            write_stall.progress();
-                            info!(
-                                %channel_id,
-                                destination = %channel.destination,
-                                %topup,
-                                "channel-lifecycle: channel funded"
-                            )
-                        })
-                        .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"));
+                match chain.fund_channel(&channel_id, topup).await {
+                    Ok(confirmation) => {
+                        let _ = confirmation
+                            .await
+                            .inspect(|_| {
+                                write_stall.progress();
+                                info!(
+                                    %channel_id,
+                                    destination = %channel.destination,
+                                    %topup,
+                                    "channel-lifecycle: channel funded"
+                                )
+                            })
+                            .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"));
+                    }
+                    Err(e) => {
+                        // Nothing was queued, so this says nothing about whether the chain answers.
+                        write_stall.refund(SpendKey::Fund(channel_id), budget);
+                        warn!(%channel_id, %e, "channel-lifecycle: failed to submit funding tx")
+                    }
                 }
-                Err(e) => {
-                    // Nothing was queued, so this says nothing about whether the chain answers.
-                    write_stall.refund(budget);
-                    warn!(%channel_id, %e, "channel-lifecycle: failed to submit funding tx")
-                }
-            }
-        })
+            },
+        )
     }
 
     /// Spawn a closure transaction for `channel`.  Returns `true` if submitted.
@@ -586,7 +592,7 @@ where
         let channel = *channel;
         let chain = self.node.chain_api().clone();
 
-        self.spawn_leased(&self.close_in_flight, channel_id, false, move || async move {
+        self.spawn_leased(&self.close_in_flight, channel_id, None, move || async move {
             debug!(%channel, "channel-lifecycle: closing channel");
             #[cfg(all(feature = "telemetry", not(test)))]
             super::METRIC_CHANNEL_CLOSES.increment();
@@ -620,7 +626,7 @@ where
         let channel = *channel;
         let chain = self.node.chain_api().clone();
 
-        self.spawn_leased(&self.finalize_in_flight, channel_id, false, move || async move {
+        self.spawn_leased(&self.finalize_in_flight, channel_id, None, move || async move {
             debug!(%channel, "channel-lifecycle: finalizing closure");
             #[cfg(all(feature = "telemetry", not(test)))]
             super::METRIC_CHANNEL_FINALIZES.increment();
@@ -707,28 +713,33 @@ where
         let chain = chain.clone();
         let write_stall = Arc::clone(&self.write_stall);
         let budget = self.cfg.concurrency.max_concurrent_actions;
-        let dispatched = self.spawn_leased(&self.open_in_flight, dest, true, move || async move {
-            debug!(%dest, %amount, "channel-lifecycle: opening channel");
-            #[cfg(all(feature = "telemetry", not(test)))]
-            super::METRIC_CHANNEL_OPENS.increment();
+        let dispatched = self.spawn_leased(
+            &self.open_in_flight,
+            dest,
+            Some(SpendKey::Open(dest)),
+            move || async move {
+                debug!(%dest, %amount, "channel-lifecycle: opening channel");
+                #[cfg(all(feature = "telemetry", not(test)))]
+                super::METRIC_CHANNEL_OPENS.increment();
 
-            match chain.open_channel(&dest, amount).await {
-                Ok(confirmation) => {
-                    let _ = confirmation
-                        .await
-                        .inspect(|_| {
-                            write_stall.progress();
-                            info!(destination = %dest, %amount, "channel-lifecycle: channel opened")
-                        })
-                        .inspect_err(|e| warn!(%dest, %e, "channel-lifecycle: open tx failed"));
+                match chain.open_channel(&dest, amount).await {
+                    Ok(confirmation) => {
+                        let _ = confirmation
+                            .await
+                            .inspect(|_| {
+                                write_stall.progress();
+                                info!(destination = %dest, %amount, "channel-lifecycle: channel opened")
+                            })
+                            .inspect_err(|e| warn!(%dest, %e, "channel-lifecycle: open tx failed"));
+                    }
+                    Err(e) => {
+                        // Nothing was queued, so this says nothing about whether the chain answers.
+                        write_stall.refund(SpendKey::Open(dest), budget);
+                        warn!(%dest, %e, "channel-lifecycle: failed to submit open tx")
+                    }
                 }
-                Err(e) => {
-                    // Nothing was queued, so this says nothing about whether the chain answers.
-                    write_stall.refund(budget);
-                    warn!(%dest, %e, "channel-lifecycle: failed to submit open tx")
-                }
-            }
-        });
+            },
+        );
         if dispatched {
             OpenAttempt::Spent(amount)
         } else {
@@ -4079,7 +4090,9 @@ mod tests {
         inner.run_pipeline().await;
         if then_drain {
             for ch in &channels {
+                // The tick's top-up has landed: its balance event frees the slot and counts as progress.
                 inner.fund_in_flight.release(ch.get_id());
+                inner.write_stall.progress();
                 let mut drained = *ch;
                 drained.balance = HoprBalance::zero();
                 inner.on_balance_decreased(drained, *BOB).await;
