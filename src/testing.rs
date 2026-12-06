@@ -938,6 +938,8 @@ pub struct PixNode<C> {
     /// Receiver, taken on the first `subscribe_to_actionable_events` call and
     /// merged into the actionable-event stream.
     injected_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<ActionableEvent>>>,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
 }
 
 impl<C> PixNode<C> {
@@ -948,7 +950,13 @@ impl<C> PixNode<C> {
             identity,
             injected_tx,
             injected_rx: Mutex::new(Some(injected_rx)),
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Emits a PIX actionable event, mirroring what the real node's event source
@@ -975,7 +983,7 @@ where
     }
 
     fn status(&self) -> ComponentStatus {
-        self.chain.component_status()
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
     }
 
     fn wait_for_on_chain_event<F>(
