@@ -24,11 +24,11 @@ use anyhow::Result;
 use bytesize::ByteSize;
 use hopr_api::{
     chain::ChainReadChannelOperations,
-    node::ComponentStatus,
     graph::{
         NetworkGraphWrite,
         traits::{EdgeObservableWrite, EdgeWeightType},
     },
+    node::ComponentStatus,
     types::{
         internal::prelude::ChannelStatus,
         primitive::prelude::{Address, HoprBalance},
@@ -273,12 +273,21 @@ async fn strategy_should_resume_writing_when_the_chain_reports_ready_again(fixtu
     .await?;
 
     tokio::time::sleep(TICK * 10).await;
-    anyhow::ensure!(running.writes() == 0, "nothing may be written while the chain is degraded");
+    anyhow::ensure!(
+        running.writes() == 0,
+        "nothing may be written while the chain is degraded"
+    );
 
     running.status.reset();
 
     let any_open = any_channel_open(&running.scenario, source.address, &relays);
-    poll_until("a channel opened once the chain was ready", timeouts.action, TICK, any_open).await?;
+    poll_until(
+        "a channel opened once the chain was ready",
+        timeouts.action,
+        TICK,
+        any_open,
+    )
+    .await?;
     assert_ne!(
         running.state(),
         StrategyState::Degraded,
