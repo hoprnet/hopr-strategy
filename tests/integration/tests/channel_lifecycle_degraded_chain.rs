@@ -261,16 +261,11 @@ async fn strategy_should_resume_writing_when_the_chain_reports_ready_again(fixtu
     let timeouts = fixture.timeouts();
     let [source] = fixture.claim_accounts::<1>();
     let relays = fixture.claim_accounts::<RELAYS>();
-    let running = start(
-        &fixture,
-        &source,
-        &[],
-        &relays,
-        degraded_chain_config(),
-        Fault::None,
-        degraded(),
-    )
-    .await?;
+    // One channel is the whole target: the test Safe holds little, and a strategy that keeps opening runs
+    // out of it and reports `Degraded` for that reason, which would hide the state this test looks for.
+    let mut cfg = degraded_chain_config();
+    cfg.population.target_open_channels = 1;
+    let running = start(&fixture, &source, &[], &relays, cfg, Fault::None, degraded()).await?;
 
     tokio::time::sleep(TICK * 10).await;
     anyhow::ensure!(
