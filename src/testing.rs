@@ -118,6 +118,32 @@ pub struct LifecycleNode<C, G = EmptyGraph, V = EmptyNetworkView> {
     /// fails instead of delegating to the chain, so a test can drive the
     /// strategy's run-before-first-tick failure path.
     fail_subscription: bool,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
+}
+
+/// Overrides the chain status a [`LifecycleNode`] reports, from outside the node.
+///
+/// Stands in for a chain connector that has detected its own trouble, such as writes that keep timing
+/// out, so a test of the strategy can assume the chain reports it and check what the strategy does about
+/// it. Clones share the same setting.
+#[derive(Clone, Debug, Default)]
+pub struct ChainStatusControl(std::sync::Arc<parking_lot::Mutex<Option<ComponentStatus>>>);
+
+impl ChainStatusControl {
+    /// Makes the node report `status` until [`ChainStatusControl::reset`].
+    pub fn set(&self, status: ComponentStatus) {
+        *self.0.lock() = Some(status);
+    }
+
+    /// Makes the node report the chain's own status again.
+    pub fn reset(&self) {
+        *self.0.lock() = None;
+    }
+
+    fn get(&self) -> Option<ComponentStatus> {
+        self.0.lock().clone()
+    }
 }
 
 impl<C> LifecycleNode<C> {
@@ -128,6 +154,7 @@ impl<C> LifecycleNode<C> {
             graph: EmptyGraph,
             network: EmptyNetworkView,
             fail_subscription: false,
+            chain_status: ChainStatusControl::default(),
         }
     }
 }
@@ -143,7 +170,13 @@ impl<C, G, V> LifecycleNode<C, G, V> {
             graph,
             network,
             fail_subscription: false,
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Makes event-subscription fail, so the strategy's `run` returns before its
@@ -171,7 +204,7 @@ where
     }
 
     fn status(&self) -> ComponentStatus {
-        self.chain.component_status()
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
     }
 
     fn wait_for_on_chain_event<F>(
