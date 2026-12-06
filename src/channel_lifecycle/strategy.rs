@@ -121,7 +121,6 @@ impl ChannelLifecycleStrategy {
             )),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
-            write_stall: Default::default(),
         }))
     }
 }

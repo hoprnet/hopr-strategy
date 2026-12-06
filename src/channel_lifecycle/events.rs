@@ -92,7 +92,6 @@ where
     }
 
     pub(super) fn on_balance_increased(&self, ch: ChannelEntry) {
-        self.write_stall.progress();
         self.fund_in_flight.release(ch.get_id());
         self.last_observed.entry(*ch.get_id()).and_modify(|obs| {
             obs.balance = ch.balance;
@@ -101,13 +100,11 @@ where
     }
 
     pub(super) fn on_channel_opened(&self, ch: ChannelEntry) {
-        self.write_stall.progress();
         self.open_in_flight.release(&ch.destination);
         tracing::info!(%ch, "channel-lifecycle: channel opened");
     }
 
     pub(super) fn on_channel_closure_initiated(&self, ch: ChannelEntry) {
-        self.write_stall.progress();
         self.close_in_flight.release(ch.get_id());
         tracing::info!(%ch, "channel-lifecycle: channel closure initiated");
     }
@@ -138,7 +135,6 @@ where
 
     /// Starts the peer cooldown so the channel is not immediately re-opened.
     pub(super) fn on_channel_closed(&self, ch: ChannelEntry) {
-        self.write_stall.progress();
         self.finalize_in_flight.release(ch.get_id());
         self.last_observed.remove(ch.get_id());
         self.peer_ticket_activity.remove(&ch.destination);

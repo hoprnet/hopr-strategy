@@ -31,7 +31,7 @@ use hopr_api::{
 use tracing::{Instrument as _, debug, info, warn};
 
 use super::{
-    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache, SpendKey,
+    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache,
     config::{ResolvedFunding, StartupPhase},
     consolidation::{ConsolidationCandidate, consolidation_closes},
     selector::{
@@ -113,81 +113,7 @@ impl<'a, N> StatePublisher<'a, N> {
 
 impl<N> Drop for StatePublisher<'_, N> {
     fn drop(&mut self) {
-        // Opens and top-ups held back by the stall guard make the tick `Degraded`. Read here, after every
-        // pass has run, so the tick whose own dispatch was refused already reports it.
-        if self.strategy.write_stall.is_holding_back() {
-            self.state = self.state.max(StrategyState::Degraded);
-        }
         self.strategy.set_state(self.state);
-    }
-}
-
-/// Whether `ch` shows a change that one of the node's own opens or top-ups can have caused: a channel not
-/// seen before, a balance increase, or a status change.
-///
-/// Anything else is not evidence that a write of ours resolved. A counterparty redeeming a ticket lowers a
-/// balance and raises `ticket_index` while our own writes are still unanswered, so counting it would hand
-/// the budget back during exactly the silence the stall guard exists for.
-fn shows_own_write_landing(previous: Option<&ChannelObservation>, ch: &ChannelEntry, is_closed: bool) -> bool {
-    previous.is_none_or(|obs| ch.balance > obs.balance || obs.closed != is_closed)
-}
-
-#[cfg(test)]
-mod own_write_landing {
-    use anyhow::Context as _;
-    use hopr_api::types::{
-        internal::prelude::{ChannelEntry, ChannelStatus},
-        primitive::prelude::{Address, BytesRepresentable, HoprBalance},
-    };
-    use rstest::rstest;
-
-    use super::{ChannelObservation, shows_own_write_landing};
-
-    fn channel(balance: u32, ticket_index: u64) -> anyhow::Result<ChannelEntry> {
-        ChannelEntry::builder()
-            .between::<Address, Address>([1; Address::SIZE].into(), [2; Address::SIZE].into())
-            .amount(balance)
-            .ticket_index(ticket_index)
-            .status(ChannelStatus::Open)
-            .epoch(0)
-            .build()
-            .context("failed to build the channel")
-    }
-
-    fn observed(balance: u32, ticket_index: u64, closed: bool) -> ChannelObservation {
-        ChannelObservation {
-            balance: HoprBalance::from(balance),
-            ticket_index,
-            at: std::time::Instant::now(),
-            closed,
-        }
-    }
-
-    /// Only a change that one of the node's own opens or top-ups can cause counts. A counterparty redeeming
-    /// a ticket lowers the balance and raises `ticket_index` without any write of ours resolving.
-    #[rstest]
-    #[case::channel_not_seen_before(None, 10, 0, false, true)]
-    #[case::balance_increased(Some(observed(10, 0, false)), 20, 0, false, true)]
-    #[case::channel_closed(Some(observed(10, 0, false)), 10, 0, true, true)]
-    #[case::nothing_changed(Some(observed(10, 3, false)), 10, 3, false, false)]
-    #[case::balance_decreased_by_a_redemption(Some(observed(10, 3, false)), 7, 4, false, false)]
-    #[case::only_ticket_index_changed(Some(observed(10, 3, false)), 10, 4, false, false)]
-    fn own_write_landing_should_be_shown_only_by_changes_our_writes_cause(
-        #[case] previous: Option<ChannelObservation>,
-        #[case] balance: u32,
-        #[case] ticket_index: u64,
-        #[case] is_closed: bool,
-        #[case] expected: bool,
-    ) -> anyhow::Result<()> {
-        let ch = channel(balance, ticket_index)?;
-
-        assert_eq!(
-            shows_own_write_landing(previous.as_ref(), &ch, is_closed),
-            expected,
-            "previous {:?}",
-            previous.as_ref().map(|obs| (obs.balance, obs.ticket_index, obs.closed))
-        );
-        Ok(())
     }
 }
 
@@ -483,15 +409,10 @@ where
     /// [`ConcurrencyConfig::max_concurrent_actions`] and releasing on *either*
     /// outcome cannot drift apart between the four kinds of action.  A missed
     /// release strands the slot until its lease expires.
-    ///
-    /// `spends` names the target of a write that moves wxHOPR out of the Safe (open, fund). Those also have to pass
-    /// the [`WriteStallGuard`], which refuses them while no write has resolved; closes and
-    /// finalizations return funds and are never held back.
     fn spawn_leased<K, Fut>(
         &self,
         leases: &Arc<ActionLeases<K>>,
         key: K,
-        spends: Option<SpendKey>,
         submit: impl FnOnce() -> Fut + Send + 'static,
     ) -> bool
     where
@@ -512,17 +433,6 @@ where
             leases.release_owned(&key, holder);
             return false;
         }
-        if let Some(spend) = spends
-            && !self.write_stall.admit(
-                spend,
-                self.cfg.concurrency.max_concurrent_actions,
-                &self.cfg.stall_mitigation,
-            )
-        {
-            debug!("channel-lifecycle: no chain write has resolved, skipping spending dispatch");
-            leases.release_owned(&key, holder);
-            return false;
-        }
 
         let leases = Arc::clone(leases);
         let action = async move {
@@ -539,48 +449,35 @@ where
     }
 
     /// Spawn a funding transaction for `channel`.  Returns `true` if the task
-    /// was submitted; `false` if it was already in-flight, the concurrency
-    /// cap was reached, or the [`WriteStallGuard`] is holding back spending
-    /// writes.
+    /// was submitted; `false` if it was already in-flight or the concurrency
+    /// cap was reached.
     pub(super) fn try_fund_channel(&self, channel: &ChannelEntry, topup: HoprBalance) -> bool {
         let channel_id = *channel.get_id();
         let channel = *channel;
         let chain = self.node.chain_api().clone();
-        let write_stall = Arc::clone(&self.write_stall);
-        let budget = self.cfg.concurrency.max_concurrent_actions;
 
-        self.spawn_leased(
-            &self.fund_in_flight,
-            channel_id,
-            Some(SpendKey::Fund(channel_id)),
-            move || async move {
-                debug!(%channel, %topup, "channel-lifecycle: funding channel");
-                #[cfg(all(feature = "telemetry", not(test)))]
-                super::METRIC_CHANNEL_FUNDS.increment();
+        self.spawn_leased(&self.fund_in_flight, channel_id, move || async move {
+            debug!(%channel, %topup, "channel-lifecycle: funding channel");
+            #[cfg(all(feature = "telemetry", not(test)))]
+            super::METRIC_CHANNEL_FUNDS.increment();
 
-                match chain.fund_channel(&channel_id, topup).await {
-                    Ok(confirmation) => {
-                        let _ = confirmation
-                            .await
-                            .inspect(|_| {
-                                write_stall.progress();
-                                info!(
-                                    %channel_id,
-                                    destination = %channel.destination,
-                                    %topup,
-                                    "channel-lifecycle: channel funded"
-                                )
-                            })
-                            .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"));
-                    }
-                    Err(e) => {
-                        // Nothing was queued, so this says nothing about whether the chain answers.
-                        write_stall.refund(SpendKey::Fund(channel_id), budget);
-                        warn!(%channel_id, %e, "channel-lifecycle: failed to submit funding tx")
-                    }
+            match chain.fund_channel(&channel_id, topup).await {
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| {
+                            info!(
+                                %channel_id,
+                                destination = %channel.destination,
+                                %topup,
+                                "channel-lifecycle: channel funded"
+                            )
+                        })
+                        .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"));
                 }
-            },
-        )
+                Err(e) => warn!(%channel_id, %e, "channel-lifecycle: failed to submit funding tx"),
+            }
+        })
     }
 
     /// Spawn a closure transaction for `channel`.  Returns `true` if submitted.
@@ -592,7 +489,7 @@ where
         let channel = *channel;
         let chain = self.node.chain_api().clone();
 
-        self.spawn_leased(&self.close_in_flight, channel_id, None, move || async move {
+        self.spawn_leased(&self.close_in_flight, channel_id, move || async move {
             debug!(%channel, "channel-lifecycle: closing channel");
             #[cfg(all(feature = "telemetry", not(test)))]
             super::METRIC_CHANNEL_CLOSES.increment();
@@ -626,7 +523,7 @@ where
         let channel = *channel;
         let chain = self.node.chain_api().clone();
 
-        self.spawn_leased(&self.finalize_in_flight, channel_id, None, move || async move {
+        self.spawn_leased(&self.finalize_in_flight, channel_id, move || async move {
             debug!(%channel, "channel-lifecycle: finalizing closure");
             #[cfg(all(feature = "telemetry", not(test)))]
             super::METRIC_CHANNEL_FINALIZES.increment();
@@ -711,35 +608,21 @@ where
         }
 
         let chain = chain.clone();
-        let write_stall = Arc::clone(&self.write_stall);
-        let budget = self.cfg.concurrency.max_concurrent_actions;
-        let dispatched = self.spawn_leased(
-            &self.open_in_flight,
-            dest,
-            Some(SpendKey::Open(dest)),
-            move || async move {
-                debug!(%dest, %amount, "channel-lifecycle: opening channel");
-                #[cfg(all(feature = "telemetry", not(test)))]
-                super::METRIC_CHANNEL_OPENS.increment();
+        let dispatched = self.spawn_leased(&self.open_in_flight, dest, move || async move {
+            debug!(%dest, %amount, "channel-lifecycle: opening channel");
+            #[cfg(all(feature = "telemetry", not(test)))]
+            super::METRIC_CHANNEL_OPENS.increment();
 
-                match chain.open_channel(&dest, amount).await {
-                    Ok(confirmation) => {
-                        let _ = confirmation
-                            .await
-                            .inspect(|_| {
-                                write_stall.progress();
-                                info!(destination = %dest, %amount, "channel-lifecycle: channel opened")
-                            })
-                            .inspect_err(|e| warn!(%dest, %e, "channel-lifecycle: open tx failed"));
-                    }
-                    Err(e) => {
-                        // Nothing was queued, so this says nothing about whether the chain answers.
-                        write_stall.refund(SpendKey::Open(dest), budget);
-                        warn!(%dest, %e, "channel-lifecycle: failed to submit open tx")
-                    }
+            match chain.open_channel(&dest, amount).await {
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| info!(destination = %dest, %amount, "channel-lifecycle: channel opened"))
+                        .inspect_err(|e| warn!(%dest, %e, "channel-lifecycle: open tx failed"));
                 }
-            },
-        );
+                Err(e) => warn!(%dest, %e, "channel-lifecycle: failed to submit open tx"),
+            }
+        });
         if dispatched {
             OpenAttempt::Spent(amount)
         } else {
@@ -954,15 +837,9 @@ where
             .filter_map(|ch| self.last_observed.get(ch.get_id()).map(|v| (*ch.get_id(), v.clone())))
             .collect();
 
-        // Whether any own channel shows a change that one of this node's own writes can cause. A write
-        // that landed while its event was lost shows up here, so it still counts as the chain answering.
-        let mut chain_moved = false;
-
         for ch in &all_channels {
             let id = *ch.get_id();
             let is_closed = matches!(ch.status, ChannelStatus::Closed);
-
-            chain_moved |= shows_own_write_landing(prev_observations.get(&id), ch, is_closed);
 
             // Reconcile a closure the `Closed` event may have missed. `existing_dests`
             // no longer blocks a `Closed` destination from reopening, but the reopen
@@ -995,10 +872,6 @@ where
                     at: Instant::now(),
                     closed: is_closed,
                 });
-        }
-
-        if chain_moved {
-            self.write_stall.progress();
         }
 
         // Fetch ticket economics once per tick.
@@ -3492,7 +3365,6 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
-                write_stall: Default::default(),
             }
         }
 
@@ -3619,7 +3491,6 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
-                write_stall: Default::default(),
             };
             old.close_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
             old.finalize_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
@@ -3646,7 +3517,6 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
-            write_stall: Default::default(),
         };
 
         assert!(fresh.close_in_flight.is_empty());
@@ -4090,9 +3960,7 @@ mod tests {
         inner.run_pipeline().await;
         if then_drain {
             for ch in &channels {
-                // The tick's top-up has landed: its balance event frees the slot and counts as progress.
                 inner.fund_in_flight.release(ch.get_id());
-                inner.write_stall.progress();
                 let mut drained = *ch;
                 drained.balance = HoprBalance::zero();
                 inner.on_balance_decreased(drained, *BOB).await;
@@ -4189,7 +4057,6 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
-            write_stall: Default::default(),
         }
     }
 

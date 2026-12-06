@@ -312,16 +312,6 @@ fn validate_restart_windows(cfg: &RestartGuardConfig) -> Result<(), validator::V
     }
 }
 
-/// Rejects a backoff ceiling below the first backoff, which would make the doubling meaningless.
-fn validate_stall_backoff(cfg: &StallMitigationConfig) -> Result<(), validator::ValidationError> {
-    match cfg.max_backoff < cfg.initial_backoff {
-        true => Err(validator::ValidationError::new(
-            "max_backoff must not be below initial_backoff",
-        )),
-        false => Ok(()),
-    }
-}
-
 fn validate_sizing_mode(mode: &CapacitySizingMode) -> Result<(), validator::ValidationError> {
     if let CapacitySizingMode::Probabilistic { success_probability } = mode
         && !(*success_probability >= 0.5001 && *success_probability <= 0.99999)
@@ -945,40 +935,6 @@ pub struct ConcurrencyConfig {
     #[default(Duration::from_secs(30))]
     #[validate(custom(function = "validate_non_zero"))]
     pub chain_read_timeout: Duration,
-}
-
-/// How the strategy behaves while the chain does not answer its writes.
-///
-/// A lease expiring frees its slot, but says nothing about whether the chain accepted the write. So
-/// while no open or top-up has resolved (no confirmation, no chain event for an own channel, no change
-/// in the own channels), at most [`ConcurrencyConfig::max_concurrent_actions`] of them are submitted in
-/// total across all channels, and none twice for the same channel. Beyond that, one probe write for
-/// another channel is admitted per backoff period, so a node whose every answer was lost still notices
-/// when the chain answers again. The period starts at `initial_backoff` and doubles with every probe up
-/// to `max_backoff`. Any progress restarts it. Closes and finalizations are never limited.
-///
-/// ```yaml
-/// stall_mitigation:
-///   initial_backoff: 5m
-///   max_backoff: 30m
-/// ```
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, smart_default::SmartDefault, Validate, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-#[validate(schema(function = "validate_stall_backoff"))]
-pub struct StallMitigationConfig {
-    /// Wait before the first probe write once the budget of unresolved writes is used up. Should
-    /// exceed [`ConcurrencyConfig::action_lease_timeout`]. Default: 5 min.
-    #[serde(with = "humantime_serde")]
-    #[default(Duration::from_secs(5 * 60))]
-    #[validate(custom(function = "validate_non_zero"))]
-    pub initial_backoff: Duration,
-
-    /// Longest wait between probe writes. Default: 30 min.
-    #[serde(with = "humantime_serde")]
-    #[default(Duration::from_secs(30 * 60))]
-    #[validate(custom(function = "validate_non_zero"))]
-    pub max_backoff: Duration,
 }
 
 /// Per-axis weights for the multi-objective channel selector.
@@ -1882,42 +1838,6 @@ mod config_tests {
         );
     }
 
-    /// A zero backoff would admit a probe write on every tick, which is the unbounded resubmission the
-    /// stall guard exists to stop, and a ceiling below the first backoff contradicts the doubling.
-    #[rstest]
-    #[case::zero_initial(Duration::ZERO, Duration::from_secs(60))]
-    #[case::zero_max(Duration::from_secs(60), Duration::ZERO)]
-    #[case::max_below_initial(Duration::from_secs(60), Duration::from_secs(30))]
-    fn stall_mitigation_config_should_reject_unusable_backoffs(
-        #[case] initial_backoff: Duration,
-        #[case] max_backoff: Duration,
-    ) {
-        use validator::Validate as _;
-
-        let stall_mitigation = StallMitigationConfig {
-            initial_backoff,
-            max_backoff,
-        };
-
-        assert!(stall_mitigation.validate().is_err(), "the backoffs must be rejected");
-        assert!(
-            ChannelLifecycleConfig {
-                stall_mitigation,
-                ..Default::default()
-            }
-            .validate()
-            .is_err(),
-            "and must be rejected through the top-level config too"
-        );
-    }
-
-    #[test]
-    fn stall_mitigation_config_should_accept_its_defaults() {
-        use validator::Validate as _;
-
-        assert!(StallMitigationConfig::default().validate().is_ok());
-    }
-
     #[test]
     fn concurrency_config_should_accept_its_defaults() {
         use validator::Validate as _;
@@ -2414,8 +2334,6 @@ pub struct ChannelLifecycleConfig {
     pub restart: RestartGuardConfig,
     #[validate(nested)]
     pub concurrency: ConcurrencyConfig,
-    #[validate(nested)]
-    pub stall_mitigation: StallMitigationConfig,
     /// Open/close selection policy.  Defaults to the original weighted-sum selector.
     #[default(SelectorProfile::Default)]
     pub selector: SelectorProfile,
