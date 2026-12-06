@@ -9,7 +9,9 @@
 //! - the wrapped strategy is not polled, so it starts no new work, and
 //! - its reported state is at least [`StrategyState::Degraded`].
 //!
-//! Work the strategy already spawned keeps running; only the strategy itself pauses. When the chain is
+//! A strategy whose events must not be missed is wrapped with [`ChainAware::reporting_only`] instead: it keeps
+//! running and only reports the state. Work the strategy already spawned keeps running; only the strategy itself
+//! pauses. When the chain is
 //! `Ready` again the strategy continues where it stopped. Events that arrived meanwhile may have been
 //! dropped by the lossy event channel, which every strategy already tolerates through its periodic scan.
 
@@ -89,13 +91,13 @@ impl Strategy for Boxed {
     }
 }
 
-/// [`ChainAware::new`] for a strategy that is already boxed.
+/// A reporting-only [`ChainAware`] for a strategy that is already boxed.
 #[cfg(feature = "strategy-pix")]
 pub(crate) fn wrap_boxed<N>(inner: Box<dyn Strategy + Send>, node: Arc<N>) -> Box<dyn Strategy + Send>
 where
     N: HasChainApi + Send + Sync + 'static,
 {
-    Box::new(ChainAware::new(Boxed(inner), node))
+    Box::new(ChainAware::new(Boxed(inner), node).reporting_only())
 }
 
 /// A strategy that pauses, and reports `Degraded`, while the chain status is not `Ready`.
@@ -125,8 +127,8 @@ impl<S: Strategy, N: HasChainApi> ChainAware<S, N> {
 
     /// Only reports the state; the strategy keeps running while the chain is not ready.
     ///
-    /// For a strategy that would lose work by pausing: one driven purely by events that the lossy
-    /// event channel drops while nothing consumes them.
+    /// For a strategy that would lose work by pausing: one driven by events that the lossy event channel
+    /// drops while nothing consumes them, such as a recovered private key or a ticket to redeem.
     pub(crate) fn reporting_only(mut self) -> Self {
         self.pauses = false;
         self
