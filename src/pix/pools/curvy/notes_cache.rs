@@ -50,13 +50,12 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
         }
     }
 
-    async fn download_whole_tree(
-        &self,
-        cache: &mut Option<CachedTree>,
-        started: Instant,
-    ) -> ChainResult<Option<NotesTreeSnapshot>> {
+    /// Replaces the cache with the whole tree and returns how many leaves it read.
+    async fn download_whole_tree(&self, cache: &mut Option<CachedTree>) -> ChainResult<usize> {
+        // Cleared first: a cancelled download then leaves an empty cache, never a mismatched one.
+        *cache = None;
         let Some(snapshot) = self.inner.notes_tree_snapshot().await? else {
-            return Ok(None);
+            return Ok(0);
         };
         let fields = parse_leaves(&snapshot.leaves)?;
         // A full rebuild is ~16 µs per leaf, too long for a runtime worker.
@@ -69,20 +68,14 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
                 snapshot.notes_root
             )));
         }
-        tracing::info!(
-            mode = "full",
-            fetched = snapshot.leaves.len(),
-            leaves = snapshot.leaves.len(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "read the Curvy notes tree"
-        );
-        let cached = cache.insert(CachedTree {
+        let fetched = snapshot.leaves.len();
+        *cache = Some(CachedTree {
             checkpoint: snapshot.checkpoint,
             notes_root: snapshot.notes_root,
             leaves: snapshot.leaves,
             tree,
         });
-        Ok(Some(cached.snapshot()))
+        Ok(fetched)
     }
 
     /// Appends the leaves added since the previous read; `None` when the cache no longer matches Blokli.
@@ -111,7 +104,8 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
         for field in new_fields {
             cached.tree.insert(field);
         }
-        cached.leaves.extend(new_leaves.iter().cloned());
+        let fetched = new_leaves.len();
+        cached.leaves.extend(new_leaves);
         let local_root = fr_to_dec(&cached.tree.root());
         if local_root != notes_root {
             tracing::warn!(
@@ -124,7 +118,7 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
         }
         cached.checkpoint = checkpoint.block_hash.0;
         cached.notes_root = notes_root;
-        Ok(Some(new_leaves.len()))
+        Ok(Some(fetched))
     }
 
     /// The decimal note ids of leaves `from..total`, all read at `checkpoint`.
@@ -187,26 +181,26 @@ impl<C: BlokliQueryClient + Send + Sync> NoteIndexSource for CachedBlokliNotes<C
         let started = Instant::now();
         // Held across the download, so a read that arrives meanwhile waits and then fetches only the new leaves.
         let mut cache = self.cache.lock().await;
-        let Some(cached) = cache.as_mut() else {
-            return self.download_whole_tree(&mut cache, started).await;
+        let extended = match cache.as_mut() {
+            Some(cached) => self.extend(cached).await?,
+            None => None,
         };
-        let Some(fetched) = self.extend(cached).await? else {
-            // Cleared first: a cancelled download then leaves an empty cache, never a mismatched one.
-            *cache = None;
-            return self.download_whole_tree(&mut cache, started).await;
+        let (mode, fetched) = match extended {
+            Some(fetched) => ("delta", fetched),
+            None => ("full", self.download_whole_tree(&mut cache).await?),
         };
 
         // Silent when nothing was fetched: `sync()` re-reads up to 20 times while the tree lags.
         if fetched > 0 {
             tracing::info!(
-                mode = "delta",
+                mode,
                 fetched,
-                leaves = cached.leaves.len(),
+                leaves = cache.as_ref().map_or(0, |cached| cached.leaves.len()),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "read the Curvy notes tree"
             );
         }
-        Ok(Some(cached.snapshot()))
+        Ok(cache.as_ref().map(CachedTree::snapshot))
     }
 }
 
@@ -249,15 +243,9 @@ mod tests {
         format!("0x{value:064x}")
     }
 
-    fn root_hex(leaves: &[u64]) -> String {
+    fn root(leaves: &[u64]) -> Fr {
         let fields: Vec<Fr> = leaves.iter().map(|leaf| Fr::from(*leaf)).collect();
-        let root = fr_to_biguint(&Imt::from_leaves(NOTES_TREE_DEPTH, &fields).root());
-        format!("0x{:0>64}", root.to_str_radix(16))
-    }
-
-    fn root_dec(leaves: &[u64]) -> String {
-        let fields: Vec<Fr> = leaves.iter().map(|leaf| Fr::from(*leaf)).collect();
-        fr_to_dec(&Imt::from_leaves(NOTES_TREE_DEPTH, &fields).root())
+        Imt::from_leaves(NOTES_TREE_DEPTH, &fields).root()
     }
 
     fn checkpoint_response(state: &FakeBlokli) -> serde_json::Value {
@@ -265,7 +253,7 @@ mod tests {
         let notes_root = if state.wrong_root {
             hex32(7u64)
         } else {
-            root_hex(&state.leaves)
+            format!("0x{:0>64}", fr_to_biguint(&root(&state.leaves)).to_str_radix(16))
         };
         serde_json::json!({"data": {"curvySyncCheckpoint": {
             "__typename": "CurvySyncCheckpoint",
@@ -341,15 +329,25 @@ mod tests {
         .await
     }
 
-    fn cache_for(server: &Server) -> CachedBlokliNotes<blokli_client::BlokliClient> {
+    type Cache = CachedBlokliNotes<blokli_client::BlokliClient>;
+
+    /// A cache that has read leaves 11, 12, 13 once from a fake Blokli.
+    async fn primed_cache() -> (Arc<parking_lot::Mutex<FakeBlokli>>, Server, Cache) {
+        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
+            leaves: vec![11, 12, 13],
+            ..Default::default()
+        }));
+        let server = fake_blokli(state.clone()).await;
         let inner = Arc::new(curvy_chain_blokli::BlokliChain::new(
             server.url.as_str().trim_end_matches('/'),
         ));
         let blokli = Arc::new(blokli_client::BlokliClient::new(server.url.clone(), Default::default()));
-        CachedBlokliNotes::new(inner, blokli)
+        let cache = CachedBlokliNotes::new(inner, blokli);
+        read(&cache).await;
+        (state, server, cache)
     }
 
-    async fn read(cache: &CachedBlokliNotes<blokli_client::BlokliClient>) -> NotesTreeSnapshot {
+    async fn read(cache: &Cache) -> NotesTreeSnapshot {
         cache.notes_tree_snapshot().await.unwrap().unwrap()
     }
 
@@ -359,19 +357,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_read_fetches_only_the_new_leaves() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         state.lock().leaves.extend([14, 15]);
         let snapshot = read(&cache).await;
 
         assert_eq!(snapshot.leaves, decimal_ids(&[11, 12, 13, 14, 15]));
-        assert_eq!(snapshot.notes_root, root_dec(&[11, 12, 13, 14, 15]));
+        assert_eq!(snapshot.notes_root, fr_to_dec(&root(&[11, 12, 13, 14, 15])));
         let state = state.lock();
         assert_eq!(state.whole_tree_reads, 1);
         assert_eq!(state.new_leaf_reads_from, vec![3]);
@@ -379,18 +370,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_checkpoint_reads_no_notes_pages() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
+        let (state, _server, cache) = primed_cache().await;
+        let snapshot = read(&cache).await;
 
-        let first = read(&cache).await;
-        let second = read(&cache).await;
-
-        assert_eq!(second.leaves, first.leaves);
-        assert_eq!(second.notes_root, first.notes_root);
+        assert_eq!(snapshot.leaves, decimal_ids(&[11, 12, 13]));
+        assert_eq!(snapshot.notes_root, fr_to_dec(&root(&[11, 12, 13])));
         let state = state.lock();
         assert_eq!(state.whole_tree_reads, 1);
         assert!(state.new_leaf_reads_from.is_empty());
@@ -398,14 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rewritten_cached_leaf_downloads_the_whole_tree_once() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         state.lock().leaves = vec![11, 22, 13, 14];
         let snapshot = read(&cache).await;
 
@@ -415,14 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_that_never_matches_fails_after_one_more_download() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         state.lock().wrong_root = true;
         let result = cache.notes_tree_snapshot().await;
 
@@ -432,14 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_shrunk_tree_downloads_the_whole_tree_once() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         state.lock().leaves = vec![11, 12];
         let snapshot = read(&cache).await;
 
@@ -451,14 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_notes_page_fails_and_leaves_the_cache_as_it_was() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         {
             let mut state = state.lock();
             state.leaves.push(14);
@@ -475,14 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_read_leaves_the_cache_as_it_was() {
-        let state = Arc::new(parking_lot::Mutex::new(FakeBlokli {
-            leaves: vec![11, 12, 13],
-            ..Default::default()
-        }));
-        let server = fake_blokli(state.clone()).await;
-        let cache = cache_for(&server);
-
-        read(&cache).await;
+        let (state, _server, cache) = primed_cache().await;
         {
             let mut state = state.lock();
             state.leaves.push(14);

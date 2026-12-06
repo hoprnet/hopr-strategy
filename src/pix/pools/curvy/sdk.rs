@@ -1456,15 +1456,14 @@ pub(super) fn blokli_http_client(url: &Url, addr: std::net::SocketAddr) -> anyho
         .map_err(|error| anyhow::anyhow!("could not build the Curvy pool's Blokli HTTP client: {error}"))
 }
 
-/// Constructs a Curvy client whose reads and submissions go through `blokli` — except, when
-/// `notes` is given, the note index the SDK rebuilds its tree from (the adapter passes
+/// Constructs a Curvy client whose reads and submissions go through `blokli`, except the note
+/// index the SDK rebuilds its tree from, which `notes` serves (the adapter passes
 /// `CachedBlokliNotes` or [`CurvyNoteSource::CurvyIndexer`]'s client).
 pub fn blokli_curvy_client(
     blokli: Arc<curvy_chain_blokli::BlokliChain>,
     endpoints: &CurvyChainEndpoints,
-    notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>>,
+    notes: Arc<dyn curvy_chain_api::NoteIndexSource>,
 ) -> Arc<CurvyClient> {
-    let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = notes.unwrap_or_else(|| blokli.clone());
     Arc::new(CurvyClient::new(
         blokli.clone(),
         blokli.clone(),
@@ -1631,7 +1630,7 @@ where
                         )))
                     }
                 };
-                let client = blokli_curvy_client(chain, &endpoints, Some(notes));
+                let client = blokli_curvy_client(chain, &endpoints, notes);
                 Ok((client, endpoints))
             })
             .await
@@ -4111,19 +4110,9 @@ mod tests {
             token_address: format!("0x{}", "03".repeat(20)),
             chain_id: 100,
         };
-        assert!(
-            adapter
-                .client
-                .set((
-                    blokli_curvy_client(
-                        Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/'))),
-                        &endpoints,
-                        None
-                    ),
-                    endpoints
-                ))
-                .is_ok()
-        );
+        let chain = Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/')));
+        let client = blokli_curvy_client(chain.clone(), &endpoints, chain);
+        assert!(adapter.client.set((client, endpoints)).is_ok());
         Ok(adapter)
     }
 
