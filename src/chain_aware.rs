@@ -126,7 +126,10 @@ where
                 while ticks.next().await.is_some() {
                     let status = HasChainApi::status(&*node);
                     let ready = status.is_ready();
-                    state.store(inner_state.load(Ordering::Relaxed).max(state_for(&status)), Ordering::Relaxed);
+                    state.store(
+                        inner_state.load(Ordering::Relaxed).max(state_for(&status)),
+                        Ordering::Relaxed,
+                    );
 
                     if open.swap(ready, Ordering::AcqRel) != ready {
                         if ready {
@@ -177,8 +180,8 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        BlokliTestClient, BlokliTestStateBuilder, ChainStatusControl, FullStateEmulator, LifecycleNode, TestChainConnector,
-        create_test_blokli_connector,
+        BlokliTestClient, BlokliTestStateBuilder, ChainStatusControl, FullStateEmulator, LifecycleNode,
+        TestChainConnector, create_test_blokli_connector,
     };
 
     const POLL: Duration = Duration::from_millis(20);
@@ -304,7 +307,10 @@ mod tests {
         let mut fx = fixture(ComponentStatus::Ready).await?;
         let (_, task) = start(&mut fx);
         tokio::time::sleep(POLL * 5).await;
-        assert!(fx.steps.load(Ordering::Relaxed) > 0, "it works while the chain is ready");
+        assert!(
+            fx.steps.load(Ordering::Relaxed) > 0,
+            "it works while the chain is ready"
+        );
 
         fx.status.set(degraded());
         tokio::time::sleep(POLL * 4).await;

@@ -128,21 +128,21 @@ pub struct LifecycleNode<C, G = EmptyGraph, V = EmptyNetworkView> {
 /// out, so a test of the strategy can assume the chain reports it and check what the strategy does about
 /// it. Clones share the same setting.
 #[derive(Clone, Debug, Default)]
-pub struct ChainStatusControl(std::sync::Arc<parking_lot::Mutex<Option<ComponentStatus>>>);
+pub struct ChainStatusControl(std::sync::Arc<std::sync::Mutex<Option<ComponentStatus>>>);
 
 impl ChainStatusControl {
     /// Makes the node report `status` until [`ChainStatusControl::reset`].
     pub fn set(&self, status: ComponentStatus) {
-        *self.0.lock() = Some(status);
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
     }
 
     /// Makes the node report the chain's own status again.
     pub fn reset(&self) {
-        *self.0.lock() = None;
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     fn get(&self) -> Option<ComponentStatus> {
-        self.0.lock().clone()
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
