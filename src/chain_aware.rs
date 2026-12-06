@@ -65,6 +65,39 @@ impl Future for Gated<'_> {
     }
 }
 
+/// A boxed strategy, so a builder that already returns one can be wrapped without a new bound on `Box`.
+struct Boxed(Box<dyn Strategy + Send>);
+
+impl std::fmt::Display for Boxed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[async_trait::async_trait]
+impl Strategy for Boxed {
+    async fn run(&mut self) -> crate::errors::Result<()> {
+        self.0.run().await
+    }
+
+    fn state(&self) -> StrategyState {
+        self.0.state()
+    }
+
+    fn state_handle(&self) -> Arc<AtomicStrategyState> {
+        self.0.state_handle()
+    }
+}
+
+/// [`ChainAware::new`] for a strategy that is already boxed.
+#[cfg(feature = "strategy-pix")]
+pub(crate) fn wrap_boxed<N>(inner: Box<dyn Strategy + Send>, node: Arc<N>) -> Box<dyn Strategy + Send>
+where
+    N: HasChainApi + Send + Sync + 'static,
+{
+    Box::new(ChainAware::new(Boxed(inner), node))
+}
+
 /// A strategy that pauses, and reports `Degraded`, while the chain status is not `Ready`.
 pub(crate) struct ChainAware<S, N> {
     inner: S,
