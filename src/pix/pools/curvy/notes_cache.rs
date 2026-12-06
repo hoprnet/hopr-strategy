@@ -234,9 +234,17 @@ mod tests {
         leaves: Vec<u64>,
         wrong_root: bool,
         hold_new_leaves: bool,
-        empty_new_leaf_pages: bool,
+        new_leaf_fault: Option<PageFault>,
         whole_tree_reads: usize,
         new_leaf_reads_from: Vec<u64>,
+    }
+
+    /// How the fake Blokli breaks the pages of new leaves.
+    #[derive(Clone, Copy, Debug)]
+    enum PageFault {
+        Empty,
+        OtherCheckpoint,
+        SkippedLeaf,
     }
 
     fn hex32(value: impl std::fmt::LowerHex) -> String {
@@ -318,12 +326,20 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 let state = state.lock();
-                let first = if reads_new_leaves && state.empty_new_leaf_pages {
+                let fault = state.new_leaf_fault.filter(|_| reads_new_leaves);
+                let first = if matches!(fault, Some(PageFault::Empty)) {
                     0
                 } else {
                     first
                 };
-                Some((200, notes_response(&state, from, first)))
+                let mut response = notes_response(&state, from, first);
+                let page = &mut response["data"]["curvySyncNotes"];
+                match fault {
+                    Some(PageFault::OtherCheckpoint) => page["checkpoint"] = hex32(999u64).into(),
+                    Some(PageFault::SkippedLeaf) => page["notes"][0]["leafIndex"] = (from + 1).to_string().into(),
+                    Some(PageFault::Empty) | None => {}
+                }
+                Some((200, response))
             }
         })
         .await
@@ -413,20 +429,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_notes_page_fails_and_leaves_the_cache_as_it_was() {
-        let (state, _server, cache) = primed_cache().await;
-        {
-            let mut state = state.lock();
-            state.leaves.push(14);
-            state.empty_new_leaf_pages = true;
-        }
-        let stalled = cache.notes_tree_snapshot().await;
-        assert!(matches!(stalled, Err(ChainError::Decode(_))), "{stalled:?}");
-        state.lock().empty_new_leaf_pages = false;
-        let snapshot = read(&cache).await;
+    async fn a_malformed_notes_page_fails_and_leaves_the_cache_as_it_was() {
+        for fault in [PageFault::Empty, PageFault::OtherCheckpoint, PageFault::SkippedLeaf] {
+            let (state, _server, cache) = primed_cache().await;
+            {
+                let mut state = state.lock();
+                state.leaves.push(14);
+                state.new_leaf_fault = Some(fault);
+            }
+            let failed = cache.notes_tree_snapshot().await;
+            assert!(matches!(failed, Err(ChainError::Decode(_))), "{fault:?}: {failed:?}");
+            state.lock().new_leaf_fault = None;
+            let snapshot = read(&cache).await;
 
-        assert_eq!(snapshot.leaves, decimal_ids(&[11, 12, 13, 14]));
-        assert_eq!(state.lock().whole_tree_reads, 1);
+            assert_eq!(snapshot.leaves, decimal_ids(&[11, 12, 13, 14]), "{fault:?}");
+            assert_eq!(state.lock().whole_tree_reads, 1, "{fault:?}");
+        }
     }
 
     #[tokio::test]
