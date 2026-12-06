@@ -38,6 +38,12 @@
 
 #[cfg(feature = "strategy-auto-approval")]
 pub mod auto_approval;
+#[cfg(any(
+    feature = "strategy-auto-funding",
+    feature = "strategy-auto-redeeming",
+    feature = "strategy-closure-finalizer"
+))]
+mod chain_aware;
 #[cfg(feature = "strategy-auto-funding")]
 pub mod auto_funding;
 #[cfg(feature = "strategy-auto-redeeming")]

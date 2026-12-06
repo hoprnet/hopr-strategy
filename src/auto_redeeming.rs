@@ -30,6 +30,7 @@ use serde_with::{DisplayFromStr, serde_as};
 use validator::Validate;
 
 use crate::{
+    chain_aware::ChainAware,
     errors::{StrategyError, StrategyError::CriteriaNotSatisfied},
     strategy::Strategy as StrategyTrait,
 };
@@ -134,12 +135,15 @@ impl AutoRedeemingStrategy {
     {
         StrategyError::validate_config(&self.cfg)?;
 
-        Ok(Box::new(AutoRedeemingStrategyInner {
-            cfg: self.cfg,
-            interval: self.interval,
+        Ok(Box::new(ChainAware::new(
+            AutoRedeemingStrategyInner {
+                cfg: self.cfg,
+                interval: self.interval,
+                node: node.clone(),
+                running_redemptions: new_redemption_cache(),
+            },
             node,
-            running_redemptions: new_redemption_cache(),
-        }))
+        )))
     }
 }
 
