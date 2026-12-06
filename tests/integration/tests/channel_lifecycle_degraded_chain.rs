@@ -288,11 +288,13 @@ async fn strategy_should_resume_writing_when_the_chain_reports_ready_again(fixtu
         any_open,
     )
     .await?;
-    assert_ne!(
-        running.state(),
-        StrategyState::Degraded,
-        "the strategy must report running again once the chain is ready"
-    );
+    // The state is published at the end of a tick, a moment after the first open lands.
+    let state = running.state.clone();
+    poll_until("strategy reports running again", timeouts.action, TICK, || {
+        let state = state.clone();
+        async move { Ok((state.load(Ordering::Relaxed) != StrategyState::Degraded).then_some(())) }
+    })
+    .await?;
 
     anyhow::ensure!(
         !running.handle.is_finished(),

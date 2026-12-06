@@ -433,6 +433,12 @@ where
             leases.release_owned(&key, holder);
             return false;
         }
+        // Read again here, where every write passes: a tick that began on a ready chain can reach its
+        // dispatches after the chain has degraded.
+        if !self.chain_is_ready() {
+            leases.release_owned(&key, holder);
+            return false;
+        }
 
         let leases = Arc::clone(leases);
         let action = async move {
@@ -4051,10 +4057,19 @@ mod tests {
         Ok(())
     }
 
-    /// Runs one tick on a healthy chain so the strategy knows its funding economics, then drains the
-    /// allowlisted channel and reports whether the event-driven top-up went out. The chain reports
-    /// `chain_status` from the moment the drain event arrives.
-    async fn event_driven_top_up_with_chain(chain_status: ComponentStatus) -> anyhow::Result<bool> {
+    /// How a top-up is started in [`top_up_with_chain`].
+    #[derive(Clone, Copy)]
+    enum TopUpPath {
+        /// A balance-decrease event for a drained channel.
+        Event,
+        /// A direct dispatch, as a tick that began on a ready chain makes after the chain has degraded.
+        Direct,
+    }
+
+    /// Runs one tick on a healthy chain so the strategy knows its funding economics, then starts a
+    /// top-up of the allowlisted channel through `path` and reports whether it went out. The chain
+    /// reports `chain_status` from the moment that happens.
+    async fn top_up_with_chain(chain_status: ComponentStatus, path: TopUpPath) -> anyhow::Result<bool> {
         let channel = ChannelEntry::builder()
             .between(*BOB, *ALICE)
             .amount(5_u32)
@@ -4098,15 +4113,19 @@ mod tests {
 
         let mut drained = channel;
         drained.balance = HoprBalance::zero();
-        inner.on_balance_decreased(drained, *BOB).await;
-
-        Ok(inner.fund_in_flight.is_held(channel.get_id()))
+        Ok(match path {
+            TopUpPath::Event => {
+                inner.on_balance_decreased(drained, *BOB).await;
+                inner.fund_in_flight.is_held(channel.get_id())
+            }
+            TopUpPath::Direct => inner.try_fund_channel(&drained, HoprBalance::new_base(1)),
+        })
     }
 
     #[tokio::test]
     async fn event_driven_top_up_is_paused_while_the_chain_is_not_ready() -> anyhow::Result<()> {
         assert!(
-            !event_driven_top_up_with_chain(ComponentStatus::Degraded("writes stalled".into())).await?,
+            !top_up_with_chain(ComponentStatus::Degraded("writes stalled".into()), TopUpPath::Event).await?,
             "a degraded chain must not get a top-up"
         );
         Ok(())
@@ -4115,8 +4134,97 @@ mod tests {
     #[tokio::test]
     async fn event_driven_top_up_goes_out_while_the_chain_is_ready() -> anyhow::Result<()> {
         assert!(
-            event_driven_top_up_with_chain(ComponentStatus::Ready).await?,
+            top_up_with_chain(ComponentStatus::Ready, TopUpPath::Event).await?,
             "the same drain on a ready chain is topped up, so the pause above is the status and nothing else"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_is_refused_when_the_chain_degrades_after_the_tick_started() -> anyhow::Result<()> {
+        assert!(
+            !top_up_with_chain(ComponentStatus::Degraded("writes stalled".into()), TopUpPath::Direct).await?,
+            "the write must not be submitted once the chain reports degraded, whatever the tick saw at its start"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_goes_out_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            top_up_with_chain(ComponentStatus::Ready, TopUpPath::Direct).await?,
+            "the same dispatch on a ready chain is submitted, so the refusal above is the status and nothing else"
+        );
+        Ok(())
+    }
+
+    /// Whether the finalize pass closed an elapsed `PendingToClose` channel, on a chain that reports
+    /// `chain_status` from the first tick.
+    async fn finalization_done_with_chain(chain_status: ComponentStatus) -> anyhow::Result<bool> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+            ))
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.finalizer.enabled = true;
+        // The channel's notice period ended a minute ago; the finalizer waits this long beyond it.
+        cfg.finalizer.max_closure_overdue = Duration::ZERO;
+
+        let network = crate::testing::TestNetworkView::new();
+        network.connect(&ALICE);
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        node.chain_status().set(chain_status);
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        inner.run_pipeline().await;
+        // The write runs in a spawned task and the simulator confirms at once.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        use hopr_api::chain::ChainReadChannelOperations as _;
+        Ok(connector
+            .channel_by_parties(&BOB, &ALICE)?
+            .is_some_and(|ch| ch.status == ChannelStatus::Closed))
+    }
+
+    #[tokio::test]
+    async fn finalization_is_paused_while_the_chain_is_not_ready() -> anyhow::Result<()> {
+        assert!(
+            !finalization_done_with_chain(ComponentStatus::Degraded("writes stalled".into())).await?,
+            "a degraded chain must not get a finalization"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalization_starts_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            finalization_done_with_chain(ComponentStatus::Ready).await?,
+            "the same channel is finalized on a ready chain, so the pause above is the status and nothing else"
         );
         Ok(())
     }

@@ -135,7 +135,12 @@ impl AutoRedeemingStrategy {
     {
         StrategyError::validate_config(&self.cfg)?;
 
-        Ok(Box::new(ChainAware::new(
+        // With `redeem_on_winning` a ticket is redeemed only on its winning event, and there is no periodic
+        // scan to find one that was missed. Pausing stops the event stream from being read, so an event
+        // that the lossy channel drops meanwhile would leave its ticket unredeemed for good: the strategy
+        // only reports the chain's state then, and keeps running.
+        let report_only = self.cfg.redeem_on_winning;
+        let strategy = ChainAware::new(
             AutoRedeemingStrategyInner {
                 cfg: self.cfg,
                 interval: self.interval,
@@ -143,7 +148,12 @@ impl AutoRedeemingStrategy {
                 running_redemptions: new_redemption_cache(),
             },
             node,
-        )))
+        );
+        Ok(Box::new(if report_only {
+            strategy.reporting_only()
+        } else {
+            strategy
+        }))
     }
 }
 

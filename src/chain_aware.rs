@@ -105,6 +105,8 @@ pub(crate) struct ChainAware<S, N> {
     inner_state: Arc<AtomicStrategyState>,
     state: Arc<AtomicStrategyState>,
     poll_interval: Duration,
+    /// Whether the strategy is also paused, not only reported degraded, while the chain is not ready.
+    pauses: bool,
 }
 
 impl<S: Strategy, N: HasChainApi> ChainAware<S, N> {
@@ -117,7 +119,17 @@ impl<S: Strategy, N: HasChainApi> ChainAware<S, N> {
             inner_state,
             state,
             poll_interval: CHAIN_STATUS_POLL,
+            pauses: true,
         }
+    }
+
+    /// Only reports the state; the strategy keeps running while the chain is not ready.
+    ///
+    /// For a strategy that would lose work by pausing: one driven purely by events that the lossy
+    /// event channel drops while nothing consumes them.
+    pub(crate) fn reporting_only(mut self) -> Self {
+        self.pauses = false;
+        self
     }
 
     #[cfg(test)]
@@ -147,7 +159,8 @@ where
     N: HasChainApi + Send + Sync + 'static,
 {
     async fn run(&mut self) -> crate::errors::Result<()> {
-        let open = Arc::new(AtomicBool::new(HasChainApi::status(&*self.node).is_ready()));
+        let pauses = self.pauses;
+        let open = Arc::new(AtomicBool::new(!pauses || HasChainApi::status(&*self.node).is_ready()));
         let waker = Arc::new(AtomicWaker::new());
 
         let mirror = {
@@ -159,13 +172,14 @@ where
                 while ticks.next().await.is_some() {
                     let status = HasChainApi::status(&*node);
                     let ready = status.is_ready();
+                    let runs = ready || !pauses;
                     state.store(
                         inner_state.load(Ordering::Relaxed).max(state_for(&status)),
                         Ordering::Relaxed,
                     );
 
-                    if open.swap(ready, Ordering::AcqRel) != ready {
-                        if ready {
+                    if open.swap(runs, Ordering::AcqRel) != runs {
+                        if runs {
                             tracing::info!("chain is ready again; resuming the strategy");
                             waker.wake();
                         } else {
@@ -351,6 +365,23 @@ mod tests {
         tokio::time::sleep(POLL * 10).await;
 
         assert_eq!(paused_at, fx.steps.load(Ordering::Relaxed));
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chain_aware_reporting_only_should_keep_running_but_report_degraded() -> anyhow::Result<()> {
+        let mut fx = fixture(degraded()).await?;
+        fx.strategy = fx.strategy.take().map(ChainAware::reporting_only);
+        let (state, task) = start(&mut fx);
+
+        tokio::time::sleep(POLL * 10).await;
+
+        assert!(
+            fx.steps.load(Ordering::Relaxed) > 0,
+            "a strategy that only reports must keep working"
+        );
+        assert_eq!(state.load(Ordering::Relaxed), StrategyState::Degraded);
         task.abort();
         Ok(())
     }
