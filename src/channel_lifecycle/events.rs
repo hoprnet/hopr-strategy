@@ -44,6 +44,9 @@ where
         if self.is_outside_allowlist(&ch.destination) {
             return;
         }
+        if !self.chain_is_ready() {
+            return;
+        }
 
         self.last_observed
             .entry(*ch.get_id())

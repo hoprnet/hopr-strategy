@@ -785,6 +785,16 @@ where
         }
     }
 
+    /// Whether the chain reports itself ready. Logs the status when it is not.
+    pub(super) fn chain_is_ready(&self) -> bool {
+        let status = HasChainApi::status(&*self.node);
+        if status.is_ready() {
+            return true;
+        }
+        debug!(%status, "channel-lifecycle: chain is not ready, pausing chain actions");
+        false
+    }
+
     async fn pipeline_inner(&self) -> crate::errors::Result<()> {
         let chain = self.node.chain_api();
         let me = *chain.me();
@@ -797,6 +807,15 @@ where
         // Reclaim slots of operations that never reported back, so this tick's
         // budget and per-channel checks see only genuinely pending work.
         self.sweep_action_leases();
+
+        // While the chain reports anything but ready (for example writes that keep timing out), every
+        // chain action is paused, and the strategy says so. The chain connector is what detects the
+        // trouble; acting on stale views or an unanswered write path only builds a backlog that lands
+        // when the chain recovers.
+        if !self.chain_is_ready() {
+            state.set(StrategyState::Degraded);
+            return Ok(());
+        }
 
         // One budget for every read this tick makes, not one each: see `read`.
         let deadline = self.read_deadline();
@@ -4028,6 +4047,76 @@ mod tests {
         assert!(
             !chris && !dave,
             "channels outside the allowlist must not be topped up on the event"
+        );
+        Ok(())
+    }
+
+    /// Runs one tick on a healthy chain so the strategy knows its funding economics, then drains the
+    /// allowlisted channel and reports whether the event-driven top-up went out. The chain reports
+    /// `chain_status` from the moment the drain event arrives.
+    async fn event_driven_top_up_with_chain(chain_status: ComponentStatus) -> anyhow::Result<bool> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 1;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.closure.close_max_concurrent = 0;
+        cfg.eligibility.allowlist = Some(HashSet::from([*ALICE]));
+
+        let network = crate::testing::TestNetworkView::new();
+        network.connect(&ALICE);
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        inner.run_pipeline().await;
+        inner.fund_in_flight.release(channel.get_id());
+        status.set(chain_status);
+
+        let mut drained = channel;
+        drained.balance = HoprBalance::zero();
+        inner.on_balance_decreased(drained, *BOB).await;
+
+        Ok(inner.fund_in_flight.is_held(channel.get_id()))
+    }
+
+    #[tokio::test]
+    async fn event_driven_top_up_is_paused_while_the_chain_is_not_ready() -> anyhow::Result<()> {
+        assert!(
+            !event_driven_top_up_with_chain(ComponentStatus::Degraded("writes stalled".into())).await?,
+            "a degraded chain must not get a top-up"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_driven_top_up_goes_out_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            event_driven_top_up_with_chain(ComponentStatus::Ready).await?,
+            "the same drain on a ready chain is topped up, so the pause above is the status and nothing else"
         );
         Ok(())
     }
