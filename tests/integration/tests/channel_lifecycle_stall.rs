@@ -92,7 +92,8 @@ fn stalled_chain_config(probe_interval: Duration) -> ChannelLifecycleConfig {
     cfg.finalizer.enabled = false;
     cfg.concurrency.max_concurrent_actions = BUDGET;
     cfg.concurrency.action_lease_timeout = LEASE;
-    cfg.concurrency.stall_probe_interval = probe_interval;
+    cfg.stall_mitigation.initial_backoff = probe_interval;
+    cfg.stall_mitigation.max_backoff = probe_interval;
     cfg.concurrency.chain_read_timeout = READ_BUDGET;
     cfg
 }
@@ -250,8 +251,8 @@ async fn strategy_should_not_exceed_its_budget_of_spending_writes_while_no_write
     Ok(())
 }
 
-/// The same limit holds for top-ups: an underfunded channel whose funding never answers is not funded again every
-/// time the lease expires.
+/// The same holds for top-ups: an underfunded channel whose funding never answers is not funded again every time
+/// the lease expires. One unresolved write per channel is all the strategy submits, however long the silence.
 #[rstest]
 #[test_log::test(tokio::test)]
 async fn strategy_should_not_exceed_its_budget_of_top_ups_while_no_write_resolves(
@@ -278,7 +279,7 @@ async fn strategy_should_not_exceed_its_budget_of_top_ups_while_no_write_resolve
     .await?;
     let faults = silent.scenario.connector.faults();
 
-    // The budget is spent on repeated top-ups of the one channel and the strategy starts holding back.
+    // The one top-up is submitted, and the strategy starts holding back once it wants to repeat it.
     wait_until_holding_back(&silent, timeouts.action).await?;
     let submitted = faults.calls(ChainOp::FundChannel);
     anyhow::ensure!(submitted >= 1, "no top-up was ever submitted, so nothing was held back");
@@ -290,8 +291,8 @@ async fn strategy_should_not_exceed_its_budget_of_top_ups_while_no_write_resolve
     assert_eq!(
         funds,
         submitted,
-        "{} more top-ups were submitted for one channel over {LEASE_PERIODS} lease periods of chain silence; no write \
-         resolved, so the strategy must have stopped at its action budget of {BUDGET}",
+        "{} more top-ups were submitted for one channel over {LEASE_PERIODS} lease periods of chain silence; its \
+         first write never resolved, so the strategy must not repeat it",
         funds - submitted
     );
 
