@@ -924,6 +924,19 @@ pub struct ConcurrencyConfig {
     #[validate(custom(function = "validate_non_zero"))]
     pub action_lease_timeout: Duration,
 
+    /// How often one more open or top-up is submitted while none has resolved.
+    ///
+    /// A lease expiring frees its slot, but says nothing about whether the chain accepted the
+    /// write. So while no open or top-up has resolved (no confirmation, no chain event for an own
+    /// channel, no change in the own channels), at most [`Self::max_concurrent_actions`] of them
+    /// are submitted in total, however many leases expire. This is the interval at which a single
+    /// probe write is admitted beyond that, so a node whose every answer was lost still notices
+    /// when the chain answers again. Closes and finalizations are not limited. Default: 10 min.
+    #[serde(with = "humantime_serde")]
+    #[default(Duration::from_secs(10 * 60))]
+    #[validate(custom(function = "validate_non_zero"))]
+    pub stall_probe_interval: Duration,
+
     /// Time budget shared by every chain read of a tick — safe info and balance,
     /// ticket economics, the channel and account streams.
     ///
@@ -1827,6 +1840,32 @@ mod config_tests {
         };
 
         assert!(concurrency.validate().is_err(), "a zero duration must be rejected");
+        assert!(
+            ChannelLifecycleConfig {
+                concurrency,
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "and must be rejected through the top-level config too"
+        );
+    }
+
+    /// A zero probe interval would admit a probe write on every tick, which is the unbounded
+    /// resubmission the stall guard exists to stop.
+    #[test]
+    fn concurrency_config_should_reject_a_zero_stall_probe_interval() {
+        use validator::Validate as _;
+
+        let concurrency = ConcurrencyConfig {
+            stall_probe_interval: Duration::ZERO,
+            ..Default::default()
+        };
+
+        assert!(
+            concurrency.validate().is_err(),
+            "a zero probe interval must be rejected"
+        );
         assert!(
             ChannelLifecycleConfig {
                 concurrency,

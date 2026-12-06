@@ -392,6 +392,201 @@ mod action_leases {
     }
 }
 
+/// Circuit breaker for the chain writes that spend from the Safe: opens and top-ups.
+///
+/// [`ActionLeases`] bound how many writes are *in flight*. A slot is freed when its operation reports
+/// back, when a chain event arrives, or when its deadline passes, and none of those says the chain
+/// accepted anything. During a long silence that lets the strategy submit a full action budget of new
+/// writes again at every lease expiry, and each of them can still land once the chain recovers.
+///
+/// The guard counts spending writes admitted since the last sign of progress and refuses more once the
+/// count reaches the action budget. Progress is a confirmation that resolved, a chain event for an own
+/// channel, or a change in the own channels that a tick reads. While it refuses, one probe write is
+/// admitted every `probe_interval`, so a node that lost every answer still finds out when the chain
+/// answers again. Closes and finalizations are not guarded: they return funds.
+#[derive(Debug, Default)]
+struct WriteStallGuard {
+    state: Mutex<StallState>,
+}
+
+#[derive(Debug, Default)]
+struct StallState {
+    /// Spending writes admitted since the last progress.
+    unresolved: usize,
+    /// When the next probe may be admitted. Set once the count reaches the budget.
+    next_probe: Option<Instant>,
+    /// Whether a write has been refused since the last progress. Makes the transition loggable once.
+    holding_back: bool,
+}
+
+impl WriteStallGuard {
+    /// Whether one more spending write may be dispatched now. Counts it when it may.
+    ///
+    /// `limit` is [`ConcurrencyConfig::max_concurrent_actions`]; `probe_interval` is
+    /// [`ConcurrencyConfig::stall_probe_interval`].
+    fn admit(&self, limit: usize, probe_interval: Duration) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+
+        if state.unresolved < limit {
+            state.unresolved += 1;
+            if state.unresolved == limit {
+                state.next_probe = Some(now + probe_interval);
+            }
+            return true;
+        }
+
+        match state.next_probe {
+            Some(at) if now >= at => {
+                state.unresolved += 1;
+                state.next_probe = Some(now + probe_interval);
+                tracing::debug!("channel-lifecycle: admitting a probe write while no chain write has resolved");
+                true
+            }
+            _ => {
+                if !state.holding_back {
+                    state.holding_back = true;
+                    tracing::warn!(
+                        unresolved = state.unresolved,
+                        ?probe_interval,
+                        "channel-lifecycle: no chain write has resolved; holding back new opens and top-ups"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Takes back an admission whose write failed to submit.
+    ///
+    /// A submission that errors outright queued nothing, so it cannot land later and says nothing about
+    /// whether the chain answers. A confirmation that errors or times out is different: the write may
+    /// still land, so it stays counted.
+    fn refund(&self, limit: usize) {
+        let mut state = self.state.lock();
+        state.unresolved = state.unresolved.saturating_sub(1);
+        if state.unresolved < limit {
+            state.holding_back = false;
+            state.next_probe = None;
+        }
+    }
+
+    /// Records a sign that the chain is answering and lifts any hold.
+    fn progress(&self) {
+        let was_holding_back = std::mem::take(&mut *self.state.lock()).holding_back;
+        if was_holding_back {
+            tracing::info!("channel-lifecycle: chain writes are resolving again; resuming opens and top-ups");
+        }
+    }
+
+    /// Whether spending writes are currently being refused.
+    fn is_holding_back(&self) -> bool {
+        self.state.lock().holding_back
+    }
+}
+
+#[cfg(test)]
+mod write_stall_guard {
+    use super::*;
+
+    const LIMIT: usize = 3;
+    const FAR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn write_stall_guard_should_admit_writes_up_to_the_limit_then_refuse() {
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR), "a write within the budget is admitted");
+        }
+        assert!(!guard.admit(LIMIT, FAR), "the write past the budget is refused");
+        assert!(guard.is_holding_back());
+    }
+
+    #[test]
+    fn write_stall_guard_should_not_hold_back_while_the_budget_is_merely_full() {
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR));
+        }
+        assert!(
+            !guard.is_holding_back(),
+            "a full budget is the normal busy state; only a refused write is a hold"
+        );
+    }
+
+    #[test]
+    fn write_stall_guard_should_admit_again_after_progress() {
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR));
+        }
+        assert!(!guard.admit(LIMIT, FAR));
+
+        guard.progress();
+
+        assert!(!guard.is_holding_back(), "progress lifts the hold");
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR), "progress restores the whole budget");
+        }
+    }
+
+    #[test]
+    fn write_stall_guard_should_free_a_slot_when_a_write_failed_to_submit() {
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR));
+        }
+        guard.refund(LIMIT);
+
+        assert!(
+            guard.admit(LIMIT, FAR),
+            "a write that never left the node frees its slot"
+        );
+        assert!(!guard.admit(LIMIT, FAR), "and only that one slot");
+    }
+
+    #[test]
+    fn write_stall_guard_should_stop_holding_back_when_a_refund_leaves_room() {
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, FAR));
+        }
+        assert!(!guard.admit(LIMIT, FAR));
+        assert!(guard.is_holding_back());
+
+        guard.refund(LIMIT);
+
+        assert!(
+            !guard.is_holding_back(),
+            "room below the limit means nothing is being refused"
+        );
+    }
+
+    #[test]
+    fn write_stall_guard_should_admit_one_probe_per_interval_while_refusing() {
+        const INTERVAL: Duration = Duration::from_millis(40);
+        let guard = WriteStallGuard::default();
+
+        for _ in 0..LIMIT {
+            assert!(guard.admit(LIMIT, INTERVAL));
+        }
+        assert!(!guard.admit(LIMIT, INTERVAL), "no probe before the interval has passed");
+
+        std::thread::sleep(INTERVAL * 2);
+
+        assert!(
+            guard.admit(LIMIT, INTERVAL),
+            "a probe is admitted once the interval has passed"
+        );
+        assert!(!guard.admit(LIMIT, INTERVAL), "only one probe is admitted per interval");
+    }
+}
+
 /// Per-channel observation snapshot used by the proactive funding estimate and
 /// by the closure-cooldown reconciliation.
 #[derive(Clone)]
@@ -463,6 +658,8 @@ struct ChannelLifecycleStrategyInner<N> {
     /// reset to zero on any tick the peer is connected, and pruned to live
     /// channels each tick so it cannot grow without bound.
     disconnect_streak: Arc<DashMap<Address, usize>>,
+    /// Holds back opens and top-ups while no chain write resolves; see [`WriteStallGuard`].
+    write_stall: Arc<WriteStallGuard>,
 }
 
 impl<N> ChannelLifecycleStrategyInner<N> {
