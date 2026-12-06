@@ -59,6 +59,12 @@
 //! expiry the next tick re-reads the channel and acts only if the operation is
 //! still needed: the chain is the source of truth, not this bookkeeping.
 //!
+//! A lease expiring says nothing about whether the chain answered, so a write path that no longer
+//! confirms would be retried again and again. The strategy does not try to detect that itself: the
+//! chain reports it through its component status (`HasChainApi::status`). While that status is not
+//! `Ready`, a tick submits no open, top-up, close or finalization, the event-driven top-up is
+//! skipped, and the strategy reports `Degraded`.
+//!
 //! The cooldown is keyed by peer `Address` with an `Instant`-stamped map entry.
 //!
 //! ### Feature flag
