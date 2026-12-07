@@ -100,13 +100,16 @@ impl<C: BlokliQueryClient + Send + Sync> CachedBlokliNotes<C> {
             .await?;
         let new_fields = parse_leaves(&new_leaves)?;
 
-        // No await from here on, so a cancelled read leaves the cache untouched.
-        for field in new_fields {
-            cached.tree.insert(field);
-        }
+        // Completes within one poll on either runtime flavor, so a cancelled read leaves the cache untouched.
+        let tree = &mut cached.tree;
+        let local_root = off_runtime_workers(async {
+            tree.insert_many(&new_fields)
+                .map(|()| fr_to_dec(&tree.root()))
+                .map_err(|error| ChainError::Decode(format!("cannot append the new Curvy notes: {error}")))
+        })
+        .await?;
         let fetched = new_leaves.len();
         cached.leaves.extend(new_leaves);
-        let local_root = fr_to_dec(&cached.tree.root());
         if local_root != notes_root {
             tracing::warn!(
                 leaves = cached.leaves.len(),
