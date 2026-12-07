@@ -75,7 +75,7 @@ use super::{
     CommittedCurvyNote, CurvyNoteSource, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome,
     NOTE_CHECK_CONCURRENCY, Url,
     detect::{bjj_point, scan_public_key_dec},
-    indexer,
+    indexer, notes_cache,
     relayer::{self, RelayClient},
     state::{RedbCurvyDepositState, SPENDER_AAD, id_bytes},
     token::VaultToken,
@@ -641,7 +641,7 @@ impl RsSdkCurvyAdapterConfig {
 /// On a multi-thread runtime the future runs under [`tokio::task::block_in_place`], which hands
 /// the worker's core to another thread. On any other runtime flavor (the current-thread runtimes
 /// of the tests, where `block_in_place` panics) it is simply awaited.
-async fn off_runtime_workers<F: std::future::Future>(fut: F) -> F::Output {
+pub(super) async fn off_runtime_workers<F: std::future::Future>(fut: F) -> F::Output {
     let handle = tokio::runtime::Handle::current();
     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
         tokio::task::block_in_place(|| handle.block_on(fut))
@@ -1478,15 +1478,14 @@ pub(super) fn blokli_http_client(url: &Url, addr: std::net::SocketAddr) -> anyho
         .map_err(|error| anyhow::anyhow!("could not build the Curvy pool's Blokli HTTP client: {error}"))
 }
 
-/// Constructs a Curvy client whose reads and submissions go through `blokli` — except, when
-/// `notes` is given, the note index the SDK rebuilds its tree from (see
-/// [`CurvyNoteSource::CurvyIndexer`]).
+/// Constructs a Curvy client whose reads and submissions go through `blokli`, except the note
+/// index the SDK rebuilds its tree from, which `notes` serves (the adapter passes
+/// `CachedBlokliNotes` or [`CurvyNoteSource::CurvyIndexer`]'s client).
 pub fn blokli_curvy_client(
     blokli: Arc<curvy_chain_blokli::BlokliChain>,
     endpoints: &CurvyChainEndpoints,
-    notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>>,
+    notes: Arc<dyn curvy_chain_api::NoteIndexSource>,
 ) -> Arc<CurvyClient> {
-    let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = notes.unwrap_or_else(|| blokli.clone());
     Arc::new(CurvyClient::new(
         blokli.clone(),
         blokli.clone(),
@@ -1610,8 +1609,14 @@ where
                     chain_id = endpoints.chain_id,
                     "discovered the Curvy deployment through Blokli"
                 );
-                let notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>> = match self.config.note_source {
-                    CurvyNoteSource::Blokli => None,
+                let chain = Arc::new(match &self.blokli_http {
+                    Some(http) => curvy_chain_blokli::BlokliChain::with_client(self.blokli_url.clone(), http.clone()),
+                    None => curvy_chain_blokli::BlokliChain::new(self.blokli_url.clone()),
+                });
+                let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = match self.config.note_source {
+                    CurvyNoteSource::Blokli => {
+                        notes_cache::CachedBlokliNotes::new_prefetched(chain.clone(), Arc::clone(&self.blokli))
+                    }
                     CurvyNoteSource::CurvyIndexer => {
                         let url = self.config.curvy_indexer_url.clone().ok_or_else(|| {
                             RsSdkCurvyAdapterError::InvalidValue(
@@ -1631,16 +1636,12 @@ where
                             chain_id = endpoints.chain_id,
                             "reading Curvy notes from Curvy's indexer"
                         );
-                        Some(Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
+                        Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
                             api,
                             Arc::new(endpoints.chain_id),
-                        ))))
+                        )))
                     }
                 };
-                let chain = Arc::new(match &self.blokli_http {
-                    Some(http) => curvy_chain_blokli::BlokliChain::with_client(self.blokli_url.clone(), http.clone()),
-                    None => curvy_chain_blokli::BlokliChain::new(self.blokli_url.clone()),
-                });
                 let client = blokli_curvy_client(chain, &endpoints, notes);
                 Ok((client, endpoints))
             })
@@ -4163,19 +4164,9 @@ mod tests {
             token_address: format!("0x{}", "03".repeat(20)),
             chain_id: 100,
         };
-        assert!(
-            adapter
-                .client
-                .set((
-                    blokli_curvy_client(
-                        Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/'))),
-                        &endpoints,
-                        None
-                    ),
-                    endpoints
-                ))
-                .is_ok()
-        );
+        let chain = Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/')));
+        let client = blokli_curvy_client(chain.clone(), &endpoints, chain);
+        assert!(adapter.client.set((client, endpoints)).is_ok());
         Ok(adapter)
     }
 
