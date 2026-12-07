@@ -677,8 +677,20 @@ pub enum RsSdkCurvyAdapterError {
     /// `out_of_funding` keeps the exhaustion meaning of a tagged [`Self::NoFunding`], so a pool
     /// running dry is still recognisable by [`super::is_out_of_funding`] after an earlier chunk
     /// submitted.
+    ///
+    /// `settled` and `unsubmitted` split the call's deposits where the journal can tell: the ones
+    /// an earlier chunk completed, and the ones no aggregation ever carried.
     #[error("Curvy allocation failed after an earlier chunk was submitted: {source}")]
     AfterSubmission {
+        source: anyhow::Error,
+        out_of_funding: bool,
+        settled: Vec<PixAddressId>,
+        unsubmitted: Vec<PixAddressId>,
+    },
+    /// A failure raised before this call submitted anything, such as a fee lookup the relayer
+    /// could not answer, so it proves the call moved no funds.
+    #[error("Curvy allocation failed before anything was submitted: {source}")]
+    BeforeSubmission {
         source: anyhow::Error,
         out_of_funding: bool,
     },
@@ -1317,6 +1329,7 @@ fn stealth_identity(keys: &relayer::CurvyPublicKeys, who: &str) -> Result<Identi
 pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
     let (fund_free_looking, out_of_funding) = match &error {
         RsSdkCurvyAdapterError::NoFunding { .. } => (true, true),
+        RsSdkCurvyAdapterError::BeforeSubmission { out_of_funding, .. } => (true, *out_of_funding),
         RsSdkCurvyAdapterError::Sdk(inner) => (super::is_pre_submission_refusal(&inner.to_string()), false),
         _ => (false, false),
     };
@@ -1324,9 +1337,18 @@ pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyA
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("{error}"),
             out_of_funding,
+            settled: Vec::new(),
+            unsubmitted: Vec::new(),
         }
     } else {
         error
+    }
+}
+
+fn before_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::BeforeSubmission {
+        source: error.into(),
+        out_of_funding: false,
     }
 }
 
@@ -3295,6 +3317,7 @@ where
         deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let _chain = self.chain.lock().await;
+        let call_ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
         let (client, endpoints) = self.client().await?;
         // Reconciliation resumes an aggregation an earlier run may have broadcast, and a rebuild
         // re-proves one it may still land. Whatever the error, it is not a pre-submission
@@ -3364,12 +3387,49 @@ where
             let chunk_result = self.allocate_chunk(client, endpoints, chunk).await;
             // A failure here may follow an aggregation a previous chunk (or this one, before the
             // failure) already submitted, so it does not prove the call moved no funds.
-            let chunk_result =
-                chunk_result.map_err(|error| if submitted { tag_after_submission(error) } else { error });
+            let chunk_result = chunk_result.map_err(|error| {
+                if submitted {
+                    self.with_batch_progress(tag_after_submission(error), &call_ids)
+                } else {
+                    error
+                }
+            });
             submitted = true;
             receipts.extend(chunk_result?);
         }
         Ok(receipts)
+    }
+
+    /// Fills in which of `ids` an `AfterSubmission` failure settled and which no aggregation
+    /// carried. Every allocation record is saved before its aggregation is submitted, so an id with
+    /// no record moved nothing. A store that cannot be read leaves both lists empty: ambiguous.
+    fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            source, out_of_funding, ..
+        } = error
+        else {
+            return error;
+        };
+        let progress = ids
+            .iter()
+            .try_fold((Vec::new(), Vec::new()), |(mut settled, mut unsubmitted), id| {
+                match self.store.allocation(&id_bytes(id))? {
+                    Some(record) if record.stage == StoredAllocationStage::Completed => settled.push(*id),
+                    Some(_) => {}
+                    None => unsubmitted.push(*id),
+                }
+                Ok::<_, RsSdkCurvyAdapterError>((settled, unsubmitted))
+            });
+        let (settled, unsubmitted) = progress.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the allocation journal; the batch stays ambiguous");
+            Default::default()
+        });
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source,
+            out_of_funding,
+            settled,
+            unsubmitted,
+        }
     }
 
     /// Allocates one chunk, the body of [`Self::allocate_all`]'s loop.
@@ -3381,12 +3441,13 @@ where
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let mut receipts = Vec::new();
         {
+            let token = self.token().await.map_err(before_submission)?;
             // A relayed aggregation carries a gas-reimbursement note for the relayer's operator;
             // a self-submitted one pays its own gas and carries none.
             let relay_fee = match (self.config.submission, self.relay.as_ref()) {
-                (CurvySubmission::Relayer, Some(relay)) => {
-                    Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?).await?
-                }
+                (CurvySubmission::Relayer, Some(relay)) => Self::relay_fee_recipient(relay, endpoints.chain_id, token)
+                    .await
+                    .map_err(before_submission)?,
                 (CurvySubmission::Relayer, None) => {
                     return Err(RsSdkCurvyAdapterError::InvalidValue(
                         "relayed submission was selected but the pool was built without a relayer".to_owned(),
@@ -3394,7 +3455,7 @@ where
                 }
                 (CurvySubmission::Operator, _) => None,
             };
-            let fee_recipient = self.fee_recipient().await?;
+            let fee_recipient = self.fee_recipient().await.map_err(before_submission)?;
 
             let allocations = chunk
                 .iter()
@@ -3414,8 +3475,9 @@ where
             // `NoFunding` — so an exhausted pool would not be recognised as one.
             let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
             let minimum = client
-                .pix_minimum_input(&Fr::from(self.token().await?), total, relayer_amount)
-                .await?;
+                .pix_minimum_input(&Fr::from(token), total, relayer_amount)
+                .await
+                .map_err(|error| before_submission(error.into()))?;
             let mut candidates = self
                 .state
                 .lock()
@@ -3474,7 +3536,9 @@ where
                 relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
                 fee_recipient.as_ref(),
             ))
-            .await?;
+            .await
+            // The build only reads and proves: nothing is journalled or sent before it returns.
+            .map_err(|error| before_submission(error.into()))?;
             if self.config.submission == CurvySubmission::Relayer {
                 self.prepare_relay_aggregation(&request, endpoints, &funding_notes, &allocation_records)?;
                 // Past this point the aggregation may have been POSTed: a rebuild inside the
@@ -4405,13 +4469,16 @@ mod tests {
     /// alone. The fee root is deliberately not the one the SDK rebuilds, so a build whose inputs
     /// are all in the tree stops right after looking them up, before anything is proved. Also
     /// returns how many `curvySyncCheckpoint` queries were made; the first `failing` of them
-    /// answer with an error instead of the checkpoint.
+    /// answer with an error instead of the checkpoint. Fee reads after the first
+    /// `fee_reads_before_failure` answer HTTP 500.
     async fn finalized_tree_server(
         leaves: Arc<parking_lot::Mutex<Vec<Fr>>>,
         failing: usize,
+        fee_reads_before_failure: usize,
     ) -> (relayer::http_tests::Server, Arc<std::sync::atomic::AtomicUsize>) {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = reads.clone();
+        let fee_reads = std::sync::atomic::AtomicUsize::new(0);
         let hex = |value: &Fr| format!("0x{}", const_hex::encode(fr_to_be_32(value)));
         let server = relayer::http_tests::Server::new(move |path, body| {
             let query = body["query"].as_str().unwrap_or_default().to_owned();
@@ -4421,6 +4488,10 @@ mod tests {
                 (404, serde_json::Value::Null)
             } else if path == "/protocol" {
                 (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if query.contains("curvyVaultFees")
+                && fee_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= fee_reads_before_failure
+            {
+                (500, serde_json::json!({"error":"the fee read failed"}))
             } else if query.contains("curvyVaultFees") {
                 (
                     200,
@@ -4489,9 +4560,10 @@ mod tests {
         committed: u64,
         fresh: u64,
         failing: usize,
-    ) -> anyhow::Result<(String, usize)> {
+        fee_reads_before_failure: usize,
+    ) -> anyhow::Result<(RsSdkCurvyAdapterError, usize)> {
         let leaves = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (server, reads) = finalized_tree_server(leaves.clone(), failing).await;
+        let (server, reads) = finalized_tree_server(leaves.clone(), failing, fee_reads_before_failure).await;
         let state = RedbCurvyDepositState::in_memory()?;
         let adapter = test_adapter(&state, server.url.clone())?;
         // Owned by the spender, so the SDK's ownership check passes and the build reaches the tree.
@@ -4517,7 +4589,7 @@ mod tests {
             scan_key("07", "0b")?,
             allocation.deposit.amount,
         )];
-        let error = adapter.allocate_all(&deposits).await.unwrap_err().to_string();
+        let error = adapter.allocate_all(&deposits).await.unwrap_err();
         Ok((error, reads.load(std::sync::atomic::Ordering::SeqCst)))
     }
 
@@ -4526,7 +4598,8 @@ mod tests {
     /// allocation, so the allocation must spend it rather than wait out the lag.
     #[tokio::test]
     async fn funding_selection_prefers_a_note_in_the_finalized_tree() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 0).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             !error.contains("not found in committed tree"),
             "the note not yet in the tree was selected: {error}"
@@ -4541,7 +4614,8 @@ mod tests {
     /// choice to make, so the tree is not read for one.
     #[tokio::test]
     async fn funding_selection_falls_back_without_a_committed_note_that_covers() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(5, 1_000, 0).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(5, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             error.contains("PIX aggregation input not found in committed tree"),
             "{error}"
@@ -4554,12 +4628,32 @@ mod tests {
     /// is what it always was rather than a failed allocation.
     #[tokio::test]
     async fn funding_selection_falls_back_when_the_finalized_tree_cannot_be_read() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 1).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 1, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             error.contains("PIX aggregation input not found in committed tree"),
             "{error}"
         );
         assert_eq!(reads, 2, "the failed selection read and the build's own: {error}");
+        Ok(())
+    }
+
+    /// The build reads the fees again after the funding is chosen. That read fails before anything
+    /// is journalled or sent, so the allocation is fund-free and retried.
+    #[tokio::test]
+    async fn a_fee_read_failing_inside_the_build_is_fund_free() -> anyhow::Result<()> {
+        let (error, _) = allocate_over_committed_and_fresh(100, 1_000, 0, 1).await?;
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
         Ok(())
     }
 
@@ -4586,7 +4680,7 @@ mod tests {
             ))
         })
         .await;
-        let (tree, reads) = finalized_tree_server(Arc::new(parking_lot::Mutex::new(Vec::new())), 0).await;
+        let (tree, reads) = finalized_tree_server(Arc::new(parking_lot::Mutex::new(Vec::new())), 0, usize::MAX).await;
         let url: Url = "http://blokli.invalid".parse()?;
         let addr = std::net::SocketAddr::new("127.0.0.1".parse()?, tree.url.port().expect("a test server port"));
         // Same adapter as the other tests, but with discovery left to run for real.
@@ -4642,7 +4736,11 @@ mod tests {
                 scan_key("07", "0b")?,
                 note.deposit.amount,
             )];
-            assert!(adapter.allocate_all(&deposits).await.is_err());
+            let error = adapter.allocate_all(&deposits).await.unwrap_err();
+            assert!(
+                crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds(),
+                "a fee lookup that failed before anything was submitted can be retried"
+            );
             assert!(adapter.store.allocation(&id_bytes(&note.deposit.id))?.is_none());
             assert!(!queried_chain.load(Ordering::SeqCst));
             fail.store(false, Ordering::SeqCst);
@@ -5328,7 +5426,69 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(!crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            unreachable!("matched above")
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        assert!(!error.moved_no_funds());
+
+        // Per item, the batch tells the landed deposit from the one a top-up can still pay.
+        let landed_outcome = crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id);
+        assert!(matches!(landed_outcome, Ok((id, ())) if id == landed.deposit.id));
+        let unpaid = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+        assert!(unpaid.moved_no_funds(), "{unpaid}");
+        assert!(crate::pix::pools::curvy::is_out_of_funding(&unpaid), "{unpaid}");
+        Ok(())
+    }
+
+    /// The chain fee read prices the chunk before anything is journalled or submitted, so its
+    /// failure is fund-free and retried; after a landed chunk it still reports the batch progress.
+    #[tokio::test]
+    async fn a_failed_chain_fee_read_is_fund_free() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some((500, serde_json::json!({ "error": format!("{path} is down") })))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        let error = adapter.allocate_all(&[deposit(&rest)]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected AfterSubmission, got {error}");
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
         Ok(())
     }
 

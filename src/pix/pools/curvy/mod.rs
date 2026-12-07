@@ -719,7 +719,10 @@ impl CurvyDepositPoolError {
             // failure raised after an earlier chunk was submitted arrives as
             // `AfterSubmission`, so it is not mistaken for one of these.
             Self::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
-                Some(sdk::RsSdkCurvyAdapterError::NoFunding { .. }) => true,
+                Some(
+                    sdk::RsSdkCurvyAdapterError::NoFunding { .. }
+                    | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. },
+                ) => true,
                 Some(sdk::RsSdkCurvyAdapterError::Sdk(error)) => is_pre_submission_refusal(&error.to_string()),
                 _ => false,
             },
@@ -794,7 +797,10 @@ impl CurvyDepositPoolError {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { .. }) => true,
             // A drain that followed an earlier chunk keeps its meaning through the tag, so it is
             // still recognisable as exhaustion even though it is no longer refundable.
-            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission { out_of_funding, .. }) => *out_of_funding,
+            Some(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission { out_of_funding, .. }
+                | sdk::RsSdkCurvyAdapterError::BeforeSubmission { out_of_funding, .. },
+            ) => *out_of_funding,
             _ => false,
         }
     }
@@ -840,6 +846,41 @@ fn clone_error(error: &StrategyError) -> StrategyError {
     }
 }
 
+/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
+/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
+/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
+fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
+    let adapter = match error {
+        StrategyError::Other(error) => match error.downcast_ref::<CurvyDepositPoolError>() {
+            Some(CurvyDepositPoolError::Adapter(adapter)) => adapter.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
+        source,
+        out_of_funding,
+        settled,
+        unsubmitted,
+    }) = adapter
+    {
+        if settled.contains(&id) {
+            return Ok((id, ()));
+        }
+        if unsubmitted.contains(&id) {
+            return Err(CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::BeforeSubmission {
+                    source: anyhow::anyhow!("{source}"),
+                    out_of_funding: *out_of_funding,
+                }
+                .into(),
+            )
+            .into());
+        }
+    }
+    Err(clone_error(error))
+}
+
 /// Rebuilds a [`CurvyDepositPoolError`]. Only the variants that can reach a batch outcome are
 /// reproduced; the rest become an opaque `Adapter` error, which is ambiguous.
 fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
@@ -857,9 +898,23 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { required }) => {
                 CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::NoFunding { required: *required }.into())
             }
-            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission { source, out_of_funding }) => {
+            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                source,
+                out_of_funding,
+                settled,
+                unsubmitted,
+            }) => CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                    source: anyhow::anyhow!("{source}"),
+                    out_of_funding: *out_of_funding,
+                    settled: settled.clone(),
+                    unsubmitted: unsubmitted.clone(),
+                }
+                .into(),
+            ),
+            Some(sdk::RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding }) => {
                 CurvyDepositPoolError::Adapter(
-                    sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                    sdk::RsSdkCurvyAdapterError::BeforeSubmission {
                         source: anyhow::anyhow!("{source}"),
                         out_of_funding: *out_of_funding,
                     }
@@ -1967,10 +2022,8 @@ where
             outcomes[index] = Some(match &result {
                 Ok(()) => Ok((id, ())),
                 // One allocation call fails for the whole chunk, so every item carries the same
-                // failure. `clone_error` rebuilds `NoFunding` and the SDK variants from their own
-                // types, so `moved_no_funds` still finds a fund-free refusal; anything else is
-                // stringified and degrades to ambiguous.
-                Err(error) => Err(clone_error(error)),
+                // failure, except where the journal tells an item's own outcome apart.
+                Err(error) => batch_item_outcome(error, id),
             });
         }
         Ok(outcomes
