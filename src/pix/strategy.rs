@@ -1598,8 +1598,10 @@ where
             if let Some(policy) = policy.as_ref()
                 && !stopped
             {
-                release_expired_while::<D, K, _>(
-                    fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+                refill_releasing_expired::<D, K>(
+                    &pool,
+                    policy,
+                    &refill_owed,
                     &mut failed,
                     requeue_window,
                     &in_flight_destinations,
@@ -2006,27 +2008,34 @@ fn abandon_deposits<D, K>(
     }
 }
 
-/// Awaits `work` to completion, abandoning each deposit in `live` as its window runs out, so a
-/// slow refill cannot hold an expired deposit's destination and spend.
-async fn release_expired_while<D, K, T>(
-    work: impl std::future::Future<Output = T>,
+/// Runs the refill to completion, abandoning each deposit in `live` as its window runs out, so a
+/// slow refill cannot hold an expired deposit's destination and spend. Spawned because an
+/// operator-mode refill blocks its task in `block_in_place`, which would stall a timer beside it.
+#[allow(clippy::too_many_arguments)]
+async fn refill_releasing_expired<D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
+    refill_owed: &Arc<AtomicBool>,
     live: &mut Vec<FailedDeposit<D, K>>,
     window: Duration,
     in_flight_destinations: &Cache<K::Public, ()>,
     spend_ledger: &parking_lot::Mutex<SpendLedger>,
-) -> T
-where
-    D: DepositPool<K>,
+) where
+    D: DepositPool<K> + Clone + Send + Sync + 'static,
+    D::Error: Into<StrategyError>,
     K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
     K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
 {
-    tokio::pin!(work);
-    loop {
+    let mut refill = hopr_utils::runtime::prelude::spawn({
+        let (pool, policy, refill_owed) = (pool.clone(), policy.clone(), Arc::clone(refill_owed));
+        async move { fund_below_floor::<D, K>(&pool, &policy, &refill_owed).await }
+    });
+    let finished = loop {
         let Some(next_expiry) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
-            return work.await;
+            break refill.await;
         };
         tokio::select! {
-            output = &mut work => return output,
+            finished = &mut refill => break finished,
             _ = tokio::time::sleep(next_expiry.saturating_duration_since(std::time::Instant::now())) => {
                 let now = std::time::Instant::now();
                 let (unexpired, expired): (Vec<_>, Vec<_>) =
@@ -2035,6 +2044,9 @@ where
                 *live = unexpired;
             }
         }
+    };
+    if let Err(error) = finished {
+        tracing::error!(%error, "the deposit pool refill task failed");
     }
 }
 
@@ -2054,7 +2066,7 @@ async fn requeue_failed_deposits<D, K>(
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut failed: Vec<FailedDeposit<D, K>>,
 ) where
-    D: DepositPool<K> + Send + Sync + 'static,
+    D: DepositPool<K> + Clone + Send + Sync + 'static,
     K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
     K::Public: Into<PixDepositAddress>
         + TryFrom<PixDepositAddress>
@@ -2129,8 +2141,10 @@ async fn requeue_failed_deposits<D, K>(
         if let Some(policy) = policy.as_ref()
             && funding_gate_held.is_some()
         {
-            release_expired_while::<D, K, _>(
-                fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+            refill_releasing_expired::<D, K>(
+                &pool,
+                policy,
+                &refill_owed,
                 &mut live,
                 window,
                 &in_flight_destinations,
@@ -2181,8 +2195,10 @@ async fn requeue_failed_deposits<D, K>(
             && spent
             && !stopping
         {
-            release_expired_while::<D, K, _>(
-                fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+            refill_releasing_expired::<D, K>(
+                &pool,
+                policy,
+                &refill_owed,
                 &mut failed,
                 window,
                 &in_flight_destinations,
@@ -6405,7 +6421,13 @@ mod tests {
                 return Err(StrategyError::CriteriaNotSatisfied);
             }
             if let Some(hold) = &self.hold {
-                hold.notified().await;
+                // Held as a Curvy commitment is on a multi-thread runtime: blocking its task.
+                let handle = tokio::runtime::Handle::current();
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    tokio::task::block_in_place(|| handle.block_on(hold.notified()));
+                } else {
+                    hold.notified().await;
+                }
             }
             self.funded.lock().push(amount);
             Ok(())
@@ -7243,8 +7265,8 @@ mod tests {
     }
 
     /// A fund-free failure whose window runs out while the tail refill is still on the chain is
-    /// released then, not when the refill returns.
-    #[test_log::test(tokio::test)]
+    /// released then, not when the refill returns, even while the refill blocks its thread.
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
     async fn a_failure_expiring_during_the_tail_refill_is_released_on_time() -> anyhow::Result<()> {
         let (_cc, node, _pool) = entry_side(&[]).await?;
         let refill = Arc::new(tokio::sync::Notify::new());
@@ -7276,19 +7298,18 @@ mod tests {
         tokio::time::sleep(window + StdDuration::from_millis(300)).await;
 
         strategy.in_flight_destinations.run_pending_tasks();
+        let destination_held = strategy.in_flight_destinations.contains_key(&*BOB);
+        let spend = strategy
+            .spend_ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        // Released before asserting: a refill still blocking its thread would hang the runtime's shutdown.
+        refill.notify_one();
         assert!(
-            !strategy.in_flight_destinations.contains_key(&*BOB),
+            !destination_held,
             "the destination is freed once the window runs out, with the refill still on the chain"
         );
-        assert!(
-            strategy
-                .spend_ledger
-                .lock()
-                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
-                .is_zero(),
-            "and so is the spend"
-        );
-        refill.notify_one();
+        assert!(spend.is_zero(), "and so is the spend");
         Ok(())
     }
 
