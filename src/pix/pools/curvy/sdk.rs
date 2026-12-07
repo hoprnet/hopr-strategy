@@ -2525,8 +2525,10 @@ where
         let mut current = self.state.lock();
         let inputs = inputs.iter().map(StoredNote::from).collect::<Vec<_>>();
         let allocation_ids = allocations.iter().map(|row| row.id).collect::<Vec<_>>();
-        // The last safe point after the proof, which takes seconds.
-        if self.allocations_cancelled(&allocation_ids) {
+        // The last safe point after the proof; a replacement reuses its nullifiers, so it pays no more than the
+        // original.
+        let is_replacement = !current.relay_aggregations.is_empty();
+        if !is_replacement && self.allocations_cancelled(&allocation_ids) {
             return Err(RsSdkCurvyAdapterError::AllocationCancelled);
         }
         if let Some(previous) = current.relay_aggregations.last() {
@@ -2890,7 +2892,7 @@ where
             // A proof made before circuit versions is refused by the aggregator. One never posted is
             // proved again rather than replayed; one already posted is left to the relayer's verdict,
             // since it may have landed before the upgrade.
-            // Only a lone never-posted attempt is provably unpaid; a rebuild reuses its nullifiers, capping the loss.
+            // Only a lone never-posted attempt is provably unpaid; a posted one may still pay its whole batch, once.
             let never_posted = attempts.len() == 1 && !pending.attempted;
             if never_posted && self.allocations_cancelled(&pending.allocation_ids) {
                 return self.discard_cancelled_relay_aggregation();
@@ -3197,7 +3199,7 @@ where
 
     /// A crash between journal and broadcast leaves an attempt whose outputs never show. A closed
     /// Session's attempt is retried anyway: holding it back would block every later allocation, and
-    /// the shared nullifiers cap the cost at one deposit paid to a retired address.
+    /// the shared nullifiers cap the cost at the uncertain attempt's batch, paid once.
     async fn reconcile_operator_aggregation_with<F, Fut>(&self, retry: F) -> Result<(), RsSdkCurvyAdapterError>
     where
         F: FnOnce() -> Fut,
@@ -7046,6 +7048,8 @@ mod tests {
         let error = adapter
             .reconcile_relay_aggregation_with(|| async {
                 builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                prepare_replacement_fixture(&adapter)?;
+                // Stops before the replacement's POST, which this relayer refuses to see.
                 Err(RsSdkCurvyAdapterError::RelayAttemptLimit)
             })
             .await
@@ -7053,6 +7057,57 @@ mod tests {
 
         assert!(matches!(error, RsSdkCurvyAdapterError::RelayAttemptLimit), "{error}");
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1, "not wedged");
+        let attempts = adapter.store.load()?.relay_aggregations;
+        assert_eq!(attempts.len(), 2, "the replacement is journalled");
+        assert_eq!(attempts[1].allocation_ids, vec![record.id]);
+        Ok(())
+    }
+
+    /// An uncertain POST may still land; replaying the same proof adds nothing to what it already pays.
+    #[tokio::test]
+    async fn a_closed_sessions_uncertain_post_unknown_to_the_relayer_is_replayed() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = RedbCurvyDepositState::in_memory()?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let notes = notes.clone();
+            let posts = posts.clone();
+            move |path, body| {
+                if path == "/graphql" {
+                    return Some(recovery_chain_response(&body, &notes.lock(), true));
+                }
+                if path.starts_with("/relay/intent/") {
+                    return Some((404, serde_json::json!({"error":"not found"})));
+                }
+                assert_eq!(path, "/relay/submit");
+                posts.fetch_add(1, Ordering::SeqCst);
+                let attempts = store.load().unwrap().relay_aggregations;
+                assert_eq!(attempts.len(), 1, "the original proof, not a replacement");
+                assert_eq!(body["requestKey"], attempts[0].request_key);
+                *notes.lock() = attempts[0].emitted.clone();
+                Some((
+                    200,
+                    serde_json::json!({"requestId":"replayed", "status":"included", "transactionHash":"0xabc"}),
+                ))
+            }
+        })
+        .await;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let (record, _) = prepare_recovery_fixture(&adapter)?;
+        {
+            // The first POST answered 503: attempted, but no request id saved.
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[0].attempted = true;
+            adapter.store.save(&current)?;
+        }
+        cancel.cancel_session(session_of(&record)?);
+
+        let outcome = adapter.reconcile_relay_aggregation().await?;
+
+        assert_eq!(outcome.unwrap().request_id.as_deref(), Some("replayed"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

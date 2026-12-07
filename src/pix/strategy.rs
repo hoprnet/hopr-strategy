@@ -1608,21 +1608,19 @@ where
         let gate = Arc::clone(&self.funding_gate);
         let mut batch = std::mem::take(&mut self.deposit_buffer);
         let _funded_for_this_batch = match self.cfg.funding.as_ref() {
-            Some(policy) => {
-                let one_at_a_time = lock_funding_gate_releasing_closed::<D, K>(
+            Some(policy) => Some(
+                fund_batch_releasing_closed::<D, K>(
+                    &self.pool,
+                    policy,
                     &gate,
+                    &self.refill_owed,
                     &self.deposit_cancel,
                     &mut batch,
                     &self.in_flight_destinations,
                     &self.spend_ledger,
                 )
-                .await;
-                let has_open_session = batch.iter().any(|(id, ..)| !self.deposit_cancel.is_cancelled(id));
-                if has_open_session {
-                    fund_below_floor::<D, K>(&self.pool, policy, &self.refill_owed).await;
-                }
-                Some(one_at_a_time)
-            }
+                .await,
+            ),
             None => None,
         };
         let batch_ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
@@ -1630,6 +1628,7 @@ where
             self.pool.clone(),
             self.processed_deposits.clone(),
             self.in_flight_destinations.clone(),
+            &self.spend_ledger,
             &self.deposit_cancel,
             batch,
         )
@@ -1648,7 +1647,7 @@ where
             && !*self.funding_stop.borrow()
             && refill_needed
         {
-            fund_below_floor::<D, K>(&self.pool, policy, &self.refill_owed).await;
+            fund_below_floor::<D, K>(&self.pool, policy, &self.refill_owed, || true).await;
         }
         not_made
     }
@@ -1662,6 +1661,7 @@ where
             self.pool.clone(),
             self.processed_deposits.clone(),
             self.in_flight_destinations.clone(),
+            &self.spend_ledger,
             &self.deposit_cancel,
             batch,
         )
@@ -1708,21 +1708,19 @@ where
         hopr_utils::runtime::prelude::spawn(async move {
             let mut batch = batch;
             let funded_for_this_batch = match policy.as_ref() {
-                Some(policy) => {
-                    let one_at_a_time = lock_funding_gate_releasing_closed::<D, K>(
+                Some(policy) => Some(
+                    fund_batch_releasing_closed::<D, K>(
+                        &pool,
+                        policy,
                         &gate,
+                        &refill_owed,
                         &cancel,
                         &mut batch,
                         &in_flight_destinations,
                         &spend_ledger,
                     )
-                    .await;
-                    let has_open_session = batch.iter().any(|(id, ..)| !cancel.is_cancelled(id));
-                    if has_open_session {
-                        fund_below_floor::<D, K>(&pool, policy, &refill_owed).await;
-                    }
-                    Some(one_at_a_time)
-                }
+                    .await,
+                ),
                 None => None,
             };
             let batch_ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
@@ -1730,6 +1728,7 @@ where
                 pool.clone(),
                 processed_deposits.clone(),
                 in_flight_destinations.clone(),
+                &spend_ledger,
                 &cancel,
                 batch,
             )
@@ -1863,37 +1862,91 @@ where
 {
     let policy = policy?;
     let one_at_a_time = lock_funding_gate(gate, stop).await?;
-    fund_below_floor::<D, K>(pool, policy, refill_owed).await;
+    fund_below_floor::<D, K>(pool, policy, refill_owed, || true).await;
     Some(one_at_a_time)
 }
 
-/// Takes the funding gate; a slow holder must not keep a closed Session's destination and spend.
-async fn lock_funding_gate_releasing_closed<'gate, D, K>(
+/// Takes the funding gate and funds for `batch`; a slow gate or top-up must not keep a closed Session's destination and
+/// spend.
+#[allow(clippy::too_many_arguments)]
+async fn fund_batch_releasing_closed<'gate, D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
     gate: &'gate futures::lock::Mutex<()>,
+    refill_owed: &AtomicBool,
     cancel: &PixDepositCancel,
     batch: &mut Vec<BufferedDeposit<D, K>>,
     in_flight_destinations: &Cache<K::Public, ()>,
     spend_ledger: &parking_lot::Mutex<SpendLedger>,
 ) -> futures::lock::MutexGuard<'gate, ()>
 where
+    D: DepositPool<K> + Send + Sync,
+    D::Error: Into<StrategyError>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let one_at_a_time =
+        await_releasing_closed::<_, D, K>(gate.lock(), cancel, batch, in_flight_destinations, spend_ledger).await;
+    let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+    let has_open_session = || ids.iter().any(|id| !cancel.is_cancelled(id));
+    if !has_open_session() {
+        return one_at_a_time;
+    }
+    let funding = fund_below_floor::<D, K>(pool, policy, refill_owed, has_open_session);
+    await_releasing_closed::<_, D, K>(funding, cancel, batch, in_flight_destinations, spend_ledger).await;
+    one_at_a_time
+}
+
+/// Awaits `work`, releasing each deposit in `batch` the moment its Session closes.
+async fn await_releasing_closed<F, D, K>(
+    work: F,
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> F::Output
+where
+    F: std::future::Future,
     D: DepositPool<K>,
     K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
     K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
 {
+    let mut work = std::pin::pin!(work);
     loop {
         let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
         tokio::select! {
-            guard = gate.lock() => return guard,
+            output = &mut work => return output,
             _ = cancel.any_cancelled(&ids), if !ids.is_empty() => {
-                let (closed, live): (Vec<_>, Vec<_>) =
-                    std::mem::take(batch).into_iter().partition(|(id, ..)| cancel.is_cancelled(id));
-                tracing::info!(count = closed.len(), "deposits of closed sessions released while waiting for the funding gate");
-                let closed = closed.into_iter().map(|deposit| (deposit, true)).collect();
-                abandon_deposits::<D, K>(closed, in_flight_destinations, spend_ledger);
-                *batch = live;
+                release_closed::<D, K>(cancel, batch, in_flight_destinations, spend_ledger);
             }
         }
     }
+}
+
+/// Gives up the closed Sessions' deposits in `batch`, none of which was attempted, so nothing moved.
+fn release_closed<D, K>(
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let (closed, live): (Vec<_>, Vec<_>) = std::mem::take(batch)
+        .into_iter()
+        .partition(|(id, ..)| cancel.is_cancelled(id));
+    *batch = live;
+    if closed.is_empty() {
+        return;
+    }
+    tracing::info!(
+        count = closed.len(),
+        "deposits of closed sessions released before their first attempt"
+    );
+    let closed = closed.into_iter().map(|deposit| (deposit, true)).collect();
+    abandon_deposits::<D, K>(closed, in_flight_destinations, spend_ledger);
 }
 
 /// Takes the funding gate, or `None` once `stop` is raised while waiting for it.
@@ -1916,8 +1969,12 @@ async fn lock_funding_gate(
 }
 
 /// Funds `top_up` when the pool can pay less than `min_available`. The caller holds the funding gate.
-async fn fund_below_floor<D, K>(pool: &D, policy: &PixFundingPolicy, refill_owed: &AtomicBool)
-where
+async fn fund_below_floor<D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
+    refill_owed: &AtomicBool,
+    still_needed: impl Fn() -> bool,
+) where
     D: DepositPool<K> + Send + Sync,
     D::Error: Into<StrategyError>,
     K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
@@ -1933,6 +1990,11 @@ where
     };
     if available >= policy.min_available {
         refill_owed.store(false, Ordering::Relaxed);
+        return;
+    }
+    // The read can take long enough for the batch it was for to close.
+    if !still_needed() {
+        tracing::info!("not funding the deposit pool: the sessions it was for closed");
         return;
     }
     tracing::info!(
@@ -2016,8 +2078,9 @@ async fn flush_deposit_batch<D, K>(
     pool: D,
     processed_deposits: Cache<PixAddressId, ()>,
     in_flight_destinations: Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
     cancel: &PixDepositCancel,
-    batch: Vec<BufferedDeposit<D, K>>,
+    mut batch: Vec<BufferedDeposit<D, K>>,
 ) -> (Vec<FailedDeposit<D, K>>, Vec<FailedDeposit<D, K>>)
 where
     // `Send + Sync + 'static` beyond what the work itself needs, so the future is spawnable. The
@@ -2037,12 +2100,8 @@ where
 {
     let mut failed = Vec::new();
     let mut given_up = Vec::new();
-    // Buffered, or queued behind the funding gate, while their Session closed: no attempt made, so nothing moved.
-    let (cancelled, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(id, ..)| cancel.is_cancelled(id));
-    for (id, dest_addr, amount, deposit_data, spend) in cancelled {
-        tracing::info!(?id, "deposit of a closed session abandoned before its first attempt");
-        given_up.push(((id, dest_addr, amount, deposit_data, spend), true));
-    }
+    // Released now, not after the pool call, which can hold the batch's live deposits for minutes.
+    release_closed::<D, K>(cancel, &mut batch, &in_flight_destinations, spend_ledger);
     let count = batch.len();
     if count == 0 {
         return (failed, given_up);
@@ -2256,7 +2315,7 @@ async fn refill_releasing_expired<D, K>(
 {
     let mut refill = hopr_utils::runtime::prelude::spawn({
         let (pool, policy, refill_owed) = (pool.clone(), policy.clone(), Arc::clone(refill_owed));
-        async move { fund_below_floor::<D, K>(&pool, &policy, &refill_owed).await }
+        async move { fund_below_floor::<D, K>(&pool, &policy, &refill_owed, || true).await }
     });
     let finished = loop {
         let Some(next_expiry) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
@@ -4297,6 +4356,7 @@ mod tests {
             pool,
             moka::sync::Cache::builder().max_capacity(1).build(),
             in_flight.clone(),
+            ledger,
             &super::PixDepositCancel::default(),
             batch,
         )
@@ -4587,6 +4647,7 @@ mod tests {
             scripted_pool((true, true)),
             moka::sync::Cache::builder().max_capacity(8).build(),
             moka::sync::Cache::builder().max_capacity(8).build(),
+            &parking_lot::Mutex::new(SpendLedger::default()),
             &super::PixDepositCancel::default(),
             vec![(id, address, amount, data, spend)],
         )
@@ -4604,6 +4665,7 @@ mod tests {
             scripted_pool((false, true)),
             moka::sync::Cache::builder().max_capacity(8).build(),
             moka::sync::Cache::builder().max_capacity(8).build(),
+            &parking_lot::Mutex::new(SpendLedger::default()),
             &super::PixDepositCancel::default(),
             vec![(id, address, amount, data, spend)],
         )
@@ -6908,13 +6970,13 @@ mod tests {
             Arc::clone(&pool),
             moka::sync::Cache::builder().max_capacity(8).build(),
             in_flight.clone(),
+            &ledger,
             &cancel,
             vec![deposit],
         )
         .await;
         assert!(failed.is_empty(), "a closed session's deposit is not requeued");
-        assert!(given_up.iter().all(|(_, moved_no_funds)| *moved_no_funds));
-        super::abandon_deposits::<Arc<FundingProbePool>, EthDepositKey>(given_up, &in_flight, &ledger);
+        assert!(given_up.is_empty(), "it is released inside the flush");
 
         assert!(pool.deposits.lock().is_empty(), "no pool call is made");
         let spent = ledger
@@ -7151,6 +7213,101 @@ mod tests {
 
         assert_eq!(pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(pool.deposits.lock().is_empty());
+        Ok(())
+    }
+
+    /// The batch can close while the balance is read; the top-up is decided after the read.
+    #[test_log::test(tokio::test)]
+    async fn a_top_up_is_skipped_when_its_batch_closed_during_the_balance_read() {
+        let pool = probe_pool(None, None);
+        let policy = lazy_funding_cfg().funding.unwrap();
+
+        super::fund_below_floor::<_, EthDepositKey>(&pool, &policy, &std::sync::atomic::AtomicBool::new(false), || {
+            false
+        })
+        .await;
+
+        assert_eq!(pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A deposit whose Session closes during the head top-up is released before the top-up ends.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_closed_during_the_top_up_is_released_before_it_ends() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&hold)), None);
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, lazy_funding_cfg(), *BOB, None);
+        let amount = HoprBalance::new_base(1);
+        let (closed, live) = (pix_id(1), pix_id(2));
+        for id in [closed, live] {
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        }
+
+        strategy.detach_flush_deposits();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the top-up never started")?;
+        strategy.deposit_cancel.cancel_session(closed.session_id());
+        timeout(StdDuration::from_secs(30), async {
+            while strategy.spent_in_window() != amount {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the closed session's spend stayed reserved through the top-up")?;
+        assert!(pool.funded.lock().is_empty(), "the top-up is still in flight");
+
+        hold.notify_one();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the live deposit never reached the pool")?;
+        assert_eq!(pool.deposits.lock().len(), 1, "only the live deposit is attempted");
+        Ok(())
+    }
+
+    /// A closed batch member is refunded before the pool call for the live ones, which can take minutes.
+    #[test_log::test(tokio::test)]
+    async fn a_closed_batch_member_is_released_before_the_live_deposit_call() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&hold)));
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, PixStrategyConfig::default(), *BOB, None);
+        let amount = HoprBalance::new_base(1);
+        let (closed, live) = (pix_id(1), pix_id(2));
+        for id in [closed, live] {
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        }
+        strategy.deposit_cancel.cancel_session(closed.session_id());
+
+        strategy.detach_flush_deposits();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the live deposit never reached the pool")?;
+
+        assert_eq!(
+            strategy.spent_in_window(),
+            amount,
+            "only the live deposit stays reserved"
+        );
+        hold.notify_one();
         Ok(())
     }
 
@@ -8113,7 +8270,7 @@ mod tests {
         let policy = funding_cfg().funding.expect("funding policy");
         let owed = std::sync::atomic::AtomicBool::new(false);
 
-        super::fund_below_floor::<_, _>(&pool, &policy, &owed).await;
+        super::fund_below_floor::<_, _>(&pool, &policy, &owed, || true).await;
 
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(owed.load(std::sync::atomic::Ordering::SeqCst), "the refill stays owed");
