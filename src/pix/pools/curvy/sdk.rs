@@ -65,7 +65,6 @@ use hopr_api::{
     types::{
         chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjPublicKey, CurvyScanPublicKey},
-        internal::prelude::HoprPseudonym,
         primitive::prelude::{Address, BytesRepresentable, HoprBalance, U256},
     },
 };
@@ -286,53 +285,6 @@ fn in_flight_spends(state: &SdkState) -> Vec<(&[StoredNote], &StoredNote)> {
                 .map(|change| (state.ambiguous_inputs.as_slice(), change)),
         )
         .collect()
-}
-
-/// Every allocation a relay or operator journal entry names.
-fn journalled_allocation_ids(state: &SdkState) -> Vec<[u8; PixAddressId::SIZE]> {
-    state
-        .relay_aggregations
-        .iter()
-        .flat_map(|attempt| attempt.allocation_ids.iter())
-        .chain(
-            state
-                .operator_aggregations
-                .iter()
-                .flat_map(|attempt| attempt.allocation_ids.iter()),
-        )
-        .copied()
-        .collect()
-}
-
-fn belongs_to_session(id: &[u8; PixAddressId::SIZE], session: &HoprPseudonym) -> bool {
-    PixAddressId::try_from(&id[..]).is_ok_and(|id| id.session_id() == *session)
-}
-
-/// Records `session`'s journalled allocations as cancelled, so recovery skips them after a restart too.
-fn persist_cancelled_session(
-    state: &parking_lot::Mutex<SdkState>,
-    store: &RedbCurvySdkStore,
-    session: &HoprPseudonym,
-) -> Result<(), RsSdkCurvyAdapterError> {
-    let mut current = state.lock();
-    let cancelled = journalled_allocation_ids(&current)
-        .into_iter()
-        .filter(|id| belongs_to_session(id, session) && !current.cancelled_allocations.contains(id))
-        .collect::<Vec<_>>();
-    if cancelled.is_empty() {
-        return Ok(());
-    }
-    let mut next = current.clone();
-    next.cancelled_allocations.extend(cancelled);
-    store.save(&next)?;
-    *current = next;
-    Ok(())
-}
-
-/// Drops cancellations no journal entry names any more.
-fn prune_cancelled_allocations(state: &mut SdkState) {
-    let journalled = journalled_allocation_ids(state);
-    state.cancelled_allocations.retain(|id| journalled.contains(id));
 }
 
 /// Which in-flight shield a journal write is for.
@@ -1188,9 +1140,6 @@ struct SdkState {
     /// [`StoredOperatorAggregation`].
     #[serde(default)]
     operator_aggregations: Vec<StoredOperatorAggregation>,
-    /// Journalled allocations whose Session closed: recovery never submits them again.
-    #[serde(default)]
-    cancelled_allocations: Vec<[u8; PixAddressId::SIZE]>,
 }
 
 #[derive(Clone)]
@@ -1586,8 +1535,8 @@ pub struct RsSdkCurvyAdapter<C> {
     indexer_http: Option<reqwest::Client>,
     /// A client for the SDK's Blokli chain; `None` lets `BlokliChain::new` build its own.
     pub(super) blokli_http: Option<reqwest::Client>,
-    /// The strategy's cancellations; `None` for a pool built outside it.
-    deposit_cancel: Option<crate::pix::strategy::PixDepositCancel>,
+    /// Set once by the embedder; unset, every allocation runs to its end.
+    deposit_cancel: std::sync::OnceLock<crate::pix::strategy::PixDepositCancel>,
 }
 
 impl<C> RsSdkCurvyAdapter<C>
@@ -1638,7 +1587,7 @@ where
             next_relay_finality_check: parking_lot::Mutex::new(None),
             indexer_http: None,
             blokli_http: None,
-            deposit_cancel: None,
+            deposit_cancel: std::sync::OnceLock::new(),
         })
     }
 
@@ -1654,27 +1603,20 @@ where
         self
     }
 
-    /// Stops a closed Session's allocations at the safe points and keeps recovery from submitting them.
-    pub(crate) fn with_deposit_cancel(mut self, cancel: crate::pix::strategy::PixDepositCancel) -> Self {
-        let (state, store) = (Arc::clone(&self.state), self.store.clone());
-        cancel.attach_pool(Box::new(move |session| {
-            if let Err(error) = persist_cancelled_session(&state, &store, session) {
-                tracing::error!(%error, %session, "could not journal a closed session's cancelled allocations");
-            }
-        }));
-        self.deposit_cancel = Some(cancel);
-        self
+    /// Stops a closed Session's allocations at the safe points before submission.
+    pub(crate) fn attach_deposit_cancel(&self, cancel: crate::pix::strategy::PixDepositCancel) {
+        if self.deposit_cancel.set(cancel).is_err() {
+            tracing::warn!("a second pix deposit cancel attached to the Curvy adapter; it keeps the first");
+        }
     }
 
-    /// Whether any of `ids` belongs to a closed Session, journalled as such or cancelled since.
-    fn allocations_cancelled(&self, state: &SdkState, ids: &[[u8; PixAddressId::SIZE]]) -> bool {
-        ids.iter().any(|id| {
-            let journalled = state.cancelled_allocations.contains(id);
-            let live = self.deposit_cancel.as_ref().is_some_and(|cancel| {
-                PixAddressId::try_from(&id[..]).is_ok_and(|id| cancel.is_session_cancelled(&id.session_id()))
-            });
-            journalled || live
-        })
+    /// Whether any of `ids` belongs to a closed Session.
+    fn allocations_cancelled(&self, ids: &[[u8; PixAddressId::SIZE]]) -> bool {
+        let Some(cancel) = self.deposit_cancel.get() else {
+            return false;
+        };
+        ids.iter()
+            .any(|id| PixAddressId::try_from(&id[..]).is_ok_and(|id| cancel.is_session_cancelled(&id.session_id())))
     }
 
     async fn client(&self) -> Result<&(Arc<CurvyClient>, CurvyChainEndpoints), RsSdkCurvyAdapterError> {
@@ -2583,8 +2525,8 @@ where
         let mut current = self.state.lock();
         let inputs = inputs.iter().map(StoredNote::from).collect::<Vec<_>>();
         let allocation_ids = allocations.iter().map(|row| row.id).collect::<Vec<_>>();
-        // Under the state lock, so a cancel either stops this write or is journalled with it.
-        if self.allocations_cancelled(&current, &allocation_ids) {
+        // The last safe point after the proof, which takes seconds.
+        if self.allocations_cancelled(&allocation_ids) {
             return Err(RsSdkCurvyAdapterError::AllocationCancelled);
         }
         if let Some(previous) = current.relay_aggregations.last() {
@@ -2783,23 +2725,6 @@ where
         Ok(())
     }
 
-    /// Records the decision to POST unless the Session closed; the cancel journals under this lock.
-    fn save_relay_attempt_unless_cancelled(
-        &self,
-        index: usize,
-        pending: StoredRelayAggregation,
-    ) -> Result<bool, RsSdkCurvyAdapterError> {
-        let mut current = self.state.lock();
-        if self.allocations_cancelled(&current, &pending.allocation_ids) {
-            return Ok(false);
-        }
-        let mut next = current.clone();
-        next.relay_aggregations[index] = pending;
-        self.store.save(&next)?;
-        *current = next;
-        Ok(true)
-    }
-
     fn finish_relay_aggregation(
         &self,
         winner: Option<usize>,
@@ -2828,7 +2753,6 @@ where
             allocations: pending.allocation_ids.len(),
         });
         next.relay_aggregations.clear();
-        prune_cancelled_allocations(&mut next);
         let remove = if winner.is_some() {
             &[][..]
         } else {
@@ -2966,18 +2890,14 @@ where
             // A proof made before circuit versions is refused by the aggregator. One never posted is
             // proved again rather than replayed; one already posted is left to the relayer's verdict,
             // since it may have landed before the upgrade.
-            let cancelled = self.allocations_cancelled(&self.state.lock(), &pending.allocation_ids);
-            let only_attempt = attempts.len() == 1;
-            if cancelled && only_attempt && !pending.attempted {
+            // Only a lone never-posted attempt is provably unpaid; a rebuild reuses its nullifiers, capping the loss.
+            let never_posted = attempts.len() == 1 && !pending.attempted;
+            if never_posted && self.allocations_cancelled(&pending.allocation_ids) {
                 return self.discard_cancelled_relay_aggregation();
             }
             if pending.circuit.is_none() && !pending.attempted && !pending.rebuild {
                 pending.rebuild = true;
                 self.save_relay_attempt(attempts.len() - 1, pending.clone())?;
-            }
-            // A closed Session's spend is never proved again; an earlier POST is only watched.
-            if pending.rebuild && cancelled {
-                return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
             }
             if pending.rebuild {
                 if attempts.len() >= MAX_RELAY_AGGREGATION_ATTEMPTS {
@@ -3008,16 +2928,11 @@ where
                 Ok(None)
             };
             // The Session can close while the lookup is in flight.
-            let cancelled = self.allocations_cancelled(&self.state.lock(), &pending.allocation_ids);
-            // A relayer 404 does not prove a posted proof never landed, so its journal stays.
-            let discardable = cancelled && only_attempt && !pending.attempted;
+            let discardable = never_posted && self.allocations_cancelled(&pending.allocation_ids);
             let known = match lookup {
                 Ok(known) => known,
                 Err(relayer::RelayError::MissingRequest(_)) if discardable => {
                     return self.discard_cancelled_relay_aggregation();
-                }
-                Err(relayer::RelayError::MissingRequest(_)) if cancelled => {
-                    return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
                 }
                 Err(error) => {
                     if error.permits_replacement() {
@@ -3034,8 +2949,6 @@ where
                 known
             } else if discardable {
                 return self.discard_cancelled_relay_aggregation();
-            } else if cancelled {
-                return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
             } else {
                 // The relayer does not hold it, and a proof without a circuit version cannot be
                 // posted again: prove it again.
@@ -3046,9 +2959,7 @@ where
                 };
                 let was_attempted = pending.attempted;
                 pending.attempted = true;
-                if !self.save_relay_attempt_unless_cancelled(index, pending.clone())? {
-                    return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
-                }
+                self.save_relay_attempt(index, pending.clone())?;
                 match relay
                     .submit(
                         curvy_abi::RelayAction::Aggregation,
@@ -3180,10 +3091,9 @@ where
                     .collect(),
                 allocation_ids: records.iter().map(|record| record.id).collect(),
             };
-            // Under the state lock, so a cancel either stops this write or is journalled with it.
             // A replacement is exempt: see `reconcile_operator_aggregation_with`.
             let is_replacement = !current.operator_aggregations.is_empty();
-            if !is_replacement && self.allocations_cancelled(&current, &attempt.allocation_ids) {
+            if !is_replacement && self.allocations_cancelled(&attempt.allocation_ids) {
                 return Err(RsSdkCurvyAdapterError::AllocationCancelled);
             }
             if let Some(previous) = current.operator_aggregations.last()
@@ -3244,7 +3154,6 @@ where
         };
         let mut next = current.clone();
         next.operator_aggregations.clear();
-        prune_cancelled_allocations(&mut next);
         let (completed, remove) = if winner.is_some() {
             next.funding.retain(|note| !attempt.inputs.contains(note));
             if OwnedNote::try_from(&attempt.change)?.amount != Fr::from(0u8) {
@@ -3587,7 +3496,7 @@ where
         chunk: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let chunk_ids = chunk.iter().map(|(id, ..)| id_bytes(id)).collect::<Vec<_>>();
-        if self.allocations_cancelled(&self.state.lock(), &chunk_ids) {
+        if self.allocations_cancelled(&chunk_ids) {
             return Err(RsSdkCurvyAdapterError::AllocationCancelled);
         }
         let mut receipts = Vec::new();
@@ -7030,25 +6939,23 @@ mod tests {
     }
 
     fn cancellable(adapter: Adapter) -> (Adapter, crate::pix::strategy::PixDepositCancel) {
-        let cancel = crate::pix::strategy::PixDepositCancel::new(std::time::Duration::from_secs(3600));
-        (adapter.with_deposit_cancel(cancel.clone()), cancel)
+        let cancel = crate::pix::strategy::PixDepositCancel::default();
+        adapter.attach_deposit_cancel(cancel.clone());
+        (adapter, cancel)
     }
 
     fn session_of(record: &StoredAllocation) -> anyhow::Result<HoprPseudonym> {
         Ok(PixAddressId::try_from(&record.id[..])?.session_id())
     }
 
-    /// Answers the note index with "not landed" and the intent lookup with "unknown"; anything else
-    /// would be a submission.
+    /// Answers every lookup with "unknown"; any other request would be a submission.
     async fn relayer_that_holds_nothing() -> relayer::http_tests::Server {
         relayer::http_tests::Server::new(|path, _| {
             if path == "/graphql" {
                 return Some(note_status_response(false));
             }
-            assert!(
-                path.starts_with("/relay/intent/"),
-                "a closed session's aggregation reached {path}"
-            );
+            let lookup = path.starts_with("/relay/intent/") || path.starts_with("/relay/submission/");
+            assert!(lookup, "a closed session's aggregation reached {path}");
             Some((404, serde_json::Value::Null))
         })
         .await
@@ -7115,24 +7022,15 @@ mod tests {
 
         let persisted = adapter.store.load()?;
         assert!(persisted.relay_aggregations.is_empty());
-        assert!(persisted.cancelled_allocations.is_empty(), "pruned with its journal");
         assert!(adapter.store.allocation(&record.id)?.is_none());
         assert_eq!(persisted.funding, original, "its inputs stay spendable");
         Ok(())
     }
 
-    /// A 404 does not prove a posted proof never landed, so its journal stays for the chain to settle.
+    /// Holding a posted attempt back would block every later allocation; its nullifiers cap the cost.
     #[tokio::test]
-    async fn a_closed_sessions_posted_aggregation_unknown_to_the_relayer_is_kept_unposted() -> anyhow::Result<()> {
-        let server = relayer::http_tests::Server::new(|path, _| {
-            if path == "/graphql" {
-                return Some(note_status_response(false));
-            }
-            let lookup = path.starts_with("/relay/intent/") || path.starts_with("/relay/submission/");
-            assert!(lookup, "a closed session's aggregation reached {path}");
-            Some((404, serde_json::Value::Null))
-        })
-        .await;
+    async fn a_closed_sessions_posted_aggregation_unknown_to_the_relayer_is_rebuilt() -> anyhow::Result<()> {
+        let server = relayer_that_holds_nothing().await;
         let state = RedbCurvyDepositState::in_memory()?;
         let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
         let (record, _) = prepare_recovery_fixture(&adapter)?;
@@ -7144,69 +7042,17 @@ mod tests {
         }
         cancel.cancel_session(session_of(&record)?);
 
-        let error = adapter.reconcile_relay_aggregation().await.unwrap_err();
-        assert!(matches!(error, RsSdkCurvyAdapterError::AmbiguousAllocation), "{error}");
-        assert_eq!(
-            adapter.store.load()?.relay_aggregations.len(),
-            1,
-            "kept until the chain settles it"
-        );
-        Ok(())
-    }
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let error = adapter
+            .reconcile_relay_aggregation_with(|| async {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(RsSdkCurvyAdapterError::RelayAttemptLimit)
+            })
+            .await
+            .unwrap_err();
 
-    #[tokio::test]
-    async fn a_session_closing_during_the_relayer_lookup_stops_the_post() -> anyhow::Result<()> {
-        let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel = crate::pix::strategy::PixDepositCancel::new(std::time::Duration::from_secs(3600));
-        let session = Arc::new(parking_lot::Mutex::new(None::<HoprPseudonym>));
-        let server = relayer::http_tests::Server::new({
-            let (posted, cancel, session) = (Arc::clone(&posted), cancel.clone(), Arc::clone(&session));
-            move |path, _| {
-                if path == "/graphql" {
-                    return Some(note_status_response(false));
-                }
-                if path.starts_with("/relay/intent/") {
-                    cancel.cancel_session(session.lock().expect("session set before reconciling"));
-                    return Some((404, serde_json::Value::Null));
-                }
-                posted.store(true, std::sync::atomic::Ordering::SeqCst);
-                Some((500, serde_json::Value::Null))
-            }
-        })
-        .await;
-        let state = RedbCurvyDepositState::in_memory()?;
-        let adapter = test_adapter(&state, server.url.clone())?.with_deposit_cancel(cancel.clone());
-        let (record, _) = prepare_recovery_fixture(&adapter)?;
-        {
-            let mut current = adapter.state.lock();
-            current.relay_aggregations[0].attempted = true;
-            adapter.store.save(&current)?;
-        }
-        *session.lock() = Some(session_of(&record)?);
-
-        let error = adapter.reconcile_relay_aggregation().await.unwrap_err();
-        assert!(matches!(error, RsSdkCurvyAdapterError::AmbiguousAllocation), "{error}");
-        assert!(
-            !posted.load(std::sync::atomic::Ordering::SeqCst),
-            "a closed session's proof was posted"
-        );
-        Ok(())
-    }
-
-    /// The cancel is journalled, so a restarted adapter, whose strategy has forgotten it, still holds back.
-    #[tokio::test]
-    async fn a_closed_sessions_aggregation_is_not_posted_after_a_restart() -> anyhow::Result<()> {
-        let server = relayer_that_holds_nothing().await;
-        let state = RedbCurvyDepositState::in_memory()?;
-        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
-        let (record, _) = prepare_recovery_fixture(&adapter)?;
-        cancel.cancel_session(session_of(&record)?);
-        assert_eq!(adapter.store.load()?.cancelled_allocations, vec![record.id]);
-        drop(adapter);
-
-        let restarted = test_adapter(&state, server.url.clone())?;
-        assert!(restarted.reconcile_relay_aggregation().await?.is_none());
-        assert!(restarted.store.load()?.relay_aggregations.is_empty());
+        assert!(matches!(error, RsSdkCurvyAdapterError::RelayAttemptLimit), "{error}");
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1, "not wedged");
         Ok(())
     }
 

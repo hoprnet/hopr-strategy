@@ -423,9 +423,6 @@ const IN_FLIGHT_GUARD_TTL: Duration = Duration::from_secs(600);
 /// Added to the longest a deposit waits in the strategy: covers time queued behind the funding gate.
 const CANCELLED_SESSION_MARGIN: Duration = Duration::from_secs(24 * 3600);
 
-/// A pool's hook for cancellations, run as each one is made.
-type CancelSink = Box<dyn Fn(&HoprPseudonym) + Send + Sync>;
-
 /// Cancels a closed Session's deposits, which would otherwise hold the flush queue and pay an SSA the Exit retired.
 ///
 /// Taken from the builder before it is consumed, and called when a Session closes for good:
@@ -445,8 +442,12 @@ pub struct PixDepositCancel {
     sessions: Arc<parking_lot::Mutex<HashMap<HoprPseudonym, std::time::Instant>>>,
     ttl: Duration,
     changed: Arc<tokio::sync::watch::Sender<()>>,
-    /// Set by a pool that persists cancellations and stops its own calls at safe points.
-    pool_sink: Arc<std::sync::OnceLock<CancelSink>>,
+}
+
+impl Default for PixDepositCancel {
+    fn default() -> Self {
+        Self::new(CANCELLED_SESSION_MARGIN)
+    }
 }
 
 impl PixDepositCancel {
@@ -455,7 +456,6 @@ impl PixDepositCancel {
             sessions: Default::default(),
             ttl,
             changed: Arc::new(tokio::sync::watch::channel(()).0),
-            pool_sink: Default::default(),
         }
     }
 
@@ -468,9 +468,6 @@ impl PixDepositCancel {
             let mut sessions = self.sessions.lock();
             sessions.retain(|_, cancelled_at| now < *cancelled_at + self.ttl);
             sessions.insert(session, now);
-        }
-        if let Some(sink) = self.pool_sink.get() {
-            sink(&session);
         }
         self.changed.send_replace(());
         tracing::info!(%session, "pix deposits of the closed session cancelled");
@@ -487,37 +484,11 @@ impl PixDepositCancel {
         self.is_session_cancelled(&id.session_id())
     }
 
-    /// Hands cancellations to a pool that persists them and stops its own calls at safe points.
-    pub(crate) fn attach_pool(&self, sink: CancelSink) {
-        if self.pool_sink.set(sink).is_err() {
-            tracing::warn!("a second pool attached to the pix deposit cancel; it keeps the first");
-        }
-    }
-
-    /// Resolves once every one of `ids` is cancelled.
-    async fn all_cancelled(&self, ids: &[PixAddressId]) {
-        let mut changes = self.changed.subscribe();
-        // The sender lives in `self`, so this never errors.
-        let _ = changes.wait_for(|_| ids.iter().all(|id| self.is_cancelled(id))).await;
-    }
-
     /// Resolves once any one of `ids` is cancelled.
     async fn any_cancelled(&self, ids: &[PixAddressId]) {
         let mut changes = self.changed.subscribe();
+        // The sender lives in `self`, so this never errors.
         let _ = changes.wait_for(|_| ids.iter().any(|id| self.is_cancelled(id))).await;
-    }
-
-    /// Runs `call` unless all of `ids` are cancelled first: `None` when it was cut short.
-    async fn unless_cancelled<T>(&self, ids: &[PixAddressId], call: impl std::future::Future<Output = T>) -> Option<T> {
-        // Dropped mid-submit, an attached pool's call would leave an aggregation recovery cannot resolve.
-        if self.pool_sink.get().is_some() {
-            return Some(call.await);
-        }
-        tokio::select! {
-            biased;
-            result = call => Some(result),
-            _ = self.all_cancelled(ids) => None,
-        }
     }
 }
 
@@ -797,12 +768,10 @@ impl PixStrategy {
         let state_password = self
             .cfg
             .pix_recovery_password("the Curvy pool's state file is sealed under it")?;
-        let pool = Arc::new(crate::pix::pools::curvy::CurvyDepositPool::new_cancellable(
-            Arc::clone(&node),
-            pool_cfg,
-            &state_password,
-            self.deposit_cancel.clone(),
-        )?);
+        let pool = Arc::new(
+            crate::pix::pools::curvy::CurvyDepositPool::new(Arc::clone(&node), pool_cfg, &state_password)?
+                .with_deposit_cancel(self.deposit_cancel.clone()),
+        );
         let safe_address = node.identity().safe_address;
 
         self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
@@ -830,8 +799,8 @@ impl PixStrategy {
     /// same one `build_curvy` applies, just without the construction. It is
     /// [`build_with_pool`](Self::build_with_pool) with the keypair fixed.
     ///
-    /// Such a pool learns nothing of [`PixDepositCancel`]: a closed Session's call in flight is
-    /// dropped, not stopped, and the pool's own recovery may still submit it.
+    /// Give `pool` [`Self::deposit_cancel`] via `CurvyDepositPool::with_deposit_cancel`, or a closed Session's call
+    /// runs to its end.
     #[cfg(feature = "strategy-pix-curvy")]
     pub fn build_curvy_with_pool<D, N, A>(self, pool: D, node: Arc<N>) -> Result<Box<dyn StrategyTrait + Send>>
     where
@@ -1249,7 +1218,7 @@ where
             funding_gate: Arc::new(futures::lock::Mutex::new(())),
             funding_stop: tokio::sync::watch::channel(false).0,
             refill_owed: Arc::new(AtomicBool::new(false)),
-            deposit_cancel: PixDepositCancel::new(CANCELLED_SESSION_MARGIN),
+            deposit_cancel: PixDepositCancel::default(),
         }
     }
 }
@@ -1590,7 +1559,7 @@ where
         let refill_owed = Arc::clone(&self.refill_owed);
         let stop = self.funding_stop.subscribe();
         hopr_utils::runtime::prelude::spawn(async move {
-            apply_funding_policy::<D, K>(&pool, policy.as_ref(), &gate, &refill_owed, Some(stop), || true).await;
+            apply_funding_policy::<D, K>(&pool, policy.as_ref(), &gate, &refill_owed, Some(stop)).await;
         });
     }
 
@@ -1637,17 +1606,25 @@ where
         }
         // Held through the batch and its refill, as in the detached flush.
         let gate = Arc::clone(&self.funding_gate);
-        let has_live = || has_live_deposit::<D, K>(&self.deposit_cancel, &self.deposit_buffer);
-        let _funded_for_this_batch = apply_funding_policy::<D, K>(
-            &self.pool,
-            self.cfg.funding.as_ref(),
-            &gate,
-            &self.refill_owed,
-            None,
-            has_live,
-        )
-        .await;
-        let batch = std::mem::take(&mut self.deposit_buffer);
+        let mut batch = std::mem::take(&mut self.deposit_buffer);
+        let _funded_for_this_batch = match self.cfg.funding.as_ref() {
+            Some(policy) => {
+                let one_at_a_time = lock_funding_gate_releasing_closed::<D, K>(
+                    &gate,
+                    &self.deposit_cancel,
+                    &mut batch,
+                    &self.in_flight_destinations,
+                    &self.spend_ledger,
+                )
+                .await;
+                let has_open_session = batch.iter().any(|(id, ..)| !self.deposit_cancel.is_cancelled(id));
+                if has_open_session {
+                    fund_below_floor::<D, K>(&self.pool, policy, &self.refill_owed).await;
+                }
+                Some(one_at_a_time)
+            }
+            None => None,
+        };
         let batch_ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
         let (failed, given_up) = flush_deposit_batch::<D, K>(
             self.pool.clone(),
@@ -1740,7 +1717,8 @@ where
                         &spend_ledger,
                     )
                     .await;
-                    if has_live_deposit::<D, K>(&cancel, &batch) {
+                    let has_open_session = batch.iter().any(|(id, ..)| !cancel.is_cancelled(id));
+                    if has_open_session {
                         fund_below_floor::<D, K>(&pool, policy, &refill_owed).await;
                     }
                     Some(one_at_a_time)
@@ -1867,8 +1845,6 @@ where
 /// and the second would find 20. `None` when there is no policy, so a pool that is never funded
 /// does not serialize its flushes.
 ///
-/// `still_needed` is false for a batch whose Sessions all closed, which is given up unfunded.
-///
 /// `stop`, when given, ends it only while it is waiting for the gate: once the gate is held the
 /// funding runs to its end, never cancelled, because a Safe transaction cannot be un-sent and
 /// cancelling the wait would only lose the record of it. See `funding_stop` on [`PixStrategyInner`].
@@ -1878,7 +1854,6 @@ async fn apply_funding_policy<'gate, D, K>(
     gate: &'gate futures::lock::Mutex<()>,
     refill_owed: &AtomicBool,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
-    still_needed: impl FnOnce() -> bool,
 ) -> Option<futures::lock::MutexGuard<'gate, ()>>
 where
     D: DepositPool<K> + Send + Sync,
@@ -1888,11 +1863,37 @@ where
 {
     let policy = policy?;
     let one_at_a_time = lock_funding_gate(gate, stop).await?;
-    // Asked only once the gate is held: the batch's Sessions can close while it waits.
-    if still_needed() {
-        fund_below_floor::<D, K>(pool, policy, refill_owed).await;
-    }
+    fund_below_floor::<D, K>(pool, policy, refill_owed).await;
     Some(one_at_a_time)
+}
+
+/// Takes the funding gate; a slow holder must not keep a closed Session's destination and spend.
+async fn lock_funding_gate_releasing_closed<'gate, D, K>(
+    gate: &'gate futures::lock::Mutex<()>,
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> futures::lock::MutexGuard<'gate, ()>
+where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    loop {
+        let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+        tokio::select! {
+            guard = gate.lock() => return guard,
+            _ = cancel.any_cancelled(&ids), if !ids.is_empty() => {
+                let (closed, live): (Vec<_>, Vec<_>) =
+                    std::mem::take(batch).into_iter().partition(|(id, ..)| cancel.is_cancelled(id));
+                tracing::info!(count = closed.len(), "deposits of closed sessions released while waiting for the funding gate");
+                let closed = closed.into_iter().map(|deposit| (deposit, true)).collect();
+                abandon_deposits::<D, K>(closed, in_flight_destinations, spend_ledger);
+                *batch = live;
+            }
+        }
+    }
 }
 
 /// Takes the funding gate, or `None` once `stop` is raised while waiting for it.
@@ -1984,16 +1985,6 @@ fn report_deposit_flush_failure(error: &StrategyError, id: Option<&PixAddressId>
     }
 }
 
-/// Whether any deposit in `batch` belongs to a Session that is still open.
-fn has_live_deposit<D, K>(cancel: &PixDepositCancel, batch: &[BufferedDeposit<D, K>]) -> bool
-where
-    D: DepositPool<K>,
-    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
-    K::Public: Into<PixDepositAddress> + Send + Sync + 'static,
-{
-    batch.iter().any(|(id, ..)| !cancel.is_cancelled(id))
-}
-
 /// Judged after the deposit call: a deposit may have spent from the pool, or a live one awaits a retry.
 fn tail_refill_needed<D, K>(
     batch_ids: &[PixAddressId],
@@ -2011,35 +2002,6 @@ where
     let maybe_paid = given_up.iter().any(|(_, moved_no_funds)| !moved_no_funds);
     let retry_waits = failed.iter().any(|((id, ..), _)| !cancel.is_cancelled(id));
     paid || maybe_paid || retry_waits
-}
-
-/// Takes the funding gate; a slow holder must not keep a closed Session's destination and spend.
-async fn lock_funding_gate_releasing_closed<'gate, D, K>(
-    gate: &'gate futures::lock::Mutex<()>,
-    cancel: &PixDepositCancel,
-    batch: &mut Vec<BufferedDeposit<D, K>>,
-    in_flight_destinations: &Cache<K::Public, ()>,
-    spend_ledger: &parking_lot::Mutex<SpendLedger>,
-) -> futures::lock::MutexGuard<'gate, ()>
-where
-    D: DepositPool<K>,
-    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
-    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
-{
-    loop {
-        let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
-        tokio::select! {
-            guard = gate.lock() => return guard,
-            _ = cancel.any_cancelled(&ids), if !ids.is_empty() => {
-                let (closed, live): (Vec<_>, Vec<_>) =
-                    std::mem::take(batch).into_iter().partition(|(id, ..)| cancel.is_cancelled(id));
-                tracing::info!(count = closed.len(), "deposits of closed sessions released while waiting for the funding gate");
-                let closed = closed.into_iter().map(|deposit| (deposit, true)).collect();
-                abandon_deposits::<D, K>(closed, in_flight_destinations, spend_ledger);
-                *batch = live;
-            }
-        }
-    }
 }
 
 /// Deposit one drained buffer through the pool, returning the deposits that were not made: those
@@ -2088,14 +2050,10 @@ where
 
     if count == 1 {
         let (id, dest_addr, amount, deposit_data, spend) = batch.into_iter().next().unwrap();
-        let call = pool.deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone());
-        let Some(result) = cancel.unless_cancelled(&[id], call).await else {
-            // The call may have reached the relayer, so its spend stays reserved.
-            tracing::warn!(?id, "deposit of a closed session abandoned in flight");
-            given_up.push(((id, dest_addr, amount, deposit_data, spend), false));
-            return (failed, given_up);
-        };
-        let result = result.map_err(Into::<StrategyError>::into);
+        let result = pool
+            .deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone())
+            .await
+            .map_err(Into::<StrategyError>::into);
 
         match result {
             Ok(_) => {
@@ -2123,21 +2081,10 @@ where
             .into_iter()
             .map(|(id, dest_addr, amount, deposit_data, spend)| ((id, dest_addr, amount, deposit_data), spend))
             .unzip();
-        let ids: Vec<PixAddressId> = deposits.iter().map(|(id, ..)| *id).collect();
-        let call = pool.deposit_funds_to_multiple(&deposits);
-        let Some(result) = cancel.unless_cancelled(&ids, call).await else {
-            tracing::warn!(count, "batch of closed sessions' deposits abandoned in flight");
-            given_up.extend(
-                deposits
-                    .into_iter()
-                    .zip(spends)
-                    .map(|((id, dest_addr, amount, deposit_data), spend)| {
-                        ((id, dest_addr, amount, deposit_data, spend), false)
-                    }),
-            );
-            return (failed, given_up);
-        };
-        let result = result.map_err(Into::<StrategyError>::into);
+        let result = pool
+            .deposit_funds_to_multiple(&deposits)
+            .await
+            .map_err(Into::<StrategyError>::into);
 
         match result {
             Ok(outcomes) => {
@@ -2457,14 +2404,10 @@ async fn requeue_failed_deposits<D, K>(
                 abandon_deposits::<D, K>(vec![deposit], &in_flight_destinations, &spend_ledger);
                 continue;
             }
-            let call = pool.deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone());
-            let Some(result) = cancel.unless_cancelled(&[id], call).await else {
-                tracing::warn!(?id, "requeued deposit of a closed session abandoned in flight");
-                let deposit = ((id, dest_addr, amount, deposit_data, spend), false);
-                abandon_deposits::<D, K>(vec![deposit], &in_flight_destinations, &spend_ledger);
-                continue;
-            };
-            let result = result.map_err(Into::<StrategyError>::into);
+            let result = pool
+                .deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone())
+                .await
+                .map_err(Into::<StrategyError>::into);
             match result {
                 Ok(_) => {
                     spent = true;
@@ -4354,7 +4297,7 @@ mod tests {
             pool,
             moka::sync::Cache::builder().max_capacity(1).build(),
             in_flight.clone(),
-            &super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            &super::PixDepositCancel::default(),
             batch,
         )
         .await;
@@ -4537,7 +4480,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(60),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             vec![((id, address, amount, data, spend), true)],
         ));
         tokio::time::sleep(StdDuration::from_millis(200)).await;
@@ -4586,7 +4529,7 @@ mod tests {
                 Default::default(),
                 StdDuration::from_millis(300),
                 stop,
-                super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+                super::PixDepositCancel::default(),
                 vec![((id, address, amount, data, spend), true)],
             ),
         )
@@ -4625,7 +4568,7 @@ mod tests {
                 Default::default(),
                 StdDuration::from_secs(3600),
                 stop,
-                super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+                super::PixDepositCancel::default(),
                 vec![((id, address, amount, data, spend), true)],
             ),
         )
@@ -4644,7 +4587,7 @@ mod tests {
             scripted_pool((true, true)),
             moka::sync::Cache::builder().max_capacity(8).build(),
             moka::sync::Cache::builder().max_capacity(8).build(),
-            &super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            &super::PixDepositCancel::default(),
             vec![(id, address, amount, data, spend)],
         )
         .await;
@@ -4661,7 +4604,7 @@ mod tests {
             scripted_pool((false, true)),
             moka::sync::Cache::builder().max_capacity(8).build(),
             moka::sync::Cache::builder().max_capacity(8).build(),
-            &super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            &super::PixDepositCancel::default(),
             vec![(id, address, amount, data, spend)],
         )
         .await;
@@ -6824,7 +6767,6 @@ mod tests {
             &strategy.funding_gate,
             &strategy.refill_owed,
             None,
-            || true,
         )
         .await;
         let calls = funded.lock().clone();
@@ -6869,7 +6811,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(60),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             vec![((id, address, amount, data, spend), true)],
         )
         .await;
@@ -6913,7 +6855,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(60),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::timeout(StdDuration::from_secs(30), async {
@@ -6959,7 +6901,7 @@ mod tests {
         let pool = probe_pool(None, None);
         let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
         let deposit = claimed_deposit(&ledger, &in_flight);
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
+        let cancel = super::PixDepositCancel::default();
         cancel.cancel_session(deposit.0.session_id());
 
         let (failed, given_up) = flush_deposit_batch::<_, EthDepositKey>(
@@ -6984,95 +6926,13 @@ mod tests {
         Ok(())
     }
 
-    /// The call that would hold the flush queue for its whole retry budget ends at the cancel.
-    #[test_log::test(tokio::test)]
-    async fn a_closed_sessions_deposit_in_flight_is_cut_short() -> anyhow::Result<()> {
-        let ledger = parking_lot::Mutex::new(SpendLedger::default());
-        let never_released = Arc::new(tokio::sync::Notify::new());
-        let pool = probe_pool(None, Some(never_released));
-        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
-        let deposit = claimed_deposit(&ledger, &in_flight);
-        let session = deposit.0.session_id();
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
-
-        let flush = tokio::spawn({
-            let (pool, in_flight, cancel) = (Arc::clone(&pool), in_flight.clone(), cancel.clone());
-            async move {
-                flush_deposit_batch::<_, EthDepositKey>(
-                    pool,
-                    moka::sync::Cache::builder().max_capacity(8).build(),
-                    in_flight,
-                    &cancel,
-                    vec![deposit],
-                )
-                .await
-            }
-        });
-        timeout(StdDuration::from_secs(30), async {
-            while pool.deposits.lock().is_empty() {
-                tokio::time::sleep(StdDuration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("the deposit never reached the pool")?;
-
-        cancel.cancel_session(session);
-        let (failed, given_up) = timeout(StdDuration::from_secs(5), flush)
-            .await
-            .context("the cancel did not end the call in flight")??;
-        assert!(failed.is_empty());
-        assert_eq!(given_up.len(), 1);
-        assert!(
-            !given_up[0].1,
-            "the call may have reached the relayer, so its spend stays reserved"
-        );
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn cancelling_another_session_leaves_a_deposit_in_flight_alone() -> anyhow::Result<()> {
-        let ledger = parking_lot::Mutex::new(SpendLedger::default());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let pool = probe_pool(None, Some(Arc::clone(&release)));
-        let processed: moka::sync::Cache<PixAddressId, ()> = moka::sync::Cache::builder().max_capacity(8).build();
-        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
-        let deposit = claimed_deposit(&ledger, &in_flight);
-        let id = deposit.0;
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
-
-        let mut flush = tokio::spawn({
-            let (pool, processed, in_flight, cancel) =
-                (Arc::clone(&pool), processed.clone(), in_flight.clone(), cancel.clone());
-            async move { flush_deposit_batch::<_, EthDepositKey>(pool, processed, in_flight, &cancel, vec![deposit]).await }
-        });
-        timeout(StdDuration::from_secs(30), async {
-            while pool.deposits.lock().is_empty() {
-                tokio::time::sleep(StdDuration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("the deposit never reached the pool")?;
-
-        cancel.cancel_session(HoprPseudonym::random());
-        // With the pool still blocked, only a wrong cancel could end the flush.
-        assert!(
-            timeout(StdDuration::from_millis(200), &mut flush).await.is_err(),
-            "another session's cancel cut the call short"
-        );
-        release.notify_one();
-        let (failed, given_up) = timeout(StdDuration::from_secs(5), flush).await??;
-        assert!(failed.is_empty() && given_up.is_empty());
-        assert!(processed.contains_key(&id), "the live session's deposit lands");
-        Ok(())
-    }
-
     #[test_log::test(tokio::test(start_paused = true))]
     async fn a_closed_sessions_requeued_deposit_is_not_retried() -> anyhow::Result<()> {
         let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
         let pool = probe_pool(None, None);
         let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
         let deposit = claimed_deposit(&ledger, &in_flight);
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
+        let cancel = super::PixDepositCancel::default();
         cancel.cancel_session(deposit.0.session_id());
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
 
@@ -7111,7 +6971,7 @@ mod tests {
         let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
         let deposit = claimed_deposit(&ledger, &in_flight);
         let session = deposit.0.session_id();
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
+        let cancel = super::PixDepositCancel::default();
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
         let started = tokio::time::Instant::now();
 
@@ -7157,7 +7017,7 @@ mod tests {
             let spend = ledger.lock().commit(amount, std::time::Instant::now());
             (id, address, amount, data, spend)
         };
-        let cancel = super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN);
+        let cancel = super::PixDepositCancel::default();
         cancel.cancel_session(closed.0.session_id());
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
 
@@ -7305,8 +7165,6 @@ mod tests {
             StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
         });
         let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, lazy_funding_cfg(), *BOB, None);
-        // As the Curvy pool does: it ends its own call at a safe point instead of being dropped.
-        strategy.deposit_cancel.attach_pool(Box::new(|_| {}));
         let id = pix_id(1);
         let amount = HoprBalance::new_base(1);
         let spend = strategy.commit_spend(amount);
@@ -7375,7 +7233,7 @@ mod tests {
             Default::default(),
             window,
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::timeout(StdDuration::from_secs(30), async {
@@ -7430,7 +7288,7 @@ mod tests {
             Default::default(),
             window,
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF - StdDuration::from_millis(100)).await;
@@ -7468,7 +7326,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(60),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::sleep(StdDuration::from_secs(10)).await;
@@ -7526,7 +7384,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(3600),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::timeout(StdDuration::from_secs(30), async {
@@ -7568,7 +7426,7 @@ mod tests {
                 Default::default(),
                 StdDuration::from_secs(3600),
                 stop,
-                super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+                super::PixDepositCancel::default(),
                 failed,
             ),
         )
@@ -7610,7 +7468,7 @@ mod tests {
             Default::default(),
             window,
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF * 2).await;
@@ -7650,7 +7508,7 @@ mod tests {
             Default::default(),
             window,
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF * 2).await;
@@ -7694,7 +7552,7 @@ mod tests {
                 Default::default(),
                 StdDuration::from_secs(3600),
                 stop,
-                super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+                super::PixDepositCancel::default(),
                 failed,
             ),
         )
@@ -7732,7 +7590,7 @@ mod tests {
             Default::default(),
             StdDuration::from_secs(3600),
             stop,
-            super::PixDepositCancel::new(super::CANCELLED_SESSION_MARGIN),
+            super::PixDepositCancel::default(),
             failed,
         ));
         tokio::time::timeout(StdDuration::from_secs(30), async {

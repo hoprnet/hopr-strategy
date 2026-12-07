@@ -1227,18 +1227,30 @@ where
     /// }
     /// ```
     pub fn new(node: Arc<N>, cfg: CurvyDepositPoolConfig, state_password: &str) -> Result<Self, StrategyError> {
-        Self::build(node, cfg, state_password, None, None)
+        Self::build(node, cfg, state_password, None)
     }
 
-    /// [`Self::new`] for the strategy's own pool: a closed Session's allocations stop at the
-    /// adapter's safe points, and recovery never submits them.
-    pub(crate) fn new_cancellable(
-        node: Arc<N>,
-        cfg: CurvyDepositPoolConfig,
-        state_password: &str,
-        deposit_cancel: crate::pix::strategy::PixDepositCancel,
-    ) -> Result<Self, StrategyError> {
-        Self::build(node, cfg, state_password, None, Some(deposit_cancel))
+    /// Stops a closed Session's allocations before submission; without it a cancelled deposit runs to its end.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hopr_api::node::HasChainApi;
+    /// # use hopr_strategy::pix::{
+    /// #     pools::curvy::{CurvyDepositPool, CurvyDepositPoolConfig},
+    /// #     strategy::{PixStrategy, PixStrategyConfig},
+    /// # };
+    /// # fn open<N>(node: Arc<N>, cfg: CurvyDepositPoolConfig, password: &str) -> anyhow::Result<()>
+    /// # where
+    /// #     N: HasChainApi + Send + Sync + 'static,
+    /// # {
+    /// let builder = PixStrategy::new(PixStrategyConfig::default());
+    /// let pool = CurvyDepositPool::new(node, cfg, password)?.with_deposit_cancel(builder.deposit_cancel());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_deposit_cancel(self, cancel: crate::pix::strategy::PixDepositCancel) -> Self {
+        self.adapter.attach_deposit_cancel(cancel);
+        self
     }
 
     /// [`Self::new`], but the requests to the Curvy relayer and the Curvy indexer go through
@@ -1269,7 +1281,7 @@ where
         state_password: &str,
         http: reqwest::Client,
     ) -> Result<Self, StrategyError> {
-        Self::build(node, cfg, state_password, Some(http), None)
+        Self::build(node, cfg, state_password, Some(http))
     }
 
     fn build(
@@ -1277,7 +1289,6 @@ where
         mut cfg: CurvyDepositPoolConfig,
         state_password: &str,
         http: Option<reqwest::Client>,
-        deposit_cancel: Option<crate::pix::strategy::PixDepositCancel>,
     ) -> Result<Self, StrategyError> {
         // The pool never funds itself any more. Without `deny_unknown_fields` (see the config
         // docs) a leftover setting would be ignored without a word, and the first deposit would
@@ -1397,9 +1408,6 @@ where
         if let Some(addr) = cfg.blokli_dns_override {
             let blokli_http = sdk::blokli_http_client(&cfg.blokli_url, addr).map_err(StrategyError::other)?;
             adapter = adapter.with_blokli_http_client(blokli_http);
-        }
-        if let Some(cancel) = deposit_cancel {
-            adapter = adapter.with_deposit_cancel(cancel);
         }
         tracing::info!(
             state = %state_path.display(),
