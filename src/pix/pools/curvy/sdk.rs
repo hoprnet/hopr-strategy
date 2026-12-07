@@ -3536,7 +3536,9 @@ where
                 relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
                 fee_recipient.as_ref(),
             ))
-            .await?;
+            .await
+            // The build only reads and proves: nothing is journalled or sent before it returns.
+            .map_err(|error| before_submission(error.into()))?;
             if self.config.submission == CurvySubmission::Relayer {
                 self.prepare_relay_aggregation(&request, endpoints, &funding_notes, &allocation_records)?;
                 // Past this point the aggregation may have been POSTed: a rebuild inside the
@@ -4467,13 +4469,16 @@ mod tests {
     /// alone. The fee root is deliberately not the one the SDK rebuilds, so a build whose inputs
     /// are all in the tree stops right after looking them up, before anything is proved. Also
     /// returns how many `curvySyncCheckpoint` queries were made; the first `failing` of them
-    /// answer with an error instead of the checkpoint.
+    /// answer with an error instead of the checkpoint. Fee reads after the first
+    /// `fee_reads_before_failure` answer HTTP 500.
     async fn finalized_tree_server(
         leaves: Arc<parking_lot::Mutex<Vec<Fr>>>,
         failing: usize,
+        fee_reads_before_failure: usize,
     ) -> (relayer::http_tests::Server, Arc<std::sync::atomic::AtomicUsize>) {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = reads.clone();
+        let fee_reads = std::sync::atomic::AtomicUsize::new(0);
         let hex = |value: &Fr| format!("0x{}", const_hex::encode(fr_to_be_32(value)));
         let server = relayer::http_tests::Server::new(move |path, body| {
             let query = body["query"].as_str().unwrap_or_default().to_owned();
@@ -4483,6 +4488,10 @@ mod tests {
                 (404, serde_json::Value::Null)
             } else if path == "/protocol" {
                 (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if query.contains("curvyVaultFees")
+                && fee_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= fee_reads_before_failure
+            {
+                (500, serde_json::json!({"error":"the fee read failed"}))
             } else if query.contains("curvyVaultFees") {
                 (
                     200,
@@ -4551,9 +4560,10 @@ mod tests {
         committed: u64,
         fresh: u64,
         failing: usize,
-    ) -> anyhow::Result<(String, usize)> {
+        fee_reads_before_failure: usize,
+    ) -> anyhow::Result<(RsSdkCurvyAdapterError, usize)> {
         let leaves = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (server, reads) = finalized_tree_server(leaves.clone(), failing).await;
+        let (server, reads) = finalized_tree_server(leaves.clone(), failing, fee_reads_before_failure).await;
         let state = RedbCurvyDepositState::in_memory()?;
         let adapter = test_adapter(&state, server.url.clone())?;
         // Owned by the spender, so the SDK's ownership check passes and the build reaches the tree.
@@ -4579,7 +4589,7 @@ mod tests {
             scan_key("07", "0b")?,
             allocation.deposit.amount,
         )];
-        let error = adapter.allocate_all(&deposits).await.unwrap_err().to_string();
+        let error = adapter.allocate_all(&deposits).await.unwrap_err();
         Ok((error, reads.load(std::sync::atomic::Ordering::SeqCst)))
     }
 
@@ -4588,7 +4598,8 @@ mod tests {
     /// allocation, so the allocation must spend it rather than wait out the lag.
     #[tokio::test]
     async fn funding_selection_prefers_a_note_in_the_finalized_tree() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 0).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             !error.contains("not found in committed tree"),
             "the note not yet in the tree was selected: {error}"
@@ -4603,7 +4614,8 @@ mod tests {
     /// choice to make, so the tree is not read for one.
     #[tokio::test]
     async fn funding_selection_falls_back_without_a_committed_note_that_covers() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(5, 1_000, 0).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(5, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             error.contains("PIX aggregation input not found in committed tree"),
             "{error}"
@@ -4616,12 +4628,32 @@ mod tests {
     /// is what it always was rather than a failed allocation.
     #[tokio::test]
     async fn funding_selection_falls_back_when_the_finalized_tree_cannot_be_read() -> anyhow::Result<()> {
-        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 1).await?;
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 1, usize::MAX).await?;
+        let error = error.to_string();
         assert!(
             error.contains("PIX aggregation input not found in committed tree"),
             "{error}"
         );
         assert_eq!(reads, 2, "the failed selection read and the build's own: {error}");
+        Ok(())
+    }
+
+    /// The build reads the fees again after the funding is chosen. That read fails before anything
+    /// is journalled or sent, so the allocation is fund-free and retried.
+    #[tokio::test]
+    async fn a_fee_read_failing_inside_the_build_is_fund_free() -> anyhow::Result<()> {
+        let (error, _) = allocate_over_committed_and_fresh(100, 1_000, 0, 1).await?;
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
         Ok(())
     }
 
@@ -4648,7 +4680,7 @@ mod tests {
             ))
         })
         .await;
-        let (tree, reads) = finalized_tree_server(Arc::new(parking_lot::Mutex::new(Vec::new())), 0).await;
+        let (tree, reads) = finalized_tree_server(Arc::new(parking_lot::Mutex::new(Vec::new())), 0, usize::MAX).await;
         let url: Url = "http://blokli.invalid".parse()?;
         let addr = std::net::SocketAddr::new("127.0.0.1".parse()?, tree.url.port().expect("a test server port"));
         // Same adapter as the other tests, but with discovery left to run for real.
