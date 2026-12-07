@@ -113,6 +113,7 @@
 mod detect;
 pub mod indexer;
 mod lifecycle;
+mod notes_cache;
 pub mod relayer;
 mod sdk;
 mod state;
