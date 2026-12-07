@@ -925,6 +925,9 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             Some(sdk::RsSdkCurvyAdapterError::Sdk(inner)) => {
                 CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("{inner}")).into())
             }
+            Some(sdk::RsSdkCurvyAdapterError::AllocationCancelled) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::AllocationCancelled.into())
+            }
             // The pending classes travel per item too, or a batched flush reports the wait as a
             // failed deposit.
             Some(sdk::RsSdkCurvyAdapterError::AmbiguousAllocation) => {
