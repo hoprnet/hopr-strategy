@@ -3476,7 +3476,8 @@ where
             let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
             let minimum = client
                 .pix_minimum_input(&Fr::from(token), total, relayer_amount)
-                .await?;
+                .await
+                .map_err(|error| before_submission(error.into()))?;
             let mut candidates = self
                 .state
                 .lock()
@@ -5411,6 +5412,51 @@ mod tests {
         let unpaid = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
         assert!(unpaid.moved_no_funds(), "{unpaid}");
         assert!(crate::pix::pools::curvy::is_out_of_funding(&unpaid), "{unpaid}");
+        Ok(())
+    }
+
+    /// The chain fee read prices the chunk before anything is journalled or submitted, so its
+    /// failure is fund-free and retried; after a landed chunk it still reports the batch progress.
+    #[tokio::test]
+    async fn a_failed_chain_fee_read_is_fund_free() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some((500, serde_json::json!({ "error": format!("{path} is down") })))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        let error = adapter.allocate_all(&[deposit(&rest)]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected AfterSubmission, got {error}");
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
         Ok(())
     }
 
