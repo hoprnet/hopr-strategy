@@ -1588,7 +1588,7 @@ where
             // Released before the refill, which can take minutes: a guard or reservation held
             // through it would refuse a new deposit for nothing.
             let now = std::time::Instant::now();
-            let (failed, expired): (Vec<_>, Vec<_>) = failed
+            let (mut failed, expired): (Vec<_>, Vec<_>) = failed
                 .into_iter()
                 .partition(|((.., spend), _)| now < spend.at + requeue_window);
             abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
@@ -1598,7 +1598,14 @@ where
             if let Some(policy) = policy.as_ref()
                 && !stopped
             {
-                fund_below_floor::<D, K>(&pool, policy, &refill_owed).await;
+                release_expired_while::<D, K, _>(
+                    fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+                    &mut failed,
+                    requeue_window,
+                    &in_flight_destinations,
+                    &spend_ledger,
+                )
+                .await;
             }
             drop(funded_for_this_batch);
             requeue_failed_deposits::<D, K>(
@@ -1999,6 +2006,38 @@ fn abandon_deposits<D, K>(
     }
 }
 
+/// Awaits `work` to completion, abandoning each deposit in `live` as its window runs out, so a
+/// slow refill cannot hold an expired deposit's destination and spend.
+async fn release_expired_while<D, K, T>(
+    work: impl std::future::Future<Output = T>,
+    live: &mut Vec<FailedDeposit<D, K>>,
+    window: Duration,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> T
+where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    tokio::pin!(work);
+    loop {
+        let Some(next_expiry) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
+            return work.await;
+        };
+        tokio::select! {
+            output = &mut work => return output,
+            _ = tokio::time::sleep(next_expiry.saturating_duration_since(std::time::Instant::now())) => {
+                let now = std::time::Instant::now();
+                let (unexpired, expired): (Vec<_>, Vec<_>) =
+                    std::mem::take(live).into_iter().partition(|((.., spend), _)| now < spend.at + window);
+                abandon_deposits::<D, K>(expired, in_flight_destinations, spend_ledger);
+                *live = unexpired;
+            }
+        }
+    }
+}
+
 /// Retries failed deposits with backoff until each lands or its requeue window, counted from when
 /// it was buffered, runs out. Neither the pool nor the Exit asks again for a deposit the pool gave
 /// up on, so without this a transient outage leaves the Session unpaid until the Exit closes it.
@@ -2081,7 +2120,8 @@ async fn requeue_failed_deposits<D, K>(
         // The gate can take long enough to come that a deposit expires behind it, and a top-up
         // for deposits that can no longer be paid would be wasted.
         let now = std::time::Instant::now();
-        let (live, expired): (Vec<_>, Vec<_>) = live.into_iter().partition(|((.., spend), _)| now < spend.at + window);
+        let (mut live, expired): (Vec<_>, Vec<_>) =
+            live.into_iter().partition(|((.., spend), _)| now < spend.at + window);
         abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
         if live.is_empty() {
             return;
@@ -2089,7 +2129,14 @@ async fn requeue_failed_deposits<D, K>(
         if let Some(policy) = policy.as_ref()
             && funding_gate_held.is_some()
         {
-            fund_below_floor::<D, K>(&pool, policy, &refill_owed).await;
+            release_expired_while::<D, K, _>(
+                fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+                &mut live,
+                window,
+                &in_flight_destinations,
+                &spend_ledger,
+            )
+            .await;
         }
 
         failed = Vec::new();
@@ -2134,7 +2181,14 @@ async fn requeue_failed_deposits<D, K>(
             && spent
             && !stopping
         {
-            fund_below_floor::<D, K>(&pool, policy, &refill_owed).await;
+            release_expired_while::<D, K, _>(
+                fund_below_floor::<D, K>(&pool, policy, &refill_owed),
+                &mut failed,
+                window,
+                &in_flight_destinations,
+                &spend_ledger,
+            )
+            .await;
         }
         drop(funding_gate_held);
         backoff = (backoff * 2).min(DEPOSIT_REQUEUE_MAX_BACKOFF);
@@ -7175,6 +7229,56 @@ mod tests {
         assert!(
             !strategy.in_flight_destinations.contains_key(&*BOB),
             "the destination is freed while the refill is on the chain"
+        );
+        assert!(
+            strategy
+                .spend_ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
+                .is_zero(),
+            "and so is the spend"
+        );
+        refill.notify_one();
+        Ok(())
+    }
+
+    /// A fund-free failure whose window runs out while the tail refill is still on the chain is
+    /// released then, not when the refill returns.
+    #[test_log::test(tokio::test)]
+    async fn a_failure_expiring_during_the_tail_refill_is_released_on_time() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let refill = Arc::new(tokio::sync::Notify::new());
+        let deposit = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&refill)), Some(Arc::clone(&deposit)));
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let window = StdDuration::from_secs(1);
+        let cfg = PixStrategyConfig {
+            deposit_requeue_window: window,
+            ..funding_cfg()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        strategy.in_flight_destinations.insert(*BOB, ());
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.detach_flush_deposits();
+        settle(|| !pool.deposits.lock().is_empty()).await;
+        pool.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        deposit.notify_one();
+        settle(|| pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 2).await;
+        tokio::time::sleep(window + StdDuration::from_millis(300)).await;
+
+        strategy.in_flight_destinations.run_pending_tasks();
+        assert!(
+            !strategy.in_flight_destinations.contains_key(&*BOB),
+            "the destination is freed once the window runs out, with the refill still on the chain"
         );
         assert!(
             strategy
