@@ -1932,6 +1932,8 @@ struct RecordingAdapter {
     tree_lag_failures: parking_lot::Mutex<usize>,
     /// Every `allocate` call, successful or not.
     allocate_attempts: parking_lot::Mutex<usize>,
+    /// What the upcoming `allocate` calls fail with, in order.
+    allocate_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
     allocations: parking_lot::Mutex<Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>>,
     withdrawals: parking_lot::Mutex<Vec<(Address, usize)>>,
     /// How many upcoming `withdraw` calls answer "the index did not reconcile with the chain".
@@ -2007,6 +2009,9 @@ impl CurvySdkAdapter for RecordingAdapter {
         deposits: Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>,
     ) -> Result<(), Self::Error> {
         *self.allocate_attempts.lock() += 1;
+        if let Some(error) = self.allocate_failures.lock().pop_front() {
+            return Err(error);
+        }
         {
             let mut lagging = self.tree_lag_failures.lock();
             if *lagging > 0 {
@@ -2717,6 +2722,40 @@ async fn a_batch_is_one_allocation_call() -> anyhow::Result<()> {
         harness.adapter.funded.lock().is_empty(),
         "a transfer from the funding never shields"
     );
+    Ok(())
+}
+
+/// A Session closing mid-proof stops the whole chunk before submission, so every item moved nothing.
+#[tokio::test]
+async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .allocate_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::AllocationCancelled);
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let (closed, open) = (pix_id(1), pix_id(2));
+    let deposits = vec![
+        (
+            closed,
+            *BjjKeypair::random().public(),
+            ten(),
+            pool.generate_deposit_data(&closed).await?,
+        ),
+        (
+            open,
+            *BjjKeypair::random().public(),
+            ten(),
+            pool.generate_deposit_data(&open).await?,
+        ),
+    ];
+
+    let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+    for outcome in outcomes {
+        let error = outcome.unwrap_err();
+        assert!(error.moved_no_funds(), "{error}");
+    }
     Ok(())
 }
 

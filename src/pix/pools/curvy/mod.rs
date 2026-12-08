@@ -722,6 +722,7 @@ impl CurvyDepositPoolError {
             Self::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
                 Some(
                     sdk::RsSdkCurvyAdapterError::NoFunding { .. }
+                    | sdk::RsSdkCurvyAdapterError::AllocationCancelled
                     | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. },
                 ) => true,
                 Some(sdk::RsSdkCurvyAdapterError::Sdk(error)) => is_pre_submission_refusal(&error.to_string()),
@@ -924,6 +925,9 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             }
             Some(sdk::RsSdkCurvyAdapterError::Sdk(inner)) => {
                 CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("{inner}")).into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::AllocationCancelled) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::AllocationCancelled.into())
             }
             // The pending classes travel per item too, or a batched flush reports the wait as a
             // failed deposit.
@@ -1224,6 +1228,29 @@ where
     /// ```
     pub fn new(node: Arc<N>, cfg: CurvyDepositPoolConfig, state_password: &str) -> Result<Self, StrategyError> {
         Self::build(node, cfg, state_password, None)
+    }
+
+    /// Stops a closed Session's allocations before submission; without it a cancelled deposit runs to its end.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hopr_api::node::HasChainApi;
+    /// # use hopr_strategy::pix::{
+    /// #     pools::curvy::{CurvyDepositPool, CurvyDepositPoolConfig},
+    /// #     strategy::{PixStrategy, PixStrategyConfig},
+    /// # };
+    /// # fn open<N>(node: Arc<N>, cfg: CurvyDepositPoolConfig, password: &str) -> anyhow::Result<()>
+    /// # where
+    /// #     N: HasChainApi + Send + Sync + 'static,
+    /// # {
+    /// let builder = PixStrategy::new(PixStrategyConfig::default());
+    /// let pool = CurvyDepositPool::new(node, cfg, password)?.with_deposit_cancel(builder.deposit_cancel());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_deposit_cancel(self, cancel: crate::pix::strategy::PixDepositCancel) -> Self {
+        self.adapter.attach_deposit_cancel(cancel);
+        self
     }
 
     /// [`Self::new`], but the requests to the Curvy relayer and the Curvy indexer go through
