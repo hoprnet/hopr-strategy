@@ -325,10 +325,12 @@ fn validate_sizing_mode(mode: &CapacitySizingMode) -> Result<(), validator::Vali
 
 /// Rejects a non-finite or negative drain-estimate input.
 ///
-/// A NaN makes every projection NaN, a negative weight flips the sign of a rate,
-/// and `+inf` saturates the projection so one observation demands the maximum
-/// top-up.  None has a sensible interpretation, so the config is rejected
-/// rather than silently clamped.
+/// The projection clamps a NaN or negative weight to a zero rate and a
+/// non-positive projection to zero spend, so a misconfigured value would
+/// silently disable a signal instead of failing loudly.  `+inf` saturates the
+/// projection so one observation demands the maximum top-up.  None has a
+/// sensible interpretation, so the config is rejected rather than silently
+/// clamped.
 fn validate_non_negative_finite(value: f64) -> Result<(), validator::ValidationError> {
     if value.is_finite() && value >= 0.0 {
         Ok(())
@@ -785,9 +787,8 @@ pub struct ProactiveFundingConfig {
     pub balance_drain_weight: f64,
 
     /// Weight of the ticket-index-increase signal (scaled by min ticket price)
-    /// in the drain rate estimate.  The balance and ticket-index signals estimate
-    /// the same spend, so their weighted rates are combined with `max`, not
-    /// summed.  Must be finite and non-negative.  Default: 1.0.
+    /// in the drain rate estimate.  Must be finite and non-negative.
+    /// Default: 1.0.
     #[default = 1.0]
     #[validate(custom(function = "validate_non_negative_finite"))]
     pub ticket_index_drain_weight: f64,
@@ -2274,9 +2275,10 @@ mod config_tests {
         Ok(())
     }
 
-    /// A NaN makes every projection NaN, a negative weight flips a rate's sign,
-    /// and `+inf` saturates the projection. None has a sensible interpretation,
-    /// so the top-level validator must reject all three inputs.
+    /// The projection clamps a NaN or negative weight to a zero rate, so a bad
+    /// value would silently disable a signal; `+inf` saturates the projection.
+    /// None has a sensible interpretation, so the top-level validator rejects
+    /// all three inputs.
     #[rstest]
     #[case::nan_margin(f64::NAN, 1.0, 1.0)]
     #[case::infinite_margin(f64::INFINITY, 1.0, 1.0)]
