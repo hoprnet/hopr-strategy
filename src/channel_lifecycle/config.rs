@@ -323,6 +323,20 @@ fn validate_sizing_mode(mode: &CapacitySizingMode) -> Result<(), validator::Vali
     Ok(())
 }
 
+/// Rejects a non-finite or negative drain-estimate input.
+///
+/// A NaN makes every projection NaN, a negative weight flips the sign of a rate,
+/// and `+inf` saturates the projection so one observation demands the maximum
+/// top-up.  None has a sensible interpretation, so the config is rejected
+/// rather than silently clamped.
+fn validate_non_negative_finite(value: f64) -> Result<(), validator::ValidationError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new("value must be finite and non-negative"))
+    }
+}
+
 /// Initial and top-up capacities for channel funding expressed as human-readable
 /// data volumes, plus the [`CapacitySizingMode`] that controls how those volumes
 /// are converted to wxHOPR stakes at runtime.
@@ -414,7 +428,8 @@ pub struct FundingConfig {
 pub struct ResolvedFunding {
     /// Initial balance when opening a new channel.
     pub initial_balance: HoprBalance,
-    /// Amount added when topping up an underfunded channel.
+    /// Amount added when topping up an underfunded channel, before the
+    /// projected in-flight drain is added on top (see [`ProactiveFundingConfig`]).
     pub topup_balance: HoprBalance,
     /// Channel balance below which a top-up is triggered.
     pub lower_balance_threshold: HoprBalance,
@@ -446,6 +461,11 @@ impl ResolvedFunding {
     /// Zero when nothing is outstanding: every term here is something the strategy
     /// would spend this tick if it could afford to. There is no standing minimum — a
     /// node at its population floor whose channels are all healthy needs nothing.
+    ///
+    /// This is the configured demand: the per-channel in-flight drain that proactive
+    /// funding may add to a top-up is not included, because it varies with each
+    /// channel's observed drain. A safe short of that extra still funds partial
+    /// whole-face-value top-ups rather than reading as stranded.
     ///
     /// Saturating throughout ([`HoprBalance`]'s arithmetic saturates at `U256::MAX`
     /// rather than wrapping), so an absurd count reads as "unaffordable" rather than
@@ -528,7 +548,7 @@ impl ResolvedFunding {
 /// The bound is deliberately ULP-scale rather than a fixed relative epsilon: it must absorb
 /// float noise and nothing else, so that a genuinely fractional ticket count — however
 /// small its fraction — still rounds up rather than being quietly under-funded.
-fn whole_tickets(tickets: f64) -> f64 {
+pub(super) fn whole_tickets(tickets: f64) -> f64 {
     /// Rounding slack, in ULPs of `tickets`.  `target` and `face_value` each cost a couple
     /// of roundings before the division, so a few ULPs covers the accumulated error.
     const SNAP_ULPS: f64 = 4.0;
@@ -721,8 +741,14 @@ impl FundingConfig {
 /// Configuration for proactive (predictive) channel funding.
 ///
 /// When enabled the strategy estimates how much the channel balance will drain
-/// during the time a funding transaction takes to confirm, and pre-funds if
-/// the projected balance after confirmation would fall below the threshold.
+/// during the time a funding transaction takes to confirm.  The balance-decrease
+/// and ticket-index-increase signals both estimate the same spend, so they are
+/// combined with `max` rather than summed.  A channel whose projected balance
+/// after confirmation would fall to or below the threshold is pre-funded, and
+/// every top-up adds the projected drain — rounded up to whole winning-ticket
+/// face values and capped at one configured top-up — on top of the configured
+/// [`ResolvedFunding::topup_balance`], so the channel still holds its target
+/// once the transaction confirms.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, smart_default::SmartDefault, Validate, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -742,19 +768,28 @@ pub struct ProactiveFundingConfig {
     #[default(Duration::from_secs(10 * 60))]
     pub depletion_lookback: Duration,
 
-    /// Multiplicative safety margin applied to the projected drain.
-    /// `1.5` means fund if projected drain is 1.5× the threshold.  Default: 1.5.
+    /// Multiplicative safety margin applied to the projected drain, both when
+    /// deciding whether to fund early and when sizing the extra added to the
+    /// top-up.  `1.5` pads the estimate by half.  Must be finite and
+    /// non-negative.  Default: 1.5.
     #[default = 1.5]
+    #[validate(custom(function = "validate_non_negative_finite"))]
     pub safety_margin: f64,
 
     /// Weight of the balance-decrease signal in the drain rate estimate.
-    /// Default: 1.0.
+    /// The balance and ticket-index signals estimate the same spend, so their
+    /// weighted rates are combined with `max`, not summed.  Must be finite and
+    /// non-negative.  Default: 1.0.
     #[default = 1.0]
+    #[validate(custom(function = "validate_non_negative_finite"))]
     pub balance_drain_weight: f64,
 
     /// Weight of the ticket-index-increase signal (scaled by min ticket price)
-    /// in the drain rate estimate.  Default: 1.0.
+    /// in the drain rate estimate.  The balance and ticket-index signals estimate
+    /// the same spend, so their weighted rates are combined with `max`, not
+    /// summed.  Must be finite and non-negative.  Default: 1.0.
     #[default = 1.0]
+    #[validate(custom(function = "validate_non_negative_finite"))]
     pub ticket_index_drain_weight: f64,
 }
 
@@ -2237,6 +2272,38 @@ mod config_tests {
         let cfg: ChannelLifecycleConfig = serde_json::from_str(json).with_context(|| json.to_string())?;
         assert!(cfg.validate().is_err(), "must fail top-level validation: {json}");
         Ok(())
+    }
+
+    /// A NaN makes every projection NaN, a negative weight flips a rate's sign,
+    /// and `+inf` saturates the projection. None has a sensible interpretation,
+    /// so the top-level validator must reject all three inputs.
+    #[rstest]
+    #[case::nan_margin(f64::NAN, 1.0, 1.0)]
+    #[case::infinite_margin(f64::INFINITY, 1.0, 1.0)]
+    #[case::negative_margin(-1.0, 1.0, 1.0)]
+    #[case::nan_balance_weight(1.0, f64::NAN, 1.0)]
+    #[case::infinite_ticket_weight(1.0, 1.0, f64::INFINITY)]
+    #[case::negative_ticket_weight(1.0, 1.0, -1.0)]
+    fn proactive_funding_rejects_non_finite_or_negative_inputs(
+        #[case] safety_margin: f64,
+        #[case] balance_drain_weight: f64,
+        #[case] ticket_index_drain_weight: f64,
+    ) {
+        let cfg = ChannelLifecycleConfig {
+            proactive_funding: ProactiveFundingConfig {
+                safety_margin,
+                balance_drain_weight,
+                ticket_index_drain_weight,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(
+            cfg.validate().is_err(),
+            "must reject margin={safety_margin}, balance weight={balance_drain_weight}, ticket \
+             weight={ticket_index_drain_weight}"
+        );
     }
 }
 
