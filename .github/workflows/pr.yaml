@@ -17,9 +17,8 @@ on:
       - ready_for_review
 permissions:
   contents: read
-  id-token: write # zizmor: ignore[excessive-permissions]
 concurrency:
-  group: ${{ github.event.pull_request.head.ref || github.ref_name }}-pr
+  group: ${{ github.event.pull_request.number || github.ref }}-pr
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
@@ -46,13 +45,17 @@ jobs:
             refactor
             perf
             test
+            ci
+            revert
           requireScope: false
           ignoreLabels: |
             bot
             ignore-semantic-pull-request
   label:
     name: Add labels
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # Fork PRs get a read-only token and cannot write labels; stay green so the gate passes.
+    continue-on-error: true
     runs-on: depot-ubuntu-24.04-2
     permissions:
       contents: read
@@ -81,38 +84,108 @@ jobs:
           if [[ "$HEAD_REPO" != "$BASE_REPO" ]]; then
             gh pr edit "$PR_NUMBER" --add-label "external"
           fi
+  # Gate jobs through inputs on the reusable workflows, not with a caller-level
+  # `if:`: an input-skipped inner job still reports its required check name as
+  # skipped (green), a skipped caller job does not. Merge-queue runs always
+  # run everything.
+  changes:
+    name: Detect changes
+    runs-on: depot-ubuntu-24.04-2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      lockfile: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lockfile == 'true' }}
+      zizmor: ${{ github.event_name != 'pull_request' || steps.filter.outputs.zizmor == 'true' }}
+    steps:
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            rust:
+              - "src/**"
+              - "tests/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - "rustfmt.toml"
+              - ".cargo/**"
+              - "justfile"
+              - "deno.json"
+              - "codecov.yml"
+              - "flake.nix"
+              - "flake.lock"
+              - "deny.toml"
+              - "nix/**"
+              - ".github/workflows/**"
+            lockfile:
+              - "Cargo.toml"
+              - "Cargo.lock"
+            zizmor:
+              - ".github/**"
   # ── Shared checks (lint, pre-commit, audit) ─────────────────────────────────
   checks:
     name: Check
-    uses: hoprnet/hopr-workflows/.github/workflows/checks.yaml@3ee95c480962bb3c1fc0061887da9ba735f537c7 # workflow-checks-v2.1.1
+    needs: changes
+    uses: hoprnet/hopr-workflows/.github/workflows/checks.yaml@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # workflow-checks-v3.0.0
     with:
-      source_branch: ${{ github.event.pull_request.head.ref || github.ref }}
+      repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
       lint_command: "nix develop --command just quick"
       audit_command: "nix run -L .#audit"
       deps: true
+      # Format and pre-commit cover every file type and always run.
+      lint: ${{ needs.changes.outputs.rust == 'true' }}
+      audit: ${{ needs.changes.outputs.lockfile == 'true' }}
       runner_small: depot-ubuntu-24.04-2
       runner_large: depot-ubuntu-24.04-4
     secrets:
       cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+  zizmor:
+    name: Zizmor
+    needs: changes
+    if: ${{ needs.changes.outputs.zizmor == 'true' }}
+    uses: hoprnet/hopr-workflows/.github/workflows/checks-zizmor.yaml@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # workflow-checks-zizmor-v2.0.0
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      runner: depot-ubuntu-24.04-4
+    secrets:
+      cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
   # ── Shared tests (unit) ─────────────────────────────────────────────────────
+  # Stage 2: tests run after the stage 1 checks are green. `semver-checks` skips
+  # outside pull requests, and a skipped need would skip this job too, so
+  # `!failure()` lets a skip through and still stops on a failed need.
   tests:
     name: Test
-    uses: hoprnet/hopr-workflows/.github/workflows/tests.yaml@3ee95c480962bb3c1fc0061887da9ba735f537c7 # workflow-tests-v6.1.1
+    needs: [changes, checks, semver-checks]
+    if: ${{ !cancelled() && !failure() }}
+    permissions:
+      contents: read
+      id-token: write # Codecov OIDC upload in the coverage jobs
+    uses: hoprnet/hopr-workflows/.github/workflows/tests.yaml@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # workflow-tests-v7.0.0
     with:
-      source_branch: ${{ github.event.pull_request.head.ref || github.ref }}
+      repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
       enable_unit_tests: false
-      enable_unit_coverage: true
+      enable_unit_coverage: ${{ needs.changes.outputs.rust == 'true' }}
       unit_coverage_command: "nix build -L .#coverage -o coverage.lcov"
-      enable_integration_tests: true
+      enable_integration_tests: ${{ needs.changes.outputs.rust == 'true' }}
       integration_test_command: "nix build -L .#integration-tests"
-      enable_integration_coverage: true
+      enable_integration_coverage: ${{ needs.changes.outputs.rust == 'true' }}
       integration_coverage_command: "nix build -L .#coverage-integration -o coverage.lcov"
       test_timeout: 30
     secrets:
       cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
   # ── Build: library ─────────────────────────────────────────────────────────
+  # Stage 3: builds run after stages 1 and 2 are green (same skip rule).
   build-library:
     name: Library ${{ matrix.architecture }}
+    needs: [changes, checks, semver-checks, tests]
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       fail-fast: false
       matrix:
@@ -126,18 +199,66 @@ jobs:
           - architecture: aarch64-darwin
             runner: depot-macos-15
             required_label: "binary:aarch64-darwin"
-    uses: hoprnet/hopr-workflows/.github/workflows/build-library.yaml@3d291616a704bea189af1f16cefc25e26d2857c0 # build-library-v3.2.0
+    uses: hoprnet/hopr-workflows/.github/workflows/build-library.yaml@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # build-library-v4.0.0
     permissions:
       contents: read
       id-token: write
     with:
-      source_branch: ${{ github.event.pull_request.head.ref || github.ref }}
+      repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
       version_type: commit
       architecture: ${{ matrix.architecture }}
       build_file: Cargo.toml
       build_command: "nix build -L .#lib-hopr-strategy-${{ matrix.architecture }}"
       package_name: hopr-strategy
       runner: ${{ matrix.runner }}
-      enabled: ${{ matrix.required_label == '' || contains(github.event.pull_request.labels.*.name, matrix.required_label) }}
+      enabled: ${{ needs.changes.outputs.rust == 'true' && (matrix.required_label == '' || github.event_name == 'merge_group' || contains(github.event.pull_request.labels.*.name, matrix.required_label)) }}
     secrets:
       cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+  # Public API against the last crates.io release. Pull requests only: the
+  # baseline is a published version, so a merge-queue run adds nothing.
+  semver-checks:
+    name: Semver
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check semver
+        uses: hoprnet/hopr-workflows/actions/nix-action@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # nix-action-v2.0.0
+        with:
+          repo_sha: ${{ github.event.pull_request.head.sha }}
+          cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          command: "nix run -L .#semver-checks"
+  # Single aggregate merge gate: green only if every other job in this run
+  # succeeded. Mark THIS one as the required check in the branch ruleset.
+  # `if: always()` runs it even when a dependency fails; alls-green then reds
+  # the gate on any non-success (a failed job, or a skip that is not allowed).
+  merge-gate:
+    name: Merge gate
+    if: always()
+    needs:
+      - validate-pr-title
+      - label
+      - changes
+      - checks
+      - semver-checks
+      - tests
+      - build-library
+      - zizmor
+    runs-on: depot-ubuntu-24.04-2
+    permissions: {}
+    steps:
+      - name: Require all jobs to pass
+        uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
+        with:
+          jobs: ${{ toJSON(needs) }}
+          # validate-pr-title and label run on pull_request only. `semver-checks`
+          # skips outside pull requests and for a non-Rust change. `tests` and
+          # `build-library` are input-gated on `changes.outputs.rust`; when every
+          # inner job of the reusable workflow skips, the caller job reports
+          # skipped as well. Their skip is allowed only for a non-Rust change.
+          # `zizmor` is path-gated on `.github/**`, so its skip is allowed only
+          # when the workflow files did not change.
+          allowed-skips: ${{ format('validate-pr-title, label{0}{1}{2}', (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'true') && ', semver-checks' || '', needs.changes.outputs.rust != 'true' && ', tests, build-library' || '', (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'true') && ', zizmor' || '') }}

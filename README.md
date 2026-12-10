@@ -20,6 +20,24 @@ Each strategy is gated behind its own Cargo feature, so a consumer compiles only
 
 `MultiStrategy` runs any combination of them concurrently, and accepts strategies defined outside this crate.
 
+Auto funding and Closure finalizer are legacy strategies superseded by Channel lifecycle (`strategy-channel-lifecycle`). They remain
+available for existing consumers and configurations. New integrations should use Channel lifecycle, which also manages channel opening and
+retirement; migration requires reviewing its funding, population and closure settings rather than renaming a strategy entry. Run one owner
+for outgoing-channel funding and finalization: replace the legacy strategies when enabling Channel lifecycle.
+
+### Diagnostic state snapshots
+
+Before spawning a `MultiStrategy`, retain `let observer = strategy.state_observer();`. A dump handler can then serialize
+`observer.snapshot()` to obtain each configured strategy's `name` and current `state` (`Running`, `Degraded`, or `Failed`), even after `run`
+takes ownership of the children. Entries preserve construction order and duplicate names. Reads are independent, so the result is not atomic
+across strategies. Strategies without a health implementation report `Running`; channel lifecycle exposes live health transitions through
+its shared state handle.
+
+With the `serde` feature, the observer also implements `hopr_api::StateDump`. Import `hopr_api::StateDump` and call `observer.dump().await`
+to collect an owned Serde snapshot with the same `name` and `state` fields. Polling is non-consuming and does not change operational state;
+returned snapshots remain usable after the observer is dropped. `StrategyState` and `AtomicStrategyState` re-export the shared `hopr-api`
+component health types. Scheduling and logging remain the caller's responsibility.
+
 ### Auto approval
 
 Every channel opening or funding from the node's Safe spends the wxHOPR allowance that the Safe grants to the `HoprChannels` contract. When
@@ -72,14 +90,29 @@ It offers two independent choices, because the Curvy relayer never handles depos
 Both defaults describe a production deployment; a cluster without Curvy's off-chain services runs `submission: operator`. A **direct shield
 moves the float from the Safe straight into the vault**: through its permission module, the Safe ERC-777-`send`s it to Curvy's shield
 router, whose hook calls `directShield` in the same transaction, all or nothing. The Safe only ever calls wxHOPR, so this needs no change to
-the Safe or its module — just the node's own chain key to sign the module call, and a Blokli that publishes the router
-(`curvy_shield_router`).
+the Safe or its module. The `send` is submitted by the node's own chain API, like any other Safe transaction the node makes, so the strategy
+holds no chain key for it; it needs a Blokli that publishes the router (`curvy_shield_router`).
 
 At runtime it needs a Blokli endpoint that exposes the Curvy deployment, the Curvy Groth16 proving artifacts (`CURVY_ZK_KEYS_DIR`: the five
-zkeys and five witness graphs published with each [`rs-sdk` release](https://github.com/0xCurvy/rs-sdk/releases), digest-checked on load),
-and a state file that survives restarts. Under `submission: relayer` it also needs a relayer URL, and **no EVM key of its own**; under
-`submission: operator` it needs the Curvy operator's key in the environment (`HOPRD_CURVY_OPERATOR_PRIVATE_KEY` by default). See the
-`pix::pools::curvy` module documentation.
+zkeys and five witness graphs published with each [`rs-sdk` release](https://github.com/0xCurvy/rs-sdk/releases), digest-checked on load), a
+state file that survives restarts, and the **PIX recovery password**: the strategy's `pix_recovery_password` (or, failing that, the
+environment variable named by `pix_recovery_password_env`) must be set, because the state file's spender identity and scan secrets are
+sealed under it. Use the same password on every start — the file refuses any other — and do not lose it: the sealed identity owns the pool's
+shielded float, and without the password there is no way to spend it. A state file written before sealing is sealed on its next open, but
+the clear copies survive in its free pages and in every earlier backup, so treat those as exposed. Under `submission: relayer` it also needs
+a relayer URL, and **no EVM key of its own**; under `submission: operator` it needs the Curvy operator's key in the environment
+(`HOPRD_CURVY_OPERATOR_PRIVATE_KEY` by default). See the `pix::pools::curvy` module documentation.
+
+**A pool never funds itself.** The funding gets there through `DepositPool::fund`, called by the strategy when its stanza carries a
+`funding` policy (before each deposit flush: `top_up` from the Safe when `available_balance` is below `min_available`; the final flush at
+shutdown does not fund, and a buffered deposit that finds the pool empty then is abandoned and logged) or by an operator through hoprd's
+API; without either, deposits fail once the pool is empty. The policy is **lazy by default**: a node that never sees PIX never debits its
+Safe, and the pool is funded at the flush of the first deposit. Set `fund_at_startup: true` to fund once when the strategy starts instead,
+so the first deposit does not wait for a shield and a commitment round. The plain pool's funding is the Safe itself and refuses both.
+`min_available` must be below `top_up`: a top-up nets `top_up` less the pool's fee, and `available_balance` is what one deposit can draw on
+(the Curvy pool's two largest notes), so a threshold one top-up cannot clear would shield again on every flush. One top-up clears the
+threshold when `min_available ≤ top_up − fee`; keep it at or below half of `top_up` for that to hold for any fee under half of `top_up` (a
+recommendation — above it a cycle can take a second top-up, and no more than two).
 
 Enabling `strategy-pix` alone gives the engine without a pool, for a consumer supplying its own.
 

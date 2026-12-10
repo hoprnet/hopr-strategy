@@ -44,7 +44,10 @@ use backon::Retryable;
 use futures::{StreamExt, TryFutureExt};
 use hopr_api::{
     ChainKeypair,
-    chain::{ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool},
+    chain::{
+        ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
+        SubmissionFailure,
+    },
     node::{HasChainApi, PixAddressId},
     types::{
         crypto::prelude::Keypair,
@@ -132,6 +135,24 @@ pub const DEPOSIT_MARKER_PAYLOAD: [u8; DEPOSIT_MARKER_PAYLOAD_LEN] = {
 
     payload
 };
+
+/// The pool's own failure, so it can say whether funds may have moved.
+///
+/// The affordability gate runs before `deposit_once` sends a transfer, but a retry can reach it
+/// after an earlier attempt's transaction landed: `backon` reports only the last attempt's error.
+/// `after_attempt` records that, so only a gate refusal with no prior attempt is fund-free.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PlainDepositError {
+    #[error("the Safe cannot cover the deposit and its reserve, so nothing was sent")]
+    Unaffordable { after_attempt: bool },
+    /// The Exit may have swept an earlier transfer that landed, so the balance check cannot tell
+    /// whether another one would pay twice.
+    #[error("a transfer to this deposit address was already sent, so another could pay twice")]
+    AlreadySent,
+    /// A balance read or a refused submission, with no transfer to this address outstanding.
+    #[error("nothing was sent to the deposit address: {0}")]
+    NotSent(String),
+}
 
 /// Rejects deposit data that is not [`DEPOSIT_MARKER_PAYLOAD`] filed under `id`.
 ///
@@ -442,8 +463,9 @@ pub struct NonAnonymousDepositPoolConfig {
     /// something else too, such as channel stakes.
     ///
     /// The affordability check it participates in runs either way: a deposit the Safe cannot
-    /// cover is refused with [`StrategyError::CriteriaNotSatisfied`] instead of being submitted
-    /// and reverted.
+    /// cover is refused with a pool-specific error wrapped in [`StrategyError::Other`] instead of
+    /// being submitted and reverted. [`StrategyError::moved_no_funds`] reports that refusal as
+    /// fund-free unless an earlier retry of the same deposit already reached the transfer.
     #[default(HoprBalance::zero())]
     #[serde_as(as = "DisplayFromStr")]
     #[serde(default = "HoprBalance::zero")]
@@ -488,7 +510,7 @@ struct DepositTrackerSlot(Arc<AtomicUsize>);
 impl DepositTrackerSlot {
     fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_CONCURRENT_DEPOSIT_TRACKERS).then_some(n + 1)
             })
             .ok()
@@ -553,6 +575,10 @@ pub struct NonAnonymousDepositPool<N: HasChainApi, C = BlokliClient> {
     client: C,
     cfg: NonAnonymousDepositPoolConfig,
     active_deposit_trackers: Arc<AtomicUsize>,
+    sent_to: moka::sync::Cache<Address, ()>,
+    /// What this pool swept out of each deposit address, so a deposit swept before the tracker's
+    /// next poll still counts as received.
+    swept_from: moka::sync::Cache<Address, HoprBalance>,
 }
 
 impl<N: HasChainApi> NonAnonymousDepositPool<N> {
@@ -620,6 +646,14 @@ impl<N: HasChainApi, C> NonAnonymousDepositPool<N, C> {
             client,
             cfg,
             active_deposit_trackers: Arc::new(AtomicUsize::new(0)),
+            sent_to: moka::sync::Cache::builder()
+                .max_capacity(ADDRESS_MEMORY_CAPACITY)
+                .time_to_live(ADDRESS_MEMORY_TTL)
+                .build(),
+            swept_from: moka::sync::Cache::builder()
+                .max_capacity(ADDRESS_MEMORY_CAPACITY)
+                .time_to_live(ADDRESS_MEMORY_TTL)
+                .build(),
         }
     }
 }
@@ -632,6 +666,9 @@ impl<N: HasChainApi, C> NonAnonymousDepositPool<N, C> {
 ///
 /// Jitter matters here: without it, a batch whose items all fail against the same
 /// unhealthy RPC endpoint re-fires in lockstep on every attempt.
+const ADDRESS_MEMORY_CAPACITY: u64 = 4096;
+const ADDRESS_MEMORY_TTL: Duration = Duration::from_secs(3600);
+
 fn retry_policy(max_times: usize) -> backon::ExponentialBuilder {
     backon::ExponentialBuilder::default()
         .with_max_times(max_times)
@@ -719,12 +756,21 @@ async fn deposit_once(
     cfg: &NonAnonymousDepositPoolConfig,
     dest_addr: Address,
     amount: HoprBalance,
+    sent_to: &moka::sync::Cache<Address, ()>,
 ) -> Result<(), StrategyError> {
+    let already_sent = sent_to.contains_key(&dest_addr);
+    let read_failed = |error: anyhow::Error| {
+        if already_sent {
+            StrategyError::Other(error)
+        } else {
+            StrategyError::other(PlainDepositError::NotSent(error.to_string()))
+        }
+    };
     let current: HoprBalance = node
         .chain_api()
         .balance(dest_addr)
         .await
-        .map_err(StrategyError::other)?;
+        .map_err(|error| read_failed(error.into()))?;
     if current >= amount {
         tracing::debug!(
             %dest_addr, %current, %amount,
@@ -735,7 +781,11 @@ async fn deposit_once(
 
     // The Safe, because `withdraw` settles through the Safe module — see this function's docs.
     let payer = node.identity().safe_address;
-    let payer_hopr: HoprBalance = node.chain_api().balance(payer).await.map_err(StrategyError::other)?;
+    let payer_hopr: HoprBalance = node
+        .chain_api()
+        .balance(payer)
+        .await
+        .map_err(|error| read_failed(error.into()))?;
 
     // Saturating addition, so an absurd reserve refuses the deposit rather than wrapping.
     let required = amount + cfg.min_safe_hopr_reserve;
@@ -748,16 +798,43 @@ async fn deposit_once(
             available = %payer_hopr,
             "insufficient wxHOPR in the Safe to fund the deposit"
         );
-        return Err(StrategyError::CriteriaNotSatisfied);
+        return Err(StrategyError::other(PlainDepositError::Unaffordable {
+            after_attempt: already_sent,
+        }));
     }
 
-    node.chain_api()
-        .withdraw(amount, &dest_addr)
-        .and_then(identity)
-        .await
-        .map_err(StrategyError::other)?;
+    if !sent_to.entry(dest_addr).or_insert(()).is_fresh() {
+        return Err(StrategyError::other(PlainDepositError::AlreadySent));
+    }
+    let chain = node.chain_api();
+    if let Err(error) = chain.withdraw(amount, &dest_addr).and_then(identity).await {
+        // Refused before broadcast, so nothing can land and the next attempt may send. Only this
+        // call's own mark is cleared: an earlier attempt would have refused at the claim above.
+        if matches!(chain.submission_failure(&error), SubmissionFailure::NotSubmitted) {
+            sent_to.invalidate(&dest_addr);
+            return Err(StrategyError::other(PlainDepositError::NotSent(error.to_string())));
+        }
+        return Err(StrategyError::other(error));
+    }
 
     Ok(())
+}
+
+/// What reached `address`: its balance plus what this pool already swept out of it.
+///
+/// The swept total is taken before the balance is read, so a sweep landing during the read can
+/// only delay a confirmation. Taken after, the same funds would count in both.
+async fn received_by<F, Fut>(
+    swept_from: moka::sync::Cache<Address, HoprBalance>,
+    address: Address,
+    read_balance: F,
+) -> anyhow::Result<HoprBalance>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<HoprBalance>>,
+{
+    let swept = swept_from.get(&address).unwrap_or(HoprBalance::zero());
+    Ok(read_balance().await? + swept)
 }
 
 /// Ensure the recovered stealth address has enough xDai for gas.
@@ -957,11 +1034,9 @@ where
     /// Deposit funds from the node's own account to a deposit address, retrying up to
     /// [`NonAnonymousDepositPoolConfig::max_deposit_retries`] times.
     ///
-    /// What makes the retry safe is that every attempt re-reads the destination balance and
-    /// reports success without sending anything if it already holds `amount`; a submitted
-    /// transfer whose confirmation was lost is therefore not sent twice. The guarantee is
-    /// balance-based rather than transaction-based, so a third party funding the same
-    /// address also satisfies the check.
+    /// Every attempt reports success without sending if the destination already holds `amount`,
+    /// and a destination that was already sent to is never sent to again, as the Exit may have
+    /// swept the earlier transfer: an unconfirmed transfer can leave the deposit unpaid, not paid twice.
     ///
     /// `id` does not select anything to settle against — the destination address is what identifies
     /// the deposit on-chain, and this pool keeps no allocation-indexed state of its own. Beyond
@@ -985,7 +1060,8 @@ where
         let (node, cfg) = (&self.node, &self.cfg);
         let id = *id;
 
-        (move || deposit_once(Arc::clone(node), cfg, dest_addr, amount))
+        let sent_to = &self.sent_to;
+        (move || deposit_once(Arc::clone(node), cfg, dest_addr, amount, sent_to))
             .retry(retry_policy(self.cfg.max_deposit_retries))
             .sleep(backon::FuturesTimerSleeper)
             .notify(move |error, dur| {
@@ -1017,18 +1093,27 @@ where
         let target = min_amount;
         let max_tracking = self.cfg.max_deposit_tracking_time;
         let address = deposit_addr;
+        let swept_from = self.swept_from.clone();
+        let received = move || {
+            let node = Arc::clone(&node);
+            received_by(swept_from.clone(), address, move || async move {
+                node.chain_api().balance(address).await.map_err(anyhow::Error::from)
+            })
+        };
 
         Ok(Box::pin(async move {
             let _tracker_slot = tracker_slot;
 
-            let poll_interval = (max_tracking / 10).max(Duration::from_secs(1));
+            // Capped because the Exit's own sweep empties the address once the cycle recovers,
+            // and a poll that comes after it never sees the deposit.
+            let poll_interval = (max_tracking / 10).clamp(Duration::from_secs(1), Duration::from_secs(5));
 
             let phase_jitter = Duration::from_millis(hopr_api::types::crypto_random::random_integer(
                 0,
                 Some(poll_interval.as_millis() as u64),
             ));
 
-            let immediate = node.chain_api().balance(address).await.ok().filter(|b| *b >= target);
+            let immediate = received().await.ok().filter(|b| *b >= target);
 
             if let Some(balance) = immediate {
                 return Ok((id, dst, balance));
@@ -1036,11 +1121,11 @@ where
 
             futures_time::task::sleep(phase_jitter.into()).await;
 
-            let mut stream = futures_time::stream::interval(poll_interval.into())
-                .then(move |_| {
-                    let node = Arc::clone(&node);
-                    async move { node.chain_api().balance(address).await }
-                })
+            // The first poll right after the jitter, since `interval` waits a full period first.
+            let polls = futures::stream::once(futures::future::ready(()))
+                .chain(futures_time::stream::interval(poll_interval.into()).map(|_| ()));
+            let mut stream = polls
+                .then(move |_| received())
                 .filter_map(move |result| async move {
                     match result {
                         Ok(balance) if balance >= target => Some(balance),
@@ -1096,14 +1181,41 @@ where
         let (client, node_key) = (&self.client, &self.node_key);
         let id = *id;
 
-        (move || sweep_single(Arc::clone(node), client.clone(), node_key, cfg, chain_key, dst))
+        let swept = (move || sweep_single(Arc::clone(node), client.clone(), node_key, cfg, chain_key, dst))
             .retry(retry_policy(cfg.max_sweep_retries))
             .sleep(backon::FuturesTimerSleeper)
             .notify(move |error, dur| {
                 tracing::warn!(%error, ?id, %dst, ?dur, "sweep failed, retrying in");
             })
+            .await?;
+        let from = chain_key.public().to_address();
+        let swept_earlier = self.swept_from.get(&from).unwrap_or(HoprBalance::zero());
+        self.swept_from.insert(from, swept_earlier + swept);
+        Ok(())
+    }
+
+    /// Its funding is the Safe, so there is no pool to move value into: a builder refuses a
+    /// funding policy for it at build time, before the strategy runs.
+    fn accepts_funding(&self) -> bool {
+        false
+    }
+
+    /// The Safe is this pool's funding: there is nothing to move it into, so this is refused
+    /// rather than reported as done. Fund the Safe itself, and leave the `funding` stanza out.
+    async fn fund(&self, _amount: HoprBalance) -> Result<(), Self::Error> {
+        Err(StrategyError::other(anyhow::anyhow!(
+            "the plain pool does not take funding: its funding is the Safe, so fund the Safe instead and leave the \
+             `funding` stanza out"
+        )))
+    }
+
+    /// The Safe's wxHOPR, which is what every deposit here is paid from.
+    async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {
+        self.node
+            .chain_api()
+            .balance(self.node.identity().safe_address)
             .await
-            .map(|_| ())
+            .map_err(StrategyError::other)
     }
 
     /// Move a deposit to another address inside the pool.
@@ -1116,30 +1228,44 @@ where
     /// An anonymous pool is where the two diverge: there a transfer can stay within the pool's
     /// anonymity set while a withdrawal leaves it.
     ///
-    /// `src_id` identifies the allocation whose key is being spent, which is what the underlying
-    /// sweep acts on. `dst_id` names an allocation on the receiving side, a notion this pool does
-    /// not have — the destination is just another Ethereum account, and nothing here is filed per
-    /// allocation — so it is used only to check `additional_dst_data` against, and to attribute it
-    /// when that check fails.
+    /// From the funding: a plain Safe transfer, the same as [`deposit_funds_to`](Self::deposit_funds_to),
+    /// which needs an `amount`. From a deposit: a withdrawal to the destination address.
+    ///
+    /// For a transfer from a deposit, `src_id` identifies the allocation whose key is being
+    /// spent, which is what the underlying sweep acts on. `dst_id` names an allocation on the
+    /// receiving side, a notion this pool does not have — the destination is just another
+    /// Ethereum account, and nothing here is filed per allocation — so it is used only to check
+    /// `additional_dst_data` against, and to attribute it when that check fails.
     ///
     /// `additional_dst_data` is checked exactly as in
     /// [`deposit_funds_to`](Self::deposit_funds_to), and for the same reason: every payload this
     /// pool is handed is one it has to be able to accept, and a transfer that moves funds while
     /// dropping deposit data it disagreed with is the silent failure the check exists to prevent.
-    /// This is the only guard on `dst_id`: unlike a deposit, a transfer has no arm in the strategy
-    /// that compares the ids on the wire form first.
+    /// Both arms check it, and this is the only guard on `dst_id`: unlike a deposit, a transfer
+    /// has no arm in the strategy that compares the ids on the wire form first.
     async fn pool_transfer(
         &self,
-        src_id: &PixAddressId,
-        key: &EthDepositKey,
+        src: PoolTransferSource<'_, EthDepositKey>,
         dst_id: &PixAddressId,
         dst: Address,
         additional_dst_data: Self::PoolDepositData,
         amount: Option<HoprBalance>,
     ) -> Result<Self::Receipt, Self::Error> {
-        check_deposit_payload(dst_id, &additional_dst_data)?;
-
-        self.withdraw_deposit(src_id, key, dst, amount).await
+        match src {
+            PoolTransferSource::Deposit { id, key } => {
+                check_deposit_payload(dst_id, &additional_dst_data)?;
+                self.withdraw_deposit(id, key, dst, amount).await
+            }
+            // The Safe is this pool's funding, so a transfer from it is an ordinary deposit.
+            PoolTransferSource::Funding => {
+                let amount = amount.ok_or_else(|| {
+                    StrategyError::other(anyhow::anyhow!(
+                        "a transfer from the Safe needs an amount; the Safe is not emptied into a deposit"
+                    ))
+                })?;
+                self.deposit_funds_to(dst_id, &dst, amount, additional_dst_data).await
+            }
+        }
     }
 }
 
@@ -1170,7 +1296,10 @@ mod tests {
         },
     };
 
-    use super::{DEPOSIT_MARKER_PAYLOAD, EthDepositKey, NonAnonymousDepositPool, NonAnonymousDepositPoolConfig};
+    use super::{
+        DEPOSIT_MARKER_PAYLOAD, EthDepositKey, NonAnonymousDepositPool, NonAnonymousDepositPoolConfig,
+        PlainDepositError,
+    };
     use crate::{
         errors::StrategyError,
         pix::ByteDepositData,
@@ -1528,7 +1657,15 @@ mod tests {
 
         let result = f.deposit(HoprBalance::new_base(25)).await;
 
-        assert!(matches!(result, Err(StrategyError::CriteriaNotSatisfied)));
+        // Typed rather than `CriteriaNotSatisfied`, so the strategy can tell a pre-transfer
+        // refusal — which provably moved nothing — from an ambiguous failure. No attempt was
+        // made here, so it is fund-free.
+        assert!(matches!(
+            result,
+            Err(StrategyError::Other(ref error))
+                if error.downcast_ref::<PlainDepositError>()
+                    == Some(&PlainDepositError::Unaffordable { after_attempt: false })
+        ));
         assert!(
             f.hopr(f.dest_addr).await?.is_zero(),
             "a refused deposit must not move anything"
@@ -1538,6 +1675,144 @@ mod tests {
             HoprBalance::new_base(10),
             "and must not spend anything either"
         );
+        Ok(())
+    }
+
+    /// An attempt that reaches the transfer marks the shared flag, so a later gate refusal in the
+    /// same retry budget is not fund-free.
+    ///
+    /// `backon` reports only the last attempt's error, which is why the pool carries this flag
+    /// from one attempt to the next instead of classifying each error on its own.
+    #[test_log::test(tokio::test)]
+    async fn an_attempt_that_reaches_the_transfer_marks_the_retry() -> anyhow::Result<()> {
+        // A Safe that covers the deposit but not the reserve, so the gate refuses it.
+        let f = fixture(
+            Balances {
+                safe_hopr: HoprBalance::new_base(10),
+                ..Default::default()
+            },
+            cfg(),
+        )
+        .await?;
+        let amount = HoprBalance::new_base(10);
+
+        // First attempt with no reserve: it is affordable, so the flag is set before the transfer.
+        // A destination already at the amount short-circuits as funded without a transfer, which
+        // would set the flag misleadingly — so this uses one it does not yet hold enough for.
+        let affordable = NonAnonymousDepositPoolConfig {
+            min_safe_hopr_reserve: HoprBalance::zero(),
+            ..cfg()
+        };
+        let sent_to = moka::sync::Cache::builder().max_capacity(8).build();
+        let node = f.pool.node.clone();
+        super::deposit_once(Arc::clone(&node), &affordable, f.dest_addr, amount, &sent_to).await?;
+        assert!(
+            sent_to.contains_key(&f.dest_addr),
+            "reaching the transfer must set the flag"
+        );
+
+        // A retry that now trips the reserve reports the attempt, so no refund follows. `amount`
+        // is doubled so the destination is still short and the gate is actually reached.
+        let refused = NonAnonymousDepositPoolConfig {
+            min_safe_hopr_reserve: HoprBalance::new_base(5),
+            ..cfg()
+        };
+        let error = super::deposit_once(Arc::clone(&node), &refused, f.dest_addr, amount * 2u32, &sent_to)
+            .await
+            .expect_err("the reserve refuses it");
+        let StrategyError::Other(inner) = error else {
+            anyhow::bail!("expected a typed refusal, got {error}");
+        };
+        assert_eq!(
+            inner.downcast_ref::<PlainDepositError>(),
+            Some(&PlainDepositError::Unaffordable { after_attempt: true })
+        );
+        Ok(())
+    }
+
+    /// The Exit may have swept an earlier transfer to this destination, so an empty destination
+    /// does not prove the deposit is unpaid.
+    #[test_log::test(tokio::test)]
+    async fn a_destination_already_sent_to_is_not_sent_to_again() -> anyhow::Result<()> {
+        let f = fixture(
+            Balances {
+                safe_hopr: HoprBalance::new_base(100),
+                ..Default::default()
+            },
+            cfg(),
+        )
+        .await?;
+        let sent_to = moka::sync::Cache::builder().max_capacity(8).build();
+        sent_to.insert(f.dest_addr, ());
+
+        let error = super::deposit_once(
+            f.pool.node.clone(),
+            &cfg(),
+            f.dest_addr,
+            HoprBalance::new_base(10),
+            &sent_to,
+        )
+        .await
+        .expect_err("the destination was already sent to");
+        let StrategyError::Other(inner) = error else {
+            anyhow::bail!("expected a typed refusal, got {error}");
+        };
+        assert_eq!(
+            inner.downcast_ref::<PlainDepositError>(),
+            Some(&PlainDepositError::AlreadySent)
+        );
+        assert!(f.hopr(f.dest_addr).await?.is_zero(), "nothing is sent again");
+        Ok(())
+    }
+
+    /// A sweep that completes while the tracker's balance read is in flight: the read still sees
+    /// the 40 that arrived, and the sweep records the same 40. Counted once, 40 is not 80.
+    #[test_log::test(tokio::test)]
+    async fn a_sweep_during_the_balance_read_is_not_counted_twice() -> anyhow::Result<()> {
+        let address: Address = DEST_ADDRESS.into();
+        let swept_from = moka::sync::Cache::builder().max_capacity(8).build();
+
+        let received = super::received_by(swept_from.clone(), address, || {
+            swept_from.insert(address, deposited());
+            futures::future::ready(Ok(deposited()))
+        })
+        .await?;
+
+        assert_eq!(received, deposited());
+        assert!(received < HoprBalance::new_base(80));
+        Ok(())
+    }
+
+    /// A destination balance that cannot be read stops the deposit before anything is sent, so
+    /// the deposit can be retried, unless an earlier attempt already sent to it.
+    #[rstest::rstest]
+    #[case::fresh(false, true)]
+    #[case::sent_before(true, false)]
+    #[test_log::test(tokio::test)]
+    async fn an_unreadable_destination_moves_no_funds_unless_sent_before(
+        #[case] sent_before: bool,
+        #[case] fund_free: bool,
+    ) -> anyhow::Result<()> {
+        let f = fixture(Balances::default(), cfg()).await?;
+        // Not in the chain state, so its balance query fails.
+        let unknown: Address = [0xabu8; 20].into();
+        let sent_to = moka::sync::Cache::builder().max_capacity(8).build();
+        if sent_before {
+            sent_to.insert(unknown, ());
+        }
+
+        let error = super::deposit_once(
+            f.pool.node.clone(),
+            &cfg(),
+            unknown,
+            HoprBalance::new_base(10),
+            &sent_to,
+        )
+        .await
+        .expect_err("the balance cannot be read");
+
+        assert_eq!(error.moved_no_funds(), fund_free, "{error}");
+        assert_eq!(f.hopr(f.safe_addr).await?, safe_hopr(), "nothing left the Safe");
         Ok(())
     }
 
@@ -1562,7 +1837,9 @@ mod tests {
 
         assert!(matches!(
             refused.deposit(amount).await,
-            Err(StrategyError::CriteriaNotSatisfied)
+            Err(StrategyError::Other(ref error))
+                if error.downcast_ref::<PlainDepositError>()
+                    == Some(&PlainDepositError::Unaffordable { after_attempt: false })
         ));
         assert!(refused.hopr(refused.dest_addr).await?.is_zero());
 

@@ -19,8 +19,12 @@
 // `strategy-pix-*` feature is on, so linking them warns on every single-pool build.
 
 use std::{
+    collections::HashMap,
     fmt::{Debug, Display, Formatter},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -32,6 +36,7 @@ use hopr_api::{
     },
     types::{
         crypto::prelude::Keypair,
+        internal::prelude::HoprPseudonym,
         primitive::prelude::{Address, GeneralError, HoprBalance},
     },
 };
@@ -71,6 +76,11 @@ lazy_static::lazy_static! {
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_strategy_pix_deposits_failed_total",
             "Count of SSA deposits that failed after exhausting retries",
+        ).unwrap();
+    static ref METRIC_PIX_DEPOSITS_PENDING: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_strategy_pix_deposits_pending_total",
+            "Count of SSA deposits deferred until an earlier Curvy operation is reconciled",
         ).unwrap();
     static ref METRIC_PIX_DEPOSIT_DATA: hopr_api::types::telemetry::MultiCounter =
         hopr_api::types::telemetry::MultiCounter::new(
@@ -124,6 +134,21 @@ fn default_spend_window() -> Duration {
 }
 
 // `Result` in this module is the crate alias, which fixes the error type.
+
+fn validate_funding_policy(policy: &PixFundingPolicy) -> std::result::Result<(), validator::ValidationError> {
+    if policy.min_available >= policy.top_up {
+        return Err(
+            validator::ValidationError::new("min_available_not_below_top_up").with_message(
+                "`min_available` must be below `top_up`: a top-up nets `top_up` less the pool's fee, so a threshold \
+                 at or above `top_up` can never be cleared and every flush would shield again. Keep it at or below \
+                 half of `top_up` for one top-up to clear it"
+                    .into(),
+            ),
+        );
+    }
+    Ok(())
+}
+
 fn validate_min_1sec(duration: &Duration) -> std::result::Result<(), validator::ValidationError> {
     if duration.as_secs() < 1 {
         return Err(validator::ValidationError::new("must be at least 1 second"));
@@ -138,6 +163,13 @@ fn default_deposit_buffer_period() -> Duration {
 fn default_withdrawal_buffer_period() -> Duration {
     Duration::from_millis(500)
 }
+
+fn default_deposit_requeue_window() -> Duration {
+    Duration::from_secs(180)
+}
+
+const DEPOSIT_REQUEUE_FIRST_BACKOFF: Duration = Duration::from_secs(5);
+const DEPOSIT_REQUEUE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Configuration for [`PixStrategy`].
 ///
@@ -223,6 +255,16 @@ pub struct PixStrategyConfig {
     /// [`StrategyError::CriteriaNotSatisfied`] and the event is dropped; it is not re-tried when
     /// the window rolls forward.
     ///
+    /// A deposit whose flush fails for an error that provably moved no funds — a malformed
+    /// payload, the plain pool's affordability gate, or a drained Curvy pool — hands its amount
+    /// back, so a streak of failures does not lock the node out until the window rolls. An
+    /// ambiguous failure keeps it, because a transfer reported as failed may still have landed.
+    /// See [`StrategyError::moved_no_funds`].
+    ///
+    /// The flip side is that those failures no longer use up the cap, so it no longer bounds how
+    /// often they recur: a peer that keeps sending deposits which fail that way costs pool and SDK
+    /// work on every attempt, however many arrive within one window.
+    ///
     /// The ledger behind it is in memory, so a restart forgives the window. It bounds a burst,
     /// not lifetime spend; `plain::NonAnonymousDepositPoolConfig::min_safe_hopr_reserve`
     /// is the balance floor that survives restarts.
@@ -246,7 +288,18 @@ pub struct PixStrategyConfig {
     /// the recovered key — the only means of moving those funds — is lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pix_recovery_db_path: Option<std::path::PathBuf>,
-    /// Environment variable for the recovery store encryption password.
+    /// The password the PIX secrets on disk are sealed under: the recovery store, and the Curvy
+    /// pool's state file (its spender identity and scan secrets). Required when
+    /// [`Self::pix_recovery_db_path`] is set, and always by the Curvy pool. The same password on
+    /// every start: both files refuse any other.
+    ///
+    /// Never serialized back out, and printed redacted, so the configuration can be dumped and
+    /// logged without exposing it. [`Self::pix_recovery_password_env`] is the alternative for a
+    /// deployment that would rather not write it into the configuration file.
+    #[serde(default, skip_serializing)]
+    pub pix_recovery_password: Option<PixRecoveryPassword>,
+    /// Name of an environment variable to read the password from when
+    /// [`Self::pix_recovery_password`] is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pix_recovery_password_env: Option<String>,
     /// How long to wait for additional deposit events before flushing the batch.
@@ -259,6 +312,104 @@ pub struct PixStrategyConfig {
     #[default(default_withdrawal_buffer_period())]
     #[serde(with = "humantime_serde", default = "default_withdrawal_buffer_period")]
     pub withdrawal_buffer_period: Duration,
+    /// How long a failed deposit is retried, counted from when it was buffered. Keep it within the
+    /// Exit's `max_deposit_wait`, after which the Session is closed. Default: 3 min; zero disables it.
+    #[default(default_deposit_requeue_window())]
+    #[serde(with = "humantime_serde", default = "default_deposit_requeue_window")]
+    pub deposit_requeue_window: Duration,
+    /// When set, the strategy keeps the pool funded: see [`PixFundingPolicy`]. Default: unset,
+    /// and the pool is funded only by whoever calls [`DepositPool::fund`] from outside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub funding: Option<PixFundingPolicy>,
+}
+
+/// How the strategy keeps the deposit pool funded.
+///
+/// A pool never funds itself. With this policy the strategy does, by configuration: at the head and
+/// at the tail of every deposit flush except the final one at shutdown, which funds nothing, it
+/// reads [`DepositPool::available_balance`]
+/// and, when that is below `min_available`, asks the pool to [`fund`](DepositPool::fund) `top_up`
+/// from the Safe — and, with [`PixFundingPolicy::fund_at_startup`], also once when `run` starts.
+/// The tail check usually pays the shield wait before the next deposit arrives; a deposit that comes in
+/// mid-refill still waits on it. No flush starts a tail refill once shutdown has begun. The head check
+/// covers a lazy start and a failed refill. A failed refill is also retried every minute until one succeeds.
+/// Both run off the event loop, in the task that flushes, so a funding that takes
+/// a shield and a commitment round never holds up PIX events; and one flush at a time, from its
+/// funding decision through its batch and its refill, so that concurrent flushes cannot each top up and
+/// each decides on the balance the one before it left. Without the policy, deposits fail once the pool is
+/// empty until an operator funds it — with which error is the pool's own answer, wrapped in
+/// [`StrategyError::Other`]: the plain pool its affordability refusal, the Curvy pool a typed
+/// error that [`is_out_of_funding`](crate::pix::pools::curvy::is_out_of_funding) recognises as
+/// exhaustion.
+///
+/// `min_available` must be below `top_up`, and is refused otherwise. A shield nets `top_up` less
+/// the pool's own fee, and [`available_balance`](DepositPool::available_balance) is what a single
+/// deposit can draw on, not everything the pool holds — for the Curvy pool, at most the two
+/// largest notes. After k top-ups from empty it is `min(k, 2) × (top_up − fee)`. A threshold at or
+/// above `top_up` can therefore never be cleared, and every flush and restart would shield another
+/// `top_up` without bound.
+///
+/// Below `top_up`, one top-up clears the threshold only when `min_available ≤ top_up − fee`;
+/// keeping `min_available` at or below half of `top_up` makes that hold for any fee under half of
+/// `top_up`. That is a recommendation, not a rule: above it a cycle can take a second top-up, and
+/// no more than two, for any fee under half of `top_up`. A privacy pool also counts a funding note
+/// before it is spendable.
+///
+/// # Example
+///
+/// A policy in the strategy's configuration, validated with it. Left out of the configuration,
+/// `fund_at_startup` is `false`: the policy is lazy, and a node that never sees a deposit never
+/// debits its Safe.
+///
+/// ```
+/// use hopr_api::types::primitive::prelude::HoprBalance;
+/// use hopr_strategy::pix::strategy::{PixFundingPolicy, PixStrategyConfig};
+/// use validator::Validate;
+///
+/// let policy: PixFundingPolicy = serde_json::from_str(r#"{"min_available":"50 wxHOPR","top_up":"100 wxHOPR"}"#)?;
+/// assert!(!policy.fund_at_startup, "lazy unless asked otherwise");
+///
+/// let cfg = PixStrategyConfig {
+///     funding: Some(policy.clone()),
+///     ..Default::default()
+/// };
+/// cfg.validate()?;
+///
+/// // A floor one top-up can never clear is refused, with the configuration that holds it.
+/// let unreachable = PixStrategyConfig {
+///     funding: Some(PixFundingPolicy {
+///         min_available: policy.top_up,
+///         ..policy
+///     }),
+///     ..Default::default()
+/// };
+/// assert!(unreachable.validate().is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+#[validate(schema(function = "validate_funding_policy"))]
+pub struct PixFundingPolicy {
+    /// Fund when the pool can pay less than this. Zero would never fund; leave the policy out
+    /// instead. Below `top_up`, so that the top-up can satisfy it.
+    #[serde_as(as = "DisplayFromStr")]
+    #[validate(custom(function = "crate::validation::validate_positive_balance"))]
+    pub min_available: HoprBalance,
+    /// How much to move from the Safe each time, gross of the pool's own fees.
+    #[serde_as(as = "DisplayFromStr")]
+    #[validate(custom(function = "crate::validation::validate_positive_balance"))]
+    pub top_up: HoprBalance,
+    /// Fund once when `run` starts, before the first deposit arrives, rather than only at the
+    /// head of a deposit flush. Default: `false`.
+    ///
+    /// Eager funding hides the shield and commitment round behind the startup of the node, so the
+    /// first deposit is not slowed by it; a node that never sees PIX still debits its Safe once per
+    /// start. Lazy funding — the default — leaves the pool untouched until a deposit needs it, and
+    /// then funds at that flush. Threshold and renewal behaviour are the same either way.
+    #[serde(default)]
+    pub fund_at_startup: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +420,77 @@ const PROCESSED_DEPOSITS_CAPACITY: u64 = 8192;
 const PROCESSED_DEPOSITS_TTL: Duration = Duration::from_secs(24 * 3600);
 const IN_FLIGHT_GUARD_CAPACITY: u64 = 1024;
 const IN_FLIGHT_GUARD_TTL: Duration = Duration::from_secs(600);
+/// Added to the longest a deposit waits in the strategy: covers time queued behind the funding gate.
+const CANCELLED_SESSION_MARGIN: Duration = Duration::from_secs(24 * 3600);
+
+/// Cancels a closed Session's deposits, which would otherwise hold the flush queue and pay an SSA the Exit retired.
+///
+/// Taken from the builder before it is consumed, and called when a Session closes for good:
+///
+/// ```
+/// use hopr_api::types::{crypto_random::Randomizable, internal::prelude::HoprPseudonym};
+/// use hopr_strategy::pix::strategy::{PixStrategy, PixStrategyConfig};
+///
+/// let builder = PixStrategy::new(PixStrategyConfig::default());
+/// let cancel = builder.deposit_cancel();
+/// // ...build the strategy from `builder`; later, once the Session is closed:
+/// cancel.cancel_session(HoprPseudonym::random());
+/// ```
+#[derive(Clone)]
+pub struct PixDepositCancel {
+    /// When each was cancelled; kept for `ttl` so a late event or a buffered deposit still sees it.
+    sessions: Arc<parking_lot::Mutex<HashMap<HoprPseudonym, std::time::Instant>>>,
+    ttl: Duration,
+    changed: Arc<tokio::sync::watch::Sender<()>>,
+}
+
+impl Default for PixDepositCancel {
+    fn default() -> Self {
+        Self::new(CANCELLED_SESSION_MARGIN)
+    }
+}
+
+impl PixDepositCancel {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            sessions: Default::default(),
+            ttl,
+            changed: Arc::new(tokio::sync::watch::channel(()).0),
+        }
+    }
+
+    /// Abandons `session`'s deposits, so never for a pseudonym that will be resumed.
+    ///
+    /// See [`PixDepositCancel`] for an example.
+    pub fn cancel_session(&self, session: HoprPseudonym) {
+        let now = std::time::Instant::now();
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|_, cancelled_at| now < *cancelled_at + self.ttl);
+            sessions.insert(session, now);
+        }
+        self.changed.send_replace(());
+        tracing::info!(%session, "pix deposits of the closed session cancelled");
+    }
+
+    pub(crate) fn is_session_cancelled(&self, session: &HoprPseudonym) -> bool {
+        self.sessions
+            .lock()
+            .get(session)
+            .is_some_and(|cancelled_at| cancelled_at.elapsed() < self.ttl)
+    }
+
+    fn is_cancelled(&self, id: &PixAddressId) -> bool {
+        self.is_session_cancelled(&id.session_id())
+    }
+
+    /// Resolves once any one of `ids` is cancelled.
+    async fn any_cancelled(&self, ids: &[PixAddressId]) {
+        let mut changes = self.changed.subscribe();
+        // The sender lives in `self`, so this never errors.
+        let _ = changes.wait_for(|_| ids.iter().any(|id| self.is_cancelled(id))).await;
+    }
+}
 
 /// Entries the spend ledger keeps before coalescing the oldest two.
 ///
@@ -278,6 +500,9 @@ const IN_FLIGHT_GUARD_TTL: Duration = Duration::from_secs(600);
 /// under-counting.
 const SPEND_LEDGER_CAPACITY: usize = 4096;
 
+/// Retry period for a failed refill: nothing announces a Safe top-up, so the strategy polls.
+const REFILL_RETRY_PERIOD: Duration = Duration::from_secs(60);
+
 // ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
@@ -285,11 +510,22 @@ const SPEND_LEDGER_CAPACITY: usize = 4096;
 /// Builder for a generic PIX strategy.
 pub struct PixStrategy {
     cfg: PixStrategyConfig,
+    deposit_cancel: PixDepositCancel,
 }
 
 impl PixStrategy {
     pub fn new(cfg: PixStrategyConfig) -> Self {
-        Self { cfg }
+        let longest_wait = cfg.deposit_buffer_period + cfg.deposit_requeue_window.min(cfg.spend_window);
+        Self {
+            deposit_cancel: PixDepositCancel::new(longest_wait + CANCELLED_SESSION_MARGIN),
+            cfg,
+        }
+    }
+
+    /// The handle that cancels a closed Session's deposits in the strategy this builder makes; see
+    /// [`PixDepositCancel`] for an example.
+    pub fn deposit_cancel(&self) -> PixDepositCancel {
+        self.deposit_cancel.clone()
     }
 
     /// Build with the
@@ -474,10 +710,13 @@ impl PixStrategy {
     /// `<HoprPixSpec as PixSpec>::DepositAddress`; `hopr-lib/pix-bjj` is the default, so a consumer
     /// enabling only this feature already agrees.
     ///
-    /// `node_key` is the node's own chain keypair, and must be the node's: under the default
-    /// `shielding: direct` the pool spends the float by driving the node's Safe through its
-    /// permission module, whose `execTransactionFromModule` accepts no other signer. It is used
-    /// for nothing else, and no key is derived from or stored alongside it.
+    /// Unlike `build_non_anonymous`, no chain key is taken: under the default `shielding: direct`
+    /// the pool spends the float by having the node's Safe ERC-777-`send` it to the Curvy shield
+    /// router, and that transaction goes through the node's own chain API, which signs it.
+    /// That chain API must implement `ChainWriteAccountOperations::submission_failure` (the connector
+    /// does; a wrapper must forward it): the trait's default classifies every failure as unknown,
+    /// which would hold the float through the whole settle grace for a transaction that was never
+    /// sent.
     ///
     /// The pool needs one more thing the config cannot carry: a Blokli endpoint that exposes the
     /// Curvy deployment (`pool_cfg.blokli_url`). Under `submission: operator` it additionally
@@ -503,14 +742,13 @@ impl PixStrategy {
     ///     // `CurvyDepositPool` settles to `BjjPublicKey`, so this pairing is rejected here
     ///     // rather than failing on every event at runtime.
     ///     let _ = PixStrategy::new(PixStrategyConfig::default())
-    ///         .build_curvy::<_, Address>(node, hopr_api::ChainKeypair::random(), Default::default());
+    ///         .build_curvy::<_, Address>(node, Default::default());
     /// }
     /// ```
     #[cfg(feature = "strategy-pix-curvy")]
     pub fn build_curvy<N, A>(
         self,
         node: Arc<N>,
-        node_key: hopr_api::ChainKeypair,
         pool_cfg: crate::pix::pools::curvy::PoolConfig,
     ) -> Result<Box<dyn StrategyTrait + Send>>
     where
@@ -524,14 +762,31 @@ impl PixStrategy {
 
         // `Arc` for the same reason as in `build_non_anonymous`; the pool itself is deliberately
         // not `Clone`, since dropping a clone would abort the discovery task the other one uses.
-        let pool = Arc::new(crate::pix::pools::curvy::CurvyDepositPool::new(
-            Arc::clone(&node),
-            node_key,
-            pool_cfg,
-        )?);
+        // Pairs with the leftover `initial_funding` warnings in `CurvyDepositPool::new`: a
+        // deployment that relied on the old default funds nothing now and fails every deposit.
+        self.warn_if_curvy_unfunded();
+        let state_password = self
+            .cfg
+            .pix_recovery_password("the Curvy pool's state file is sealed under it")?;
+        let pool = Arc::new(
+            crate::pix::pools::curvy::CurvyDepositPool::new(Arc::clone(&node), pool_cfg, &state_password)?
+                .with_deposit_cancel(self.deposit_cancel.clone()),
+        );
         let safe_address = node.identity().safe_address;
 
         self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
+    }
+
+    /// Warns when a Curvy pool is built with no `funding` policy: the previous automatic initial
+    /// funding no longer exists, so a deployment that relied on it fails every deposit.
+    #[cfg(feature = "strategy-pix-curvy")]
+    fn warn_if_curvy_unfunded(&self) {
+        if self.cfg.funding.is_none() {
+            tracing::warn!(
+                "the Curvy pool has no `funding` policy: the previous automatic initial funding no longer exists, and \
+                 deposits fail with `NoFunding` until the pool is funded through a `funding` policy or the node API"
+            );
+        }
     }
 
     /// Build with a Curvy pool the consumer constructed itself, settling to Baby JubJub
@@ -543,6 +798,9 @@ impl PixStrategy {
     /// connector, and `hoprd` reaches it by this name — so the address-scheme check in `A` is the
     /// same one `build_curvy` applies, just without the construction. It is
     /// [`build_with_pool`](Self::build_with_pool) with the keypair fixed.
+    ///
+    /// Give `pool` [`Self::deposit_cancel`] via `CurvyDepositPool::with_deposit_cancel`, or a closed Session's call
+    /// runs to its end.
     #[cfg(feature = "strategy-pix-curvy")]
     pub fn build_curvy_with_pool<D, N, A>(self, pool: D, node: Arc<N>) -> Result<Box<dyn StrategyTrait + Send>>
     where
@@ -551,12 +809,18 @@ impl PixStrategy {
         N: HasChainApi + ActionableEventSource + Send + Sync + 'static,
         A: crate::pix::DepositAddressOf<crate::pix::pools::curvy::PoolKeypair>,
     {
+        self.warn_if_curvy_unfunded();
         let safe_address = node.identity().safe_address;
 
         self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
     }
 
     /// Build with an arbitrary [`DepositPool`] implementation.
+    ///
+    /// A `funding` policy in the configuration is applied through the pool's
+    /// [`fund`](DepositPool::fund). A pool whose [`accepts_funding`](DepositPool::accepts_funding)
+    /// is `false` — one whose funding is the Safe itself, like the plain pool — would refuse it on
+    /// every flush, so it is refused here, up front, with [`StrategyError::InvalidConfiguration`].
     ///
     /// `D` must be [`Clone`] so the startup recovery replay can run in its own task. A pool
     /// that is not cloneable is used by wrapping it in an [`Arc`], which [`DepositPool`]
@@ -586,10 +850,15 @@ impl PixStrategy {
         // calling it, so `spend_window`'s constraint would have been decorative.
         StrategyError::validate_config(&self.cfg)?;
 
-        let recovery_store = open_recovery_store(
-            self.cfg.pix_recovery_db_path.as_ref(),
-            self.cfg.pix_recovery_password_env.as_ref(),
-        )?;
+        if self.cfg.funding.is_some() && !pool.accepts_funding() {
+            return Err(StrategyError::InvalidConfiguration(
+                "the deposit pool does not take funding (`accepts_funding` is false): drop the `funding` stanza, or \
+                 fund it another way (the plain pool's funding is the Safe itself)"
+                    .to_owned(),
+            ));
+        }
+
+        let recovery_store = open_recovery_store(&self.cfg)?;
 
         Ok(Box::new(PixStrategyInner {
             pool,
@@ -611,34 +880,101 @@ impl PixStrategy {
                 .build(),
             deposit_buffer: Vec::new(),
             withdrawal_buffer: Vec::new(),
-            spend_ledger: std::collections::VecDeque::new(),
+            spend_ledger: Arc::new(parking_lot::Mutex::new(SpendLedger::default())),
             detach_flushes: false,
+            funding_gate: Arc::new(futures::lock::Mutex::new(())),
+            funding_stop: tokio::sync::watch::channel(false).0,
+            refill_owed: Arc::new(AtomicBool::new(false)),
+            deposit_cancel: self.deposit_cancel,
         }))
     }
 }
 
-fn open_recovery_store(
-    db_path: Option<&std::path::PathBuf>,
-    password_env: Option<&String>,
-) -> Result<Option<PixRecoveryStore>> {
-    match (db_path, password_env) {
-        (Some(path), Some(env)) => {
-            let password = std::env::var(env).map_err(|_| {
-                StrategyError::Other(anyhow::anyhow!(
-                    "environment variable {env} must be set when PIX recovery persistence is enabled"
-                ))
-            })?;
+/// A password held in [`PixStrategyConfig`]: deserialized from the plain string, never serialized,
+/// and shown redacted by `Debug` so a logged or dumped configuration does not leak it.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct PixRecoveryPassword(String);
+
+impl Debug for PixRecoveryPassword {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl From<String> for PixRecoveryPassword {
+    fn from(password: String) -> Self {
+        Self(password)
+    }
+}
+
+impl PixStrategyConfig {
+    /// The password the PIX secrets on disk are sealed under: [`Self::pix_recovery_password`], or
+    /// failing that the environment variable [`Self::pix_recovery_password_env`] names. `purpose`
+    /// says which store asked, for the error when neither is set. An empty password is refused
+    /// wherever it came from: a key derived from it would seal nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hopr_strategy::pix::strategy::PixStrategyConfig;
+    ///
+    /// let cfg = PixStrategyConfig {
+    ///     pix_recovery_password: Some("correct horse battery staple".to_owned().into()),
+    ///     ..Default::default()
+    /// };
+    /// assert_eq!(
+    ///     cfg.pix_recovery_password("the recovery store is sealed under it")
+    ///         .unwrap(),
+    ///     "correct horse battery staple"
+    /// );
+    ///
+    /// // Neither the password nor a variable to read it from: a configuration error naming both.
+    /// let error = PixStrategyConfig::default()
+    ///     .pix_recovery_password("the recovery store is sealed under it")
+    ///     .unwrap_err();
+    /// assert!(error.to_string().contains("pix_recovery_password_env"));
+    /// ```
+    pub fn pix_recovery_password(&self, purpose: &str) -> Result<String> {
+        self.pix_recovery_password_with(purpose, |name| std::env::var(name).ok())
+    }
+
+    /// [`Self::pix_recovery_password`] with the environment behind `lookup`, so it is testable
+    /// without mutating the process environment.
+    fn pix_recovery_password_with(&self, purpose: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+        let (password, source) = match (&self.pix_recovery_password, &self.pix_recovery_password_env) {
+            (Some(PixRecoveryPassword(password)), _) => (password.clone(), "pix_recovery_password".to_owned()),
+            (None, Some(env)) => {
+                let password = lookup(env).ok_or_else(|| {
+                    StrategyError::InvalidConfiguration(format!("environment variable {env} must be set: {purpose}"))
+                })?;
+                (password, format!("environment variable {env}"))
+            }
+            (None, None) => {
+                return Err(StrategyError::InvalidConfiguration(format!(
+                    "pix_recovery_password or pix_recovery_password_env must be set: {purpose}"
+                )));
+            }
+        };
+        if password.is_empty() {
+            return Err(StrategyError::InvalidConfiguration(format!(
+                "{source} must not be empty: {purpose}"
+            )));
+        }
+        Ok(password)
+    }
+}
+
+fn open_recovery_store(cfg: &PixStrategyConfig) -> Result<Option<PixRecoveryStore>> {
+    match &cfg.pix_recovery_db_path {
+        Some(path) => {
+            let password = cfg.pix_recovery_password("PIX recovery persistence is enabled")?;
             PixRecoveryStore::open(path, &password)
                 .map(Some)
                 .map_err(StrategyError::other)
         }
-        (None, None) => Ok(None),
-        (Some(_), None) => Err(StrategyError::Other(anyhow::anyhow!(
-            "pix_recovery_password_env must be set when pix_recovery_db_path is set"
-        ))),
-        (None, Some(_)) => Err(StrategyError::Other(anyhow::anyhow!(
-            "pix_recovery_db_path must be set when pix_recovery_password_env is set"
-        ))),
+        // A password alone is not a mistake: the Curvy pool's state file is sealed under it too.
+        None => Ok(None),
     }
 }
 
@@ -647,16 +983,134 @@ fn open_recovery_store(
 // ---------------------------------------------------------------------------
 
 /// One buffered deposit, which is exactly
-/// [`DepositPool::deposit_funds_to_multiple`]'s slice element.
+/// [`DepositPool::deposit_funds_to_multiple`]'s slice element plus the ledger entry that reserves
+/// its amount against the rolling spend window.
 ///
 /// Named so that the buffer and the batch argument cannot drift apart: a flush passes the buffer
 /// to the pool directly, with no projection in between for a field to go missing from.
+///
+/// The ledger entry is carried alongside so a provably fund-free failure can refund it.
 type BufferedDeposit<D, K> = (
     PixAddressId,
     <K as Keypair>::Public,
     HoprBalance,
     <D as DepositPool<K>>::PoolDepositData,
+    SpendEntry,
 );
+
+/// A deposit whose flush failed, and whether every attempt at it provably moved no funds.
+type FailedDeposit<D, K> = (BufferedDeposit<D, K>, bool);
+
+/// One reservation against [`PixStrategyConfig::max_spend_per_window`].
+///
+/// `at` is when it was committed (and expires), `amount` is what it reserved, and
+/// `seqs` is the inclusive range of reservations folded into this entry. A refund names a single
+/// `seq` and is applied only when some live entry's range contains it, so it can never touch
+/// another deposit's amount.
+#[derive(Clone, Copy, Debug)]
+struct SpendEntry {
+    at: std::time::Instant,
+    amount: HoprBalance,
+    /// Inclusive range of the reservations this entry accounts for; a single one until folded.
+    seqs: (u64, u64),
+}
+
+impl SpendEntry {
+    fn contains(&self, seq: u64) -> bool {
+        (self.seqs.0..=self.seqs.1).contains(&seq)
+    }
+}
+
+/// The rolling ledger behind [`PixStrategyConfig::max_spend_per_window`].
+///
+/// Oldest first; entries expire by age and coalesce once there are more than
+/// [`SPEND_LEDGER_CAPACITY`] of them.
+#[derive(Debug, Default)]
+struct SpendLedger {
+    entries: std::collections::VecDeque<SpendEntry>,
+    /// Source of [`SpendEntry::seq`]. Only ever incremented while creating entries.
+    seq: u64,
+    /// Reservations already refunded.
+    ///
+    /// A folded entry answers for several reservations, so a count on the entry cannot tell a
+    /// repeated refund of one from a refund of a different one. This set can, which keeps a
+    /// second release from subtracting the same amount twice. Pruned whenever entries expire.
+    refunded: std::collections::HashSet<u64>,
+}
+
+impl SpendLedger {
+    /// Drops entries that have aged out of `window` and returns what is still committed.
+    fn spent(&mut self, window: Duration, now: std::time::Instant) -> HoprBalance {
+        while let Some(entry) = self.entries.front() {
+            if now.duration_since(entry.at) < window {
+                break;
+            }
+            self.entries.pop_front();
+        }
+
+        // Entries are appended in `seq` order, so the live reservations are one contiguous range:
+        // anything below its start has expired. Pruning by that bound is linear; testing each
+        // refunded seq against every entry would be quadratic while holding the lock.
+        if !self.refunded.is_empty() {
+            match self.entries.front() {
+                Some(oldest) => self.refunded.retain(|seq| *seq >= oldest.seqs.0),
+                None => self.refunded.clear(),
+            }
+        }
+
+        self.entries
+            .iter()
+            .fold(HoprBalance::zero(), |total, entry| total + entry.amount)
+    }
+
+    /// Records `amount` against the window and returns the reservation.
+    ///
+    /// Committed before settlement, because a transfer reported as failed may still have landed;
+    /// a confirmed-only ledger could under-count real spend. The reservation is therefore
+    /// released only on a provably fund-free failure — see [`Self::release`].
+    fn commit(&mut self, amount: HoprBalance, now: std::time::Instant) -> SpendEntry {
+        let entry = SpendEntry {
+            at: now,
+            amount,
+            seqs: (self.seq, self.seq),
+        };
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.push_back(entry);
+
+        // Fold the oldest entry into its successor. The merged amount then expires with the
+        // *newer* timestamp, so it is counted for longer than it strictly should be — the
+        // conservative direction for a cap.
+        //
+        // A folded entry's `seq` is absorbed by its successor, which then answers refunds for
+        // every reservation it covers. See [`Self::release`].
+        if self.entries.len() > SPEND_LEDGER_CAPACITY
+            && let Some(oldest) = self.entries.pop_front()
+            && let Some(next) = self.entries.front_mut()
+        {
+            next.amount += oldest.amount;
+            next.seqs = (oldest.seqs.0.min(next.seqs.0), oldest.seqs.1.max(next.seqs.1));
+        }
+        entry
+    }
+
+    /// Hands `entry`'s reserved amount back to the window.
+    ///
+    /// Only sound for a provably fund-free failure. Subtraction rather than zeroing: an entry may
+    /// hold older reservations folded into it, and zeroing would refund those too.
+    ///
+    /// The refund is applied only when a live entry's `seq` range contains this reservation. An
+    /// expired entry, or one whose range was folded away, is left alone — and crucially, an
+    /// expired reservation can no longer be matched to an unrelated live entry, so a slow deposit
+    /// failing after the window rolled does not refund someone else's spend.
+    fn release(&mut self, entry: SpendEntry) {
+        if !self.refunded.insert(entry.seqs.0) {
+            return; // already refunded once
+        }
+        if let Some(stored) = self.entries.iter_mut().find(|stored| stored.contains(entry.seqs.0)) {
+            stored.amount -= entry.amount;
+        }
+    }
+}
 
 /// The generic PIX strategy runner.
 struct PixStrategyInner<D, N, K>
@@ -686,8 +1140,9 @@ where
     /// Debounced withdrawal buffer.
     withdrawal_buffer: Vec<(PixAddressId, PixDepositSecret)>,
     /// Rolling record of deposits committed within [`PixStrategyConfig::spend_window`], oldest
-    /// first. Entries are appended when a deposit is accepted into the buffer and expire by age.
-    spend_ledger: std::collections::VecDeque<(std::time::Instant, HoprBalance)>,
+    /// first. `Arc<Mutex<_>>` because a detached flush learns the outcome in a spawned task and
+    /// has to refund the same ledger the event loop reads.
+    spend_ledger: Arc<parking_lot::Mutex<SpendLedger>>,
     /// Whether a zero buffer period flushes on a task instead of awaiting inline.
     ///
     /// Set by [`StrategyTrait::run`] and false otherwise, because it is a statement about who is
@@ -698,6 +1153,22 @@ where
     /// no loop to protect and "no debounce" is most useful meaning the work is done when
     /// [`Self::on_pix_event`] returns.
     detach_flushes: bool,
+    /// Held across one application of the funding policy — the balance read and the funding it
+    /// decides on — so that concurrent flush tasks fund once between them, not once each; and by a
+    /// flush, on through the batch it funded for and its refill, so that the next flush's balance
+    /// read already sees this batch's spend and refill and does not skip a top-up the next batch needs.
+    funding_gate: Arc<futures::lock::Mutex<()>>,
+    /// Set to `true` when `run` is ending. It decides only whether a startup or retry funding or a flush's
+    /// tail refill may *start*: one that has not started by then does not. A funding that holds the gate
+    /// always runs to the end and is journalled by the pool, whether or not `run` is still
+    /// running — a Safe transaction cannot be un-sent, and dropping its future would only lose the
+    /// record of it. The fundings at a flush's head do not obey it: their batches depend on them. The
+    /// final flush at shutdown funds nothing.
+    /// Dropping the strategy reads as the same.
+    funding_stop: tokio::sync::watch::Sender<bool>,
+    /// Set by a failed refill, cleared by a funded one or a pool above the floor; `run` retries while set.
+    refill_owed: Arc<AtomicBool>,
+    deposit_cancel: PixDepositCancel,
 }
 
 #[cfg(test)]
@@ -742,8 +1213,12 @@ where
                 .build(),
             deposit_buffer: Vec::new(),
             withdrawal_buffer: Vec::new(),
-            spend_ledger: std::collections::VecDeque::new(),
+            spend_ledger: Arc::new(parking_lot::Mutex::new(SpendLedger::default())),
             detach_flushes: false,
+            funding_gate: Arc::new(futures::lock::Mutex::new(())),
+            funding_stop: tokio::sync::watch::channel(false).0,
+            refill_owed: Arc::new(AtomicBool::new(false)),
+            deposit_cancel: PixDepositCancel::default(),
         }
     }
 }
@@ -768,43 +1243,16 @@ where
         + 'static,
     D::Error: Into<StrategyError>,
 {
-    /// Drops ledger entries that have aged out of the window and returns what is still committed.
-    ///
-    /// Called on every deposit event, so eviction keeps pace with arrivals without a timer.
+    /// What deposits committed in the current window add up to, refunds and expiries included.
     fn spent_in_window(&mut self) -> HoprBalance {
-        let (window, now) = (self.cfg.spend_window, std::time::Instant::now());
-
-        while let Some((at, _)) = self.spend_ledger.front() {
-            if now.duration_since(*at) < window {
-                break;
-            }
-            self.spend_ledger.pop_front();
-        }
-
         self.spend_ledger
-            .iter()
-            .fold(HoprBalance::zero(), |total, (_, amount)| total + *amount)
+            .lock()
+            .spent(self.cfg.spend_window, std::time::Instant::now())
     }
 
-    /// Records `amount` against the window.
-    ///
-    /// Committed at the moment a deposit is accepted into the buffer rather than after it
-    /// settles, and never refunded on failure: `deposit_funds_to` retries internally and
-    /// re-reads the destination balance precisely because a transfer reported as failed may
-    /// still have landed. A ledger that only counted confirmed spend could therefore under-count
-    /// real ones, which is the wrong direction for a safety limit to err in.
-    fn commit_spend(&mut self, amount: HoprBalance) {
-        self.spend_ledger.push_back((std::time::Instant::now(), amount));
-
-        // Fold the oldest entry into its successor. The merged amount then expires with the
-        // *newer* timestamp, so it is counted for longer than it strictly should be — the
-        // conservative direction for a cap.
-        if self.spend_ledger.len() > SPEND_LEDGER_CAPACITY
-            && let Some((_, oldest)) = self.spend_ledger.pop_front()
-            && let Some((_, next)) = self.spend_ledger.front_mut()
-        {
-            *next += oldest;
-        }
+    /// Records `amount` against the window and returns the reservation. See [`SpendLedger::commit`].
+    fn commit_spend(&mut self, amount: HoprBalance) -> SpendEntry {
+        self.spend_ledger.lock().commit(amount, std::time::Instant::now())
     }
 
     /// Validate and buffer a PIX event for batched execution.
@@ -820,6 +1268,10 @@ where
 
                 if self.processed_deposits.contains_key(&new_deposit_address.id) {
                     tracing::warn!(id = ?new_deposit_address.id, "duplicate NewDepositAddress event, skipping");
+                    return Ok(());
+                }
+                if self.deposit_cancel.is_cancelled(&new_deposit_address.id) {
+                    tracing::info!(id = ?new_deposit_address.id, "NewDepositAddress of a closed session, skipping");
                     return Ok(());
                 }
 
@@ -910,9 +1362,9 @@ where
 
                 self.in_flight_destinations.insert(dest_addr.clone(), ());
 
-                self.commit_spend(target_deposit);
+                let spend = self.commit_spend(target_deposit);
                 self.deposit_buffer
-                    .push((new_deposit_address.id, dest_addr, target_deposit, deposit_data));
+                    .push((new_deposit_address.id, dest_addr, target_deposit, deposit_data, spend));
 
                 tracing::info!(%target_deposit, "deposit buffered, pending flush");
 
@@ -1085,23 +1537,139 @@ where
         Ok(())
     }
 
-    /// Flush the buffered deposits, waiting for the pool to finish.
+    /// Hand an application of the funding policy outside a flush to a task and return immediately.
+    ///
+    /// Called at startup for a policy with [`PixFundingPolicy::fund_at_startup`]: an eager pool that
+    /// starts empty is funded before the first deposit arrives rather than at its
+    /// flush, which is the moment the deposit is already waiting. Detached for the same reason
+    /// every flush is: a funding can take a shield and a commitment round, and the event stream
+    /// must be read meanwhile. The first flush's own application waits behind the gate and sees
+    /// the funded balance, so the two do not fund twice.
+    ///
+    /// Also called by `run` every [`REFILL_RETRY_PERIOD`] while `refill_owed` is set.
+    ///
+    /// It obeys `funding_stop` (see [`Self::shut_down`]) while it waits for the gate: an event
+    /// stream that closes at once does not leave it to start a funding for a strategy that has
+    /// already stopped. Once it holds the gate it runs to its end and is journalled by the pool,
+    /// `run` having returned or not.
+    fn detach_funding(&self) {
+        let policy = self.cfg.funding.clone();
+        let pool = self.pool.clone();
+        let gate = Arc::clone(&self.funding_gate);
+        let refill_owed = Arc::clone(&self.refill_owed);
+        let stop = self.funding_stop.subscribe();
+        hopr_utils::runtime::prelude::spawn(async move {
+            apply_funding_policy::<D, K>(&pool, policy.as_ref(), &gate, &refill_owed, Some(stop)).await;
+        });
+    }
+
+    /// The end of `run`.
+    ///
+    /// A funding that has acquired the gate always runs to completion and is journalled, whether
+    /// or not `run` is still running; shutdown abandons only a startup or retry funding or a flush's tail
+    /// refill that has not started (`funding_stop`). Each detached flush's head funding is left to
+    /// finish too, since its batch depends on it.
+    ///
+    /// The final flush does not fund. Shutdown allocates what is already funded and never starts a
+    /// Safe shield: a shield takes a chain round, and a node that is stopping should not begin
+    /// one. A buffered deposit that cannot be made — an unfunded pool, or any other failure,
+    /// already logged for its own reason — is lost with the memory-only buffer, and shutdown says
+    /// how many.
+    async fn shut_down(&mut self) {
+        self.funding_stop.send_replace(true);
+
+        // Awaited, not detached: the loop is over, so there is nothing left to keep responsive,
+        // and a task spawned here would race `run` returning.
+        let failed = self.flush_buffered_deposits().await;
+        if failed > 0 {
+            tracing::warn!(
+                failed,
+                "{failed} buffered deposits were not made before shutdown; the buffer is not persisted"
+            );
+        }
+        self.flush_withdrawals().await;
+    }
+
+    /// Flush the buffered deposits, waiting for the pool to finish, with the funding policy
+    /// applied ahead of the batch as in the detached flush: the deposits are what it funds for.
+    /// Returns how many deposits were not made.
     ///
     /// Retries are the pool's responsibility, so an error here means the pool already
     /// exhausted its own budget and the deposit is abandoned for this flush.
     ///
-    /// Used on the shutdown path, where there is no loop left to keep responsive and the work
-    /// must complete before `run` returns. Everywhere else the loop uses
+    /// What a caller gets when it drives the strategy without its loop, with detaching off. The
+    /// shutdown path uses [`Self::flush_buffered_deposits`], which funds nothing; everywhere else the loop uses
     /// [`Self::detach_flush_deposits`] — see there for why.
-    async fn flush_deposits(&mut self) {
-        let batch = std::mem::take(&mut self.deposit_buffer);
-        flush_deposit_batch::<D, K>(
+    async fn flush_deposits(&mut self) -> usize {
+        if self.deposit_buffer.is_empty() {
+            return 0;
+        }
+        // Held through the batch and its refill, as in the detached flush.
+        let gate = Arc::clone(&self.funding_gate);
+        let mut batch = std::mem::take(&mut self.deposit_buffer);
+        let _funded_for_this_batch = match self.cfg.funding.as_ref() {
+            Some(policy) => Some(
+                fund_batch_releasing_closed::<D, K>(
+                    &self.pool,
+                    policy,
+                    &gate,
+                    &self.refill_owed,
+                    &self.deposit_cancel,
+                    &mut batch,
+                    &self.in_flight_destinations,
+                    &self.spend_ledger,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        let batch_ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+        let (failed, given_up) = flush_deposit_batch::<D, K>(
             self.pool.clone(),
             self.processed_deposits.clone(),
             self.in_flight_destinations.clone(),
+            &self.spend_ledger,
+            &self.deposit_cancel,
             batch,
         )
         .await;
+        let refill_needed = tail_refill_needed::<D, K>(
+            &batch_ids,
+            &self.processed_deposits,
+            &failed,
+            &given_up,
+            &self.deposit_cancel,
+        );
+        let not_made = failed.len() + given_up.len();
+        abandon_deposits::<D, K>(failed, &self.in_flight_destinations, &self.spend_ledger);
+        abandon_deposits::<D, K>(given_up, &self.in_flight_destinations, &self.spend_ledger);
+        if let Some(policy) = self.cfg.funding.as_ref()
+            && !*self.funding_stop.borrow()
+            && refill_needed
+        {
+            fund_below_floor::<D, K>(&self.pool, policy, &self.refill_owed, || true).await;
+        }
+        not_made
+    }
+
+    /// Drain the buffer through the pool against what it already holds, applying no funding
+    /// policy, and wait for it: the flush at shutdown, where starting a shield on the way out is
+    /// not something to do. Returns how many deposits were not made.
+    async fn flush_buffered_deposits(&mut self) -> usize {
+        let batch = std::mem::take(&mut self.deposit_buffer);
+        let (failed, given_up) = flush_deposit_batch::<D, K>(
+            self.pool.clone(),
+            self.processed_deposits.clone(),
+            self.in_flight_destinations.clone(),
+            &self.spend_ledger,
+            &self.deposit_cancel,
+            batch,
+        )
+        .await;
+        let not_made = failed.len() + given_up.len();
+        abandon_deposits::<D, K>(failed, &self.in_flight_destinations, &self.spend_ledger);
+        abandon_deposits::<D, K>(given_up, &self.in_flight_destinations, &self.spend_ledger);
+        not_made
     }
 
     /// Hand the buffered deposits to a task and return immediately.
@@ -1112,7 +1680,10 @@ where
     /// Concurrent flushes are safe because the guards outlive them: `in_flight_destinations` is
     /// populated in [`Self::on_pix_event`] before an entry is ever buffered and released by the
     /// flush that owns it, and its [`Cache`] clones share state — so a second event for the same
-    /// destination is still refused while the first is in flight.
+    /// destination is still refused while the first is in flight. Under a funding policy they run
+    /// one after the other, each holding `funding_gate` from its funding decision through its
+    /// batch and its refill, so that each decides on the balance the one before it left; the Curvy pool
+    /// makes one allocation at a time anyway, so this costs the batches nothing.
     fn detach_flush_deposits(&mut self) {
         if self.deposit_buffer.is_empty() {
             return;
@@ -1122,9 +1693,90 @@ where
         let pool = self.pool.clone();
         let processed_deposits = self.processed_deposits.clone();
         let in_flight_destinations = self.in_flight_destinations.clone();
+        let policy = self.cfg.funding.clone();
+        let gate = Arc::clone(&self.funding_gate);
+        let refill_owed = Arc::clone(&self.refill_owed);
+        let spend_ledger = Arc::clone(&self.spend_ledger);
+        let stop = self.funding_stop.subscribe();
+        let requeue_window = self.cfg.deposit_requeue_window.min(self.cfg.spend_window);
+        let cancel = self.deposit_cancel.clone();
 
+        // The policy runs at the head of the flush, in the task: the deposits in this batch are
+        // what it is funding for, and the loop must not wait on the funding any more than on them.
+        // The gate stays held through the batch and its refill, so the next flush decides on the
+        // refilled balance: see `apply_funding_policy`.
         hopr_utils::runtime::prelude::spawn(async move {
-            flush_deposit_batch::<D, K>(pool, processed_deposits, in_flight_destinations, batch).await;
+            let mut batch = batch;
+            let funded_for_this_batch = match policy.as_ref() {
+                Some(policy) => Some(
+                    fund_batch_releasing_closed::<D, K>(
+                        &pool,
+                        policy,
+                        &gate,
+                        &refill_owed,
+                        &cancel,
+                        &mut batch,
+                        &in_flight_destinations,
+                        &spend_ledger,
+                    )
+                    .await,
+                ),
+                None => None,
+            };
+            let batch_ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+            let (failed, given_up) = flush_deposit_batch::<D, K>(
+                pool.clone(),
+                processed_deposits.clone(),
+                in_flight_destinations.clone(),
+                &spend_ledger,
+                &cancel,
+                batch,
+            )
+            .await;
+            let refill_needed =
+                tail_refill_needed::<D, K>(&batch_ids, &processed_deposits, &failed, &given_up, &cancel);
+            abandon_deposits::<D, K>(given_up, &in_flight_destinations, &spend_ledger);
+            // Released before the refill, which can take minutes: a guard or reservation held
+            // through it would refuse a new deposit for nothing.
+            let now = std::time::Instant::now();
+            let (mut failed, expired): (Vec<_>, Vec<_>) = failed
+                .into_iter()
+                .partition(|((.., spend), _)| now < spend.at + requeue_window);
+            abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
+            // A closed signal is a dropped strategy or an ended run, which is stopping as well.
+            let stopped = *stop.borrow() || stop.has_changed().is_err();
+            // Refill now, not at the next deposit's flush, which would wait out the shield and the commitment.
+            if let Some(policy) = policy.as_ref()
+                && !stopped
+                && refill_needed
+            {
+                refill_releasing_expired::<D, K>(
+                    &pool,
+                    policy,
+                    &refill_owed,
+                    &cancel,
+                    &mut failed,
+                    requeue_window,
+                    &in_flight_destinations,
+                    &spend_ledger,
+                )
+                .await;
+            }
+            drop(funded_for_this_batch);
+            requeue_failed_deposits::<D, K>(
+                pool,
+                processed_deposits,
+                in_flight_destinations,
+                spend_ledger,
+                policy,
+                gate,
+                refill_owed,
+                requeue_window,
+                stop,
+                cancel,
+                failed,
+            )
+            .await;
         });
     }
 
@@ -1175,7 +1827,248 @@ where
     }
 }
 
-/// Deposit one drained buffer through the pool.
+/// Applies the [`PixFundingPolicy`] once, if there is one: reads the pool's available balance and
+/// funds `top_up` when it is below `min_available`.
+///
+/// A free function so that the startup and retry task, the flush tasks and shutdown share one body. `gate`
+/// is held for the whole of it, so that two tasks applying the policy at once read the balance one
+/// after the other and the second sees the first's funding; a `fund` that fails is logged and left
+/// to the next application, and the deposits it was for then fail on their own, through the pool,
+/// rather than here.
+///
+/// Returns the gate, still held, whenever there is a policy, funded or not: a flush keeps it
+/// through the batch it funded for and its refill, so that the next flush reads the balance only once this batch
+/// has spent from it. The pool counts a spend only once its attempt is journalled, after the
+/// proof, so a balance read while that proof is made still holds what the batch is about to spend:
+/// with 60 available, a floor of 50 and two flushes of 40, both would read 60, neither would fund,
+/// and the second would find 20. `None` when there is no policy, so a pool that is never funded
+/// does not serialize its flushes.
+///
+/// `stop`, when given, ends it only while it is waiting for the gate: once the gate is held the
+/// funding runs to its end, never cancelled, because a Safe transaction cannot be un-sent and
+/// cancelling the wait would only lose the record of it. See `funding_stop` on [`PixStrategyInner`].
+async fn apply_funding_policy<'gate, D, K>(
+    pool: &D,
+    policy: Option<&PixFundingPolicy>,
+    gate: &'gate futures::lock::Mutex<()>,
+    refill_owed: &AtomicBool,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Option<futures::lock::MutexGuard<'gate, ()>>
+where
+    D: DepositPool<K> + Send + Sync,
+    D::Error: Into<StrategyError>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Send + Sync + 'static,
+{
+    let policy = policy?;
+    let one_at_a_time = lock_funding_gate(gate, stop).await?;
+    fund_below_floor::<D, K>(pool, policy, refill_owed, || true).await;
+    Some(one_at_a_time)
+}
+
+/// Takes the funding gate and funds for `batch`; a slow gate or top-up must not keep a closed Session's destination and
+/// spend.
+#[allow(clippy::too_many_arguments)]
+async fn fund_batch_releasing_closed<'gate, D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
+    gate: &'gate futures::lock::Mutex<()>,
+    refill_owed: &AtomicBool,
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> futures::lock::MutexGuard<'gate, ()>
+where
+    D: DepositPool<K> + Send + Sync,
+    D::Error: Into<StrategyError>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let one_at_a_time =
+        await_releasing_closed::<_, D, K>(gate.lock(), cancel, batch, in_flight_destinations, spend_ledger).await;
+    let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+    let has_open_session = || ids.iter().any(|id| !cancel.is_cancelled(id));
+    if !has_open_session() {
+        return one_at_a_time;
+    }
+    let funding = fund_below_floor::<D, K>(pool, policy, refill_owed, has_open_session);
+    await_releasing_closed::<_, D, K>(funding, cancel, batch, in_flight_destinations, spend_ledger).await;
+    one_at_a_time
+}
+
+/// Awaits `work`, releasing each deposit in `batch` the moment its Session closes.
+async fn await_releasing_closed<F, D, K>(
+    work: F,
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> F::Output
+where
+    F: std::future::Future,
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let mut work = std::pin::pin!(work);
+    loop {
+        let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+        tokio::select! {
+            output = &mut work => return output,
+            _ = cancel.any_cancelled(&ids), if !ids.is_empty() => {
+                release_closed::<D, K>(cancel, batch, in_flight_destinations, spend_ledger);
+            }
+        }
+    }
+}
+
+/// Gives up the closed Sessions' deposits in `batch`, none of which was attempted, so nothing moved.
+fn release_closed<D, K>(
+    cancel: &PixDepositCancel,
+    batch: &mut Vec<BufferedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let (closed, live): (Vec<_>, Vec<_>) = std::mem::take(batch)
+        .into_iter()
+        .partition(|(id, ..)| cancel.is_cancelled(id));
+    *batch = live;
+    if closed.is_empty() {
+        return;
+    }
+    tracing::info!(
+        count = closed.len(),
+        "deposits of closed sessions released before their first attempt"
+    );
+    let closed = closed.into_iter().map(|deposit| (deposit, true)).collect();
+    abandon_deposits::<D, K>(closed, in_flight_destinations, spend_ledger);
+}
+
+/// Takes the funding gate, or `None` once `stop` is raised while waiting for it.
+async fn lock_funding_gate(
+    gate: &futures::lock::Mutex<()>,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Option<futures::lock::MutexGuard<'_, ()>> {
+    let Some(mut stop) = stop else {
+        return Some(gate.lock().await);
+    };
+    tokio::select! {
+        biased;
+        // An error is the strategy being dropped, which is stopping as well.
+        _ = stop.wait_for(|stopping| *stopping) => {
+            tracing::debug!("not funding the deposit pool: the strategy is stopping");
+            None
+        }
+        guard = gate.lock() => Some(guard),
+    }
+}
+
+/// Funds `top_up` when the pool can pay less than `min_available`. The caller holds the funding gate.
+async fn fund_below_floor<D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
+    refill_owed: &AtomicBool,
+    still_needed: impl Fn() -> bool,
+) where
+    D: DepositPool<K> + Send + Sync,
+    D::Error: Into<StrategyError>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Send + Sync + 'static,
+{
+    let available = match pool.available_balance().await.map_err(Into::<StrategyError>::into) {
+        Ok(available) => available,
+        Err(error) => {
+            refill_owed.store(true, Ordering::Relaxed);
+            tracing::warn!(%error, "could not read the deposit pool's available balance");
+            return;
+        }
+    };
+    if available >= policy.min_available {
+        refill_owed.store(false, Ordering::Relaxed);
+        return;
+    }
+    // The read can take long enough for the batch it was for to close.
+    if !still_needed() {
+        tracing::info!("not funding the deposit pool: the sessions it was for closed");
+        return;
+    }
+    tracing::info!(
+        %available,
+        min_available = %policy.min_available,
+        top_up = %policy.top_up,
+        "funding the deposit pool from the Safe"
+    );
+    match pool.fund(policy.top_up).await.map_err(Into::<StrategyError>::into) {
+        Ok(()) => refill_owed.store(false, Ordering::Relaxed),
+        Err(error) if error.is_safe_balance_too_low() => {
+            // Nothing was sent. The refill stays owed and is retried on the timer.
+            refill_owed.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                top_up = %policy.top_up,
+                retry_in = ?REFILL_RETRY_PERIOD,
+                "skipping the deposit pool refill: the Safe cannot cover it"
+            );
+        }
+        Err(error) => {
+            refill_owed.store(true, Ordering::Relaxed);
+            tracing::error!(
+                %error,
+                retry_in = ?REFILL_RETRY_PERIOD,
+                "funding the deposit pool failed; it is retried on a timer and at the next flush"
+            );
+        }
+    }
+}
+
+/// Log a failed deposit flush and count it: a wait for reconciliation is pending, not failed.
+///
+/// The pool answers [`StrategyError::is_reconciliation_pending`] when it refused to start another
+/// aggregation until an earlier operation's outcome is known; nothing about this deposit failed.
+fn report_deposit_flush_failure(error: &StrategyError, id: Option<&PixAddressId>, count: u64) {
+    if error.is_reconciliation_pending() {
+        tracing::warn!(
+            %error,
+            ?id,
+            count,
+            "deposit flush deferred until an earlier Curvy operation is reconciled"
+        );
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_PIX_DEPOSITS_PENDING.increment_by(count);
+    } else {
+        tracing::error!(%error, ?id, count, "deposit flush failed");
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_PIX_DEPOSITS_FAILED.increment_by(count);
+    }
+}
+
+/// Judged after the deposit call: a deposit may have spent from the pool, or a live one awaits a retry.
+fn tail_refill_needed<D, K>(
+    batch_ids: &[PixAddressId],
+    processed_deposits: &Cache<PixAddressId, ()>,
+    failed: &[FailedDeposit<D, K>],
+    given_up: &[FailedDeposit<D, K>],
+    cancel: &PixDepositCancel,
+) -> bool
+where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Send + Sync + 'static,
+{
+    let paid = batch_ids.iter().any(|id| processed_deposits.contains_key(id));
+    let maybe_paid = given_up.iter().any(|(_, moved_no_funds)| !moved_no_funds);
+    let retry_waits = failed.iter().any(|((id, ..), _)| !cancel.is_cancelled(id));
+    paid || maybe_paid || retry_waits
+}
+
+/// Deposit one drained buffer through the pool, returning the deposits that were not made: those
+/// a retry cannot pay twice, then the rest. They still hold their destination and spend
+/// reservation: the caller requeues or abandons them.
 ///
 /// A free function so that both the awaiting and the detached caller share one body: the loop
 /// must not block on the pool (see [`PixStrategyInner::detach_flush_deposits`]), while shutdown
@@ -1185,8 +2078,11 @@ async fn flush_deposit_batch<D, K>(
     pool: D,
     processed_deposits: Cache<PixAddressId, ()>,
     in_flight_destinations: Cache<K::Public, ()>,
-    batch: Vec<BufferedDeposit<D, K>>,
-) where
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+    cancel: &PixDepositCancel,
+    mut batch: Vec<BufferedDeposit<D, K>>,
+) -> (Vec<FailedDeposit<D, K>>, Vec<FailedDeposit<D, K>>)
+where
     // `Send + Sync + 'static` beyond what the work itself needs, so the future is spawnable. The
     // `StrategyTrait` impl already requires exactly this of `D`, so no caller gains a bound.
     D: DepositPool<K> + Send + Sync + 'static,
@@ -1202,15 +2098,19 @@ async fn flush_deposit_batch<D, K>(
         + 'static,
     D::Error: Into<StrategyError>,
 {
+    let mut failed = Vec::new();
+    let mut given_up = Vec::new();
+    // Released now, not after the pool call, which can hold the batch's live deposits for minutes.
+    release_closed::<D, K>(cancel, &mut batch, &in_flight_destinations, spend_ledger);
     let count = batch.len();
     if count == 0 {
-        return;
+        return (failed, given_up);
     }
 
     if count == 1 {
-        let (id, dest_addr, amount, deposit_data) = batch.into_iter().next().unwrap();
+        let (id, dest_addr, amount, deposit_data, spend) = batch.into_iter().next().unwrap();
         let result = pool
-            .deposit_funds_to(&id, &dest_addr, amount, deposit_data)
+            .deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone())
             .await
             .map_err(Into::<StrategyError>::into);
 
@@ -1223,62 +2123,409 @@ async fn flush_deposit_batch<D, K>(
                 METRIC_PIX_DEPOSITS.increment();
             }
             Err(error) => {
-                in_flight_destinations.invalidate(&dest_addr);
-                tracing::error!(%error, ?id, "single deposit flush failed");
-                #[cfg(all(feature = "telemetry", not(test)))]
-                METRIC_PIX_DEPOSITS_FAILED.increment();
+                report_deposit_flush_failure(&error, Some(&id), 1);
+                let deposit = ((id, dest_addr, amount, deposit_data, spend), error.moved_no_funds());
+                if is_worth_a_retry(&error) {
+                    failed.push(deposit);
+                } else {
+                    given_up.push(deposit);
+                }
             }
         }
     } else {
-        // The buffer is already the argument: see `deposit_buffer`.
+        // The pool's slice element is the buffer's first four fields. The buffer is split rather
+        // than projected into a new `Vec`, so a batch flush does not clone every destination and
+        // payload; the ledger entries travel in their own parallel `Vec`.
+        let (deposits, spends): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(|(id, dest_addr, amount, deposit_data, spend)| ((id, dest_addr, amount, deposit_data), spend))
+            .unzip();
         let result = pool
-            .deposit_funds_to_multiple(&batch)
+            .deposit_funds_to_multiple(&deposits)
             .await
             .map_err(Into::<StrategyError>::into);
 
         match result {
             Ok(outcomes) => {
-                // Every destination is released whatever happened, and only the allocations
-                // that actually settled are recorded as processed. `BatchOutcomes` carries the
-                // id in each outcome, so a partially failed batch no longer marks its failures
-                // done — the duplicate guard would otherwise drop the retry a peer resends.
-                for (_, dest_addr, ..) in &batch {
-                    in_flight_destinations.invalidate(dest_addr);
-                }
-
-                let mut deposited = 0u64;
+                // Only the allocations that actually settled are recorded as processed and
+                // release their destination. `BatchOutcomes` carries the id in each outcome, so a
+                // partially failed batch does not mark its failures done.
+                //
+                // `BatchOutcomes` identifies an item only on success — the `Err` arm carries no
+                // id — and the trait does not promise the outcomes keep the input order, so a
+                // failed item is never located by position. It is identified by elimination: a
+                // deposit with no success echo, once exactly one failure can be paired with it.
+                let outcomes_len = outcomes.len();
+                let batch_ids: std::collections::HashSet<PixAddressId> = deposits.iter().map(|(id, ..)| *id).collect();
+                let mut everything_failed_fund_free = true;
+                let mut everything_refused_for_good = true;
+                let mut everything_unpaid_for_sure = true;
+                let mut failures = 0usize;
+                let mut pending = 0usize;
+                // Only ids that are in the batch and appear once: a repeated or foreign id would
+                // otherwise inflate the success count and let an unaccounted deposit pass below.
+                let mut settled: std::collections::HashSet<PixAddressId> = std::collections::HashSet::new();
                 for outcome in outcomes {
                     match outcome {
                         Ok((id, _receipt)) => {
                             processed_deposits.insert(id, ());
-                            deposited += 1;
+                            if batch_ids.contains(&id) {
+                                // A second echo of the same id fails to insert, so it is excluded.
+                                settled.insert(id);
+                            }
                         }
                         Err(error) => {
                             let error: StrategyError = error.into();
-                            tracing::error!(%error, "deposit within the batch failed");
+                            failures += 1;
+                            everything_failed_fund_free &= error.moved_no_funds();
+                            everything_refused_for_good &= is_permanent_refusal(&error);
+                            everything_unpaid_for_sure &= retry_cannot_pay_twice(&error);
+                            pending += usize::from(error.is_reconciliation_pending());
+                            report_deposit_flush_failure(&error, None, 1);
                         }
                     }
                 }
+                let deposited = settled.len() as u64;
+                let unaccounted = count - settled.len();
 
-                tracing::info!(count, deposited, "batch deposit flushed");
+                // Fund-free only when every failure is provably so (one ambiguous failure
+                // means the window cannot tell which reservation moved money), every unaccounted
+                // deposit is paired with exactly one failure outcome, and every success is a
+                // distinct id from this batch — the last check rules out a repeated or foreign
+                // id, either of which would otherwise make an unaccounted deposit look failed.
+                let failures_paired = outcomes_len == settled.len() + failures && failures == unaccounted;
+                let moved_no_funds = everything_failed_fund_free && failures_paired;
+                let unpaid = if failures_paired && everything_unpaid_for_sure && !everything_refused_for_good {
+                    &mut failed
+                } else {
+                    &mut given_up
+                };
+                for ((id, dest_addr, amount, deposit_data), spend) in deposits.into_iter().zip(spends) {
+                    if settled.contains(&id) {
+                        in_flight_destinations.invalidate(&dest_addr);
+                    } else {
+                        unpaid.push(((id, dest_addr, amount, deposit_data, spend), moved_no_funds));
+                    }
+                }
+
+                tracing::info!(count, deposited, pending, "batch deposit flushed");
                 #[cfg(all(feature = "telemetry", not(test)))]
                 {
                     METRIC_PIX_DEPOSITS.increment_by(deposited);
-                    METRIC_PIX_DEPOSITS_FAILED.increment_by(count as u64 - deposited);
+                    // A deferred item did not fail; everything else that did not settle did.
+                    let deferred = pending as u64;
+                    METRIC_PIX_DEPOSITS_FAILED
+                        .increment_by((count as u64).saturating_sub(deposited).saturating_sub(deferred));
+                    METRIC_PIX_DEPOSITS_PENDING.increment_by(deferred);
                 }
             }
             // The batch itself could not be attempted, as distinct from its items failing
             // individually above.
             Err(error) => {
-                for (_, dest_addr, ..) in &batch {
-                    in_flight_destinations.invalidate(dest_addr);
-                }
-                tracing::error!(%error, count, "batch deposit flush failed");
-                #[cfg(all(feature = "telemetry", not(test)))]
-                METRIC_PIX_DEPOSITS_FAILED.increment_by(count as u64);
+                report_deposit_flush_failure(&error, None, count as u64);
+                // A pool-wide failure is one error for every item.
+                let moved_no_funds = error.moved_no_funds();
+                let unpaid = if is_worth_a_retry(&error) {
+                    &mut failed
+                } else {
+                    &mut given_up
+                };
+                unpaid.extend(deposits.into_iter().zip(spends).map(
+                    |((id, dest_addr, amount, deposit_data), spend)| {
+                        ((id, dest_addr, amount, deposit_data, spend), moved_no_funds)
+                    },
+                ));
             }
         }
     }
+    (failed, given_up)
+}
+
+/// Deposit data the pool cannot read: no retry of the same payload can land.
+fn is_permanent_refusal(error: &StrategyError) -> bool {
+    matches!(error, StrategyError::GeneralError(GeneralError::InvalidInput))
+}
+
+/// The pool proves this attempt paid nothing. [`DepositPool`] promises no idempotency, so retrying
+/// any other failure could pay the same allocation twice.
+fn retry_cannot_pay_twice(error: &StrategyError) -> bool {
+    error.moved_no_funds() || error.is_reconciliation_pending()
+}
+
+fn is_worth_a_retry(error: &StrategyError) -> bool {
+    !is_permanent_refusal(error) && retry_cannot_pay_twice(error)
+}
+
+/// Gives up on failed deposits: frees their destinations and, when no attempt can have moved
+/// funds, hands their spend back so a streak of failures cannot lock the node out of PIX.
+fn abandon_deposits<D, K>(
+    failed: Vec<FailedDeposit<D, K>>,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    for ((id, dest_addr, amount, _, spend), moved_no_funds) in failed {
+        in_flight_destinations.invalidate(&dest_addr);
+        if moved_no_funds {
+            refund(spend_ledger, spend, &id, amount);
+        } else {
+            tracing::warn!(?id, %amount, "deposit abandoned; it may have moved funds, so its spend stays reserved");
+        }
+    }
+}
+
+/// Gives up the deposits of closed Sessions and returns the rest.
+fn abandon_cancelled<D, K>(
+    failed: Vec<FailedDeposit<D, K>>,
+    cancel: &PixDepositCancel,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) -> Vec<FailedDeposit<D, K>>
+where
+    D: DepositPool<K>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let (cancelled, live): (Vec<_>, Vec<_>) = failed.into_iter().partition(|((id, ..), _)| cancel.is_cancelled(id));
+    abandon_deposits::<D, K>(cancelled, in_flight_destinations, spend_ledger);
+    live
+}
+
+/// Runs the refill to completion, abandoning each deposit in `live` as its window runs out, so a
+/// slow refill cannot hold an expired deposit's destination and spend. Spawned because an
+/// operator-mode refill blocks its task in `block_in_place`, which would stall a timer beside it.
+#[allow(clippy::too_many_arguments)]
+async fn refill_releasing_expired<D, K>(
+    pool: &D,
+    policy: &PixFundingPolicy,
+    refill_owed: &Arc<AtomicBool>,
+    cancel: &PixDepositCancel,
+    live: &mut Vec<FailedDeposit<D, K>>,
+    window: Duration,
+    in_flight_destinations: &Cache<K::Public, ()>,
+    spend_ledger: &parking_lot::Mutex<SpendLedger>,
+) where
+    D: DepositPool<K> + Clone + Send + Sync + 'static,
+    D::Error: Into<StrategyError>,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress> + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+{
+    let mut refill = hopr_utils::runtime::prelude::spawn({
+        let (pool, policy, refill_owed) = (pool.clone(), policy.clone(), Arc::clone(refill_owed));
+        async move { fund_below_floor::<D, K>(&pool, &policy, &refill_owed, || true).await }
+    });
+    let finished = loop {
+        let Some(next_expiry) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
+            break refill.await;
+        };
+        let live_ids: Vec<PixAddressId> = live.iter().map(|((id, ..), _)| *id).collect();
+        tokio::select! {
+            finished = &mut refill => break finished,
+            _ = cancel.any_cancelled(&live_ids) => {
+                *live = abandon_cancelled::<D, K>(std::mem::take(live), cancel, in_flight_destinations, spend_ledger);
+            }
+            _ = tokio::time::sleep(next_expiry.saturating_duration_since(std::time::Instant::now())) => {
+                let now = std::time::Instant::now();
+                let (unexpired, expired): (Vec<_>, Vec<_>) =
+                    std::mem::take(live).into_iter().partition(|((.., spend), _)| now < spend.at + window);
+                abandon_deposits::<D, K>(expired, in_flight_destinations, spend_ledger);
+                *live = unexpired;
+            }
+        }
+    };
+    if let Err(error) = finished {
+        tracing::error!(%error, "the deposit pool refill task failed");
+    }
+}
+
+/// Retries failed deposits with backoff until each lands or its requeue window, counted from when
+/// it was buffered, runs out. Neither the pool nor the Exit asks again for a deposit the pool gave
+/// up on, so without this a transient outage leaves the Session unpaid until the Exit closes it.
+#[allow(clippy::too_many_arguments)]
+async fn requeue_failed_deposits<D, K>(
+    pool: D,
+    processed_deposits: Cache<PixAddressId, ()>,
+    in_flight_destinations: Cache<K::Public, ()>,
+    spend_ledger: Arc<parking_lot::Mutex<SpendLedger>>,
+    policy: Option<PixFundingPolicy>,
+    gate: Arc<futures::lock::Mutex<()>>,
+    refill_owed: Arc<AtomicBool>,
+    window: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    cancel: PixDepositCancel,
+    mut failed: Vec<FailedDeposit<D, K>>,
+) where
+    D: DepositPool<K> + Clone + Send + Sync + 'static,
+    K: Keypair<SecretLen = hopr_api::types::primitive::typenum::U32> + Send + Sync + 'static,
+    K::Public: Into<PixDepositAddress>
+        + TryFrom<PixDepositAddress>
+        + Eq
+        + std::hash::Hash
+        + Clone
+        + std::fmt::Debug
+        + Send
+        + Sync
+        + 'static,
+    D::Error: Into<StrategyError>,
+{
+    let mut backoff = DEPOSIT_REQUEUE_FIRST_BACKOFF;
+    let mut next_retry_at = tokio::time::Instant::now() + backoff;
+    loop {
+        let now = std::time::Instant::now();
+        let (live, expired): (Vec<_>, Vec<_>) =
+            failed.into_iter().partition(|((.., spend), _)| now < spend.at + window);
+        abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
+        let Some(earliest_deadline) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
+            return;
+        };
+
+        let wait = next_retry_at
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(earliest_deadline.saturating_duration_since(now));
+        tracing::info!(count = live.len(), ?wait, "requeueing failed deposits");
+        let live_ids: Vec<PixAddressId> = live.iter().map(|((id, ..), _)| *id).collect();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => {
+                abandon_deposits::<D, K>(live, &in_flight_destinations, &spend_ledger);
+                return;
+            }
+            _ = cancel.any_cancelled(&live_ids) => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let live = abandon_cancelled::<D, K>(live, &cancel, &in_flight_destinations, &spend_ledger);
+
+        // An expiry or cancel wake only drops those deposits: the retries keep their own schedule.
+        if tokio::time::Instant::now() < next_retry_at {
+            failed = live;
+            continue;
+        }
+        // The gate is held through the retries, so a new batch never funds on a balance they spend.
+        // A slow holder must not keep an expired deposit's destination and spend past its window.
+        let mut live = live;
+        let funding_gate_held = match policy {
+            Some(_) => loop {
+                let Some(next_expiry) = live.iter().map(|((.., spend), _)| spend.at + window).min() else {
+                    return;
+                };
+                let live_ids: Vec<PixAddressId> = live.iter().map(|((id, ..), _)| *id).collect();
+                tokio::select! {
+                    held = lock_funding_gate(&gate, Some(stop.clone())) => break held,
+                    _ = cancel.any_cancelled(&live_ids) => {
+                        live = abandon_cancelled::<D, K>(live, &cancel, &in_flight_destinations, &spend_ledger);
+                    }
+                    _ = tokio::time::sleep(next_expiry.saturating_duration_since(std::time::Instant::now())) => {
+                        let now = std::time::Instant::now();
+                        let (unexpired, expired): (Vec<_>, Vec<_>) =
+                            live.into_iter().partition(|((.., spend), _)| now < spend.at + window);
+                        abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
+                        live = unexpired;
+                    }
+                }
+            },
+            None => None,
+        };
+        // The gate can take long enough to come that a deposit expires behind it, and a top-up
+        // for deposits that can no longer be paid would be wasted.
+        let now = std::time::Instant::now();
+        let (mut live, expired): (Vec<_>, Vec<_>) =
+            live.into_iter().partition(|((.., spend), _)| now < spend.at + window);
+        abandon_deposits::<D, K>(expired, &in_flight_destinations, &spend_ledger);
+        if live.is_empty() {
+            return;
+        }
+        if let Some(policy) = policy.as_ref()
+            && funding_gate_held.is_some()
+        {
+            refill_releasing_expired::<D, K>(
+                &pool,
+                policy,
+                &refill_owed,
+                &cancel,
+                &mut live,
+                window,
+                &in_flight_destinations,
+                &spend_ledger,
+            )
+            .await;
+        }
+
+        failed = Vec::new();
+        let mut spent = false;
+        for ((id, dest_addr, amount, deposit_data, spend), moved_no_funds) in live {
+            let stopping = *stop.borrow() || stop.has_changed().is_err();
+            let expired = std::time::Instant::now() >= spend.at + window;
+            if stopping || expired || cancel.is_cancelled(&id) {
+                let deposit = ((id, dest_addr, amount, deposit_data, spend), moved_no_funds);
+                abandon_deposits::<D, K>(vec![deposit], &in_flight_destinations, &spend_ledger);
+                continue;
+            }
+            let result = pool
+                .deposit_funds_to(&id, &dest_addr, amount, deposit_data.clone())
+                .await
+                .map_err(Into::<StrategyError>::into);
+            match result {
+                Ok(_) => {
+                    spent = true;
+                    processed_deposits.insert(id, ());
+                    in_flight_destinations.invalidate(&dest_addr);
+                    tracing::info!(?id, %amount, "requeued deposit flushed successfully");
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    METRIC_PIX_DEPOSITS.increment();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?id, "requeued deposit failed again");
+                    let deposit = (
+                        (id, dest_addr, amount, deposit_data, spend),
+                        moved_no_funds && error.moved_no_funds(),
+                    );
+                    if is_worth_a_retry(&error) {
+                        failed.push(deposit);
+                    } else {
+                        abandon_deposits::<D, K>(vec![deposit], &in_flight_destinations, &spend_ledger);
+                    }
+                }
+            }
+        }
+        let stopping = *stop.borrow() || stop.has_changed().is_err();
+        if let Some(policy) = policy.as_ref()
+            && funding_gate_held.is_some()
+            && spent
+            && !stopping
+        {
+            refill_releasing_expired::<D, K>(
+                &pool,
+                policy,
+                &refill_owed,
+                &cancel,
+                &mut failed,
+                window,
+                &in_flight_destinations,
+                &spend_ledger,
+            )
+            .await;
+        }
+        drop(funding_gate_held);
+        backoff = (backoff * 2).min(DEPOSIT_REQUEUE_MAX_BACKOFF);
+        next_retry_at = tokio::time::Instant::now() + backoff;
+    }
+}
+
+/// Hands a failed deposit's spend reservation back to the window.
+///
+/// A free function so the flush paths can call it from inside a spawned task without borrowing
+/// the strategy. `id` and `amount` are only logged: the reservation is identified by
+/// [`SpendEntry::seq`], so a stale copy cannot refund an unrelated deposit.
+fn refund(ledger: &parking_lot::Mutex<SpendLedger>, spend: SpendEntry, id: &PixAddressId, amount: HoprBalance) {
+    ledger.lock().release(spend);
+    tracing::info!(
+        ?id,
+        %amount,
+        "deposit moved no funds; its spend reservation is released"
+    );
 }
 
 /// Sweep one drained buffer through the pool. The withdrawal counterpart of
@@ -1575,17 +2822,30 @@ where
     /// retry budget per entry with no PIX events consumed. The task is aborted once the loop
     /// exits — an interrupted replay loses nothing, because an entry is removed from the store
     /// only after its funds have moved.
+    ///
+    /// Ends as [`Self::shut_down`] describes: a funding that has begun always finishes, and one
+    /// that has not begun when the stream closes is abandoned. May be called again on the same
+    /// strategy; the next run funds again.
     async fn run(&mut self) -> Result<()> {
         // From here on there is an event loop to keep responsive, so no flush may be awaited on
         // it — including the one a zero buffer period triggers from inside a handler. See
         // `detach_flushes`.
         self.detach_flushes = true;
+        // A fresh signal, not a reset: dropping the old sender stops what the previous run left in flight.
+        self.funding_stop = tokio::sync::watch::channel(false).0;
 
         let mut event_stream = self
             .node
             .subscribe_to_actionable_events(Some(&[ActionableEventDiscriminant::Pix]))
             .map_err(|e| StrategyError::Other(anyhow::anyhow!(e)))?
             .filter_map(|event| futures::future::ready(event.try_as_pix()));
+
+        // Only now that there is a strategy to fund for: a failed subscription returns above, and
+        // a task spawned before it would still have debited the Safe. A lazy policy — the default —
+        // funds at the first deposit's flush instead, so an idle node never touches the Safe.
+        if self.cfg.funding.as_ref().is_some_and(|policy| policy.fund_at_startup) {
+            self.detach_funding();
+        }
 
         let replay = self.recovery_store.clone().map(|store| {
             hopr_utils::runtime::prelude::spawn(replay_pending_recoveries(
@@ -1599,10 +2859,15 @@ where
         // Debounce deadlines. `None` = not armed (no items buffered).
         let mut deposit_flush_at: Option<tokio::time::Instant> = None;
         let mut withdrawal_flush_at: Option<tokio::time::Instant> = None;
+        // Ticks only with a policy; a tick retries only while a refill is owed.
+        let mut refill_retry_at = self
+            .cfg
+            .funding
+            .as_ref()
+            .map(|_| tokio::time::Instant::now() + REFILL_RETRY_PERIOD);
 
         loop {
-            // Compute sleep deadline from active deposit/withdrawal timers.
-            let sleep_deadline = [deposit_flush_at, withdrawal_flush_at]
+            let sleep_deadline = [deposit_flush_at, withdrawal_flush_at, refill_retry_at]
                 .iter()
                 .filter_map(|&d| d)
                 .min()
@@ -1645,6 +2910,15 @@ where
                             self.detach_flush_withdrawals();
                             withdrawal_flush_at = None;
                         }
+                        if refill_retry_at.is_some_and(|d| d <= now) {
+                            let is_owed = self.refill_owed.load(Ordering::Relaxed);
+                            // A held gate is a funding or flush in progress; it updates `refill_owed` itself.
+                            let is_idle = self.funding_gate.try_lock().is_some();
+                            if is_owed && is_idle {
+                                self.detach_funding();
+                            }
+                            refill_retry_at = Some(now + REFILL_RETRY_PERIOD);
+                        }
                     }
                 }
             } else {
@@ -1665,10 +2939,7 @@ where
             }
         }
 
-        // Flush any remaining buffered items. Awaited, not detached: the loop is over, so there is
-        // nothing left to keep responsive, and a task spawned here would race `run` returning.
-        self.flush_deposits().await;
-        self.flush_withdrawals().await;
+        self.shut_down().await;
 
         if let Some(replay) = replay {
             replay.abort();
@@ -1698,7 +2969,7 @@ mod tests {
     use hopr_api::{
         chain::{
             AccountSelector, ChainEvents, ChainReadAccountOperations, ChainReadChannelOperations, ChainValues,
-            ChainWriteAccountOperations, HoprChainApi,
+            ChainWriteAccountOperations, DepositPool, HoprChainApi, PoolTransferSource,
         },
         node::{
             ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, ComponentStatus,
@@ -1717,21 +2988,19 @@ mod tests {
     };
     use tokio::time::timeout;
 
-    use super::{PixStrategy, PixStrategyConfig, PixStrategyInner};
+    use super::{
+        PixStrategy, PixStrategyConfig, PixStrategyInner, SPEND_LEDGER_CAPACITY, SpendLedger, flush_deposit_batch,
+        report_deposit_flush_failure,
+    };
     use crate::{
         errors::StrategyError,
         pix::{
             ByteDepositData,
-            pools::plain::{DEPOSIT_MARKER_PAYLOAD, NonAnonymousDepositPool},
+            pools::plain::{DEPOSIT_MARKER_PAYLOAD, EthDepositKey, NonAnonymousDepositPool},
             recovery_store::PixRecoveryStore,
         },
         testing::{BlokliTestClient, BlokliTestStateBuilder, FullStateEmulator, TestChainConnector},
     };
-
-    /// Owned exclusively by `test_build_with_recovery_path_opens_store`. Tests share one
-    /// process environment and run on several threads, so a name used by two tests can be
-    /// unset by one while the other still needs it.
-    const BUILD_PASSWORD_ENV: &str = "HOPRD_TEST_PIX_RECOVERY_PASSWORD_BUILD";
 
     lazy_static::lazy_static! {
         static ref BOB_KP: ChainKeypair = ChainKeypair::from_secret(&hex!(
@@ -1967,6 +3236,45 @@ mod tests {
         Ok(())
     }
 
+    /// The Safe funds the plain pool, so it takes no top-up and reports the Safe's wxHOPR.
+    #[test_log::test(tokio::test)]
+    async fn test_plain_pool_funding_is_the_safe() -> anyhow::Result<()> {
+        let sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .build_dynamic_client(MODULE_ADDRESS.into());
+        let mut connector = TestChainConnector::new(sim, *BOB, BOB_KP.clone(), MODULE_ADDRESS.into());
+        connector.connect().await?;
+        let client = connector.client();
+        let cc = Arc::new(connector);
+        let node = Arc::new(ChainNode(Arc::clone(&cc)));
+        let pool = NonAnonymousDepositPool::with_client(
+            node,
+            BOB_KP.clone(),
+            pool_cfg(StdDuration::from_secs(5), XDaiBalance::zero()),
+            client,
+        );
+
+        assert!(
+            !pool.accepts_funding(),
+            "a pool whose funding is the Safe has nothing to move value into"
+        );
+        assert!(
+            pool.fund(HoprBalance::new_base(10)).await.is_err(),
+            "funding the plain pool must be refused rather than reported as done"
+        );
+        assert_eq!(
+            pool.available_balance().await?,
+            hopr_balance(&*cc, *BOB).await?,
+            "the funding this pool reports is the Safe's wxHOPR"
+        );
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_new_deposit_address_withdraws_to_deposit_address() -> anyhow::Result<()> {
         let da: Address = [0x42u8; 20].into();
@@ -2078,8 +3386,13 @@ mod tests {
     ///
     /// The in-flight destination guard must not survive the rejection: a corrected peer retrying
     /// the same address has to get through, which the second half of the test exercises directly.
+    #[rstest::rstest]
+    #[case::awaited(false)]
+    #[case::detached(true)]
     #[test_log::test(tokio::test)]
-    async fn test_new_deposit_address_does_not_settle_unreadable_deposit_data() -> anyhow::Result<()> {
+    async fn test_new_deposit_address_does_not_settle_unreadable_deposit_data(
+        #[case] detached: bool,
+    ) -> anyhow::Result<()> {
         let dest_addr = Address::from([0x42u8; 20]);
         let sim = BlokliTestStateBuilder::default().with_generated_accounts(
             &[&*ALICE, &*CHRIS],
@@ -2113,6 +3426,7 @@ mod tests {
             ..Default::default()
         };
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
+        s.detach_flushes = detached;
 
         let id = pix_id(1);
         s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
@@ -2124,6 +3438,12 @@ mod tests {
                 data: vec![0xde, 0xad, 0xbe, 0xef].into(),
             },
         }))
+        .await?;
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            while s.in_flight_destinations.contains_key(&dest_addr) {
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+        })
         .await?;
 
         assert_eq!(
@@ -2150,6 +3470,12 @@ mod tests {
             quota: 10,
             deposit_data: pool_deposit_data(id),
         }))
+        .await?;
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            while !s.processed_deposits.contains_key(&id) {
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+        })
         .await?;
 
         assert_eq!(
@@ -2719,6 +4045,837 @@ mod tests {
         Ok(())
     }
 
+    /// A deposit that fails for a reason that provably moved no funds hands its budget back, so a
+    /// streak of such failures cannot exhaust the window.
+    ///
+    /// This is the `max_spend_per_window` half of gnosis/gnosis_vpn#713: nine failed 0.66 wxHOPR
+    /// deposits drove `spent` to 5.94 of a 6 wxHOPR budget and the tenth was refused for the rest
+    /// of the 24 h window, even though the funds never left. The failing deposits here are refused
+    /// by `min_safe_hopr_reserve`, which `deposit_once` checks before it submits a transfer and
+    /// reports as `PlainDepositError::Unaffordable`; `moved_no_funds` treats that as fund-free.
+    #[test_log::test(tokio::test)]
+    async fn test_failed_deposits_release_their_spend_reservation() -> anyhow::Result<()> {
+        let (first, second): (Address, Address) = ([0x42u8; 20].into(), [0x43u8; 20].into());
+        let (cc, node, _pool) = entry_side(&[first, second]).await?;
+
+        // A Safe that cannot cover even a 20 wxHOPR deposit plus its reserve, so every flush
+        // fails at the pool's pre-check without sending anything.
+        let pool_cfg = crate::pix::pools::plain::NonAnonymousDepositPoolConfig {
+            min_safe_hopr_reserve: HoprBalance::new_base(1000),
+            max_deposit_retries: 0,
+            ..pool_cfg(StdDuration::from_secs(5), XDaiBalance::zero())
+        };
+        let pool = Arc::new(NonAnonymousDepositPool::with_client(
+            Arc::clone(&node),
+            BOB_KP.clone(),
+            pool_cfg,
+            Arc::clone(&cc).client(),
+        ));
+        let mut s = PixStrategyInner::new(
+            pool,
+            node,
+            spend_cfg(HoprBalance::new_base(50), StdDuration::from_secs(3600)),
+            *BOB,
+            None,
+        );
+
+        // Two failures of 30 each would be 60 against a 50 budget if neither reservation were
+        // released; the second is only accepted because the first refunded.
+        for address in [first, second] {
+            s.on_pix_event(new_deposit(address, 30)).await?;
+            assert!(
+                hopr_balance(&*cc, address).await?.is_zero(),
+                "the pool refuses every deposit, so nothing may have been funded"
+            );
+        }
+
+        assert_eq!(
+            s.spent_in_window(),
+            HoprBalance::zero(),
+            "both failed deposits must have released their reservations"
+        );
+        Ok(())
+    }
+
+    /// The reported symptom, end to end: a failure streak must not lock the node out of PIX.
+    ///
+    /// Nine refusals of 7 each would fill a 60 wxHOPR budget on their own; the deposit after them
+    /// is only accepted because each refusal released its reservation.
+    #[test_log::test(tokio::test)]
+    async fn test_a_failure_streak_does_not_exhaust_the_spend_budget() -> anyhow::Result<()> {
+        let addresses: Vec<Address> = (0..10u8).map(|i| [0x60 + i; 20].into()).collect();
+        let (cc, node, _pool) = entry_side(&addresses).await?;
+
+        let pool_cfg = crate::pix::pools::plain::NonAnonymousDepositPoolConfig {
+            min_safe_hopr_reserve: HoprBalance::new_base(1000),
+            max_deposit_retries: 0,
+            ..pool_cfg(StdDuration::from_secs(5), XDaiBalance::zero())
+        };
+        let pool = Arc::new(NonAnonymousDepositPool::with_client(
+            Arc::clone(&node),
+            BOB_KP.clone(),
+            pool_cfg,
+            Arc::clone(&cc).client(),
+        ));
+        let mut s = PixStrategyInner::new(
+            pool,
+            node,
+            spend_cfg(HoprBalance::new_base(60), StdDuration::from_secs(24 * 3600)),
+            *BOB,
+            None,
+        );
+
+        // Nine failures of 7 = 63, past the budget if any were left counted.
+        for address in &addresses[..9] {
+            s.on_pix_event(new_deposit(*address, 7)).await?;
+        }
+        assert_eq!(s.spent_in_window(), HoprBalance::zero());
+
+        // The tenth is accepted: a refusal would have returned `Err` above.
+        s.on_pix_event(new_deposit(addresses[9], 7)).await?;
+        Ok(())
+    }
+
+    /// The same, for a batch flush: a pool-wide fund-free failure refunds every item in it.
+    #[test_log::test(tokio::test)]
+    async fn test_failed_batch_releases_every_spend_reservation() -> anyhow::Result<()> {
+        let (first, second): (Address, Address) = ([0x42u8; 20].into(), [0x43u8; 20].into());
+        let (cc, node, _pool) = entry_side(&[first, second]).await?;
+
+        let pool_cfg = crate::pix::pools::plain::NonAnonymousDepositPoolConfig {
+            min_safe_hopr_reserve: HoprBalance::new_base(1000),
+            max_deposit_retries: 0,
+            ..pool_cfg(StdDuration::from_secs(5), XDaiBalance::zero())
+        };
+        let pool = Arc::new(NonAnonymousDepositPool::with_client(
+            Arc::clone(&node),
+            BOB_KP.clone(),
+            pool_cfg,
+            Arc::clone(&cc).client(),
+        ));
+        // The budget covers both deposits, so neither is refused before a flush can fail.
+        let mut cfg = spend_cfg(HoprBalance::new_base(60), StdDuration::from_secs(3600));
+        // Buffered, so both events land in one flush and take the batch path.
+        cfg.deposit_buffer_period = StdDuration::from_secs(60);
+        let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
+
+        s.on_pix_event(new_deposit(first, 30)).await?;
+        s.on_pix_event(new_deposit(second, 30)).await?;
+        assert_eq!(s.deposit_buffer.len(), 2, "both events must wait for the same flush");
+        s.flush_deposits().await;
+
+        assert!(
+            hopr_balance(&*cc, first).await?.is_zero() && hopr_balance(&*cc, second).await?.is_zero(),
+            "the pool refuses every deposit, so nothing may have been funded"
+        );
+        assert_eq!(
+            s.spent_in_window(),
+            HoprBalance::zero(),
+            "a fund-free batch failure must release every reservation in it"
+        );
+        Ok(())
+    }
+
+    /// An ambiguous failure keeps its reservation: a transfer reported as failed may still have
+    /// landed, so the window stays counted. This is the case the conservative default exists for.
+    #[test_log::test(tokio::test)]
+    async fn test_ambiguous_failure_keeps_its_spend_reservation() -> anyhow::Result<()> {
+        // A pool whose error is opaque: a transfer reported as failed may still have landed.
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        batch.push((id, address, amount, data, spend));
+
+        // A one-item batch takes the single-deposit path, which follows `script`; `raw_outcomes`
+        // only drives `deposit_funds_to_multiple`, so an empty script here would just succeed.
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(vec![(false, true)]),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: None,
+        });
+        flush_then_abandon(pool, &ledger, batch).await;
+
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            amount,
+            "an ambiguous failure must stay counted"
+        );
+        Ok(())
+    }
+
+    /// Only a refusal that provably precedes settlement is refundable.
+    ///
+    /// `CriteriaNotSatisfied` is ambiguous — the plain pool's gate is pre-transfer, but Curvy
+    /// could raise it after `allocate_all` submitted an earlier chunk — so it stays counted. Each
+    /// pool states its own fund-free failures through a typed error instead.
+    #[test]
+    fn test_only_provably_fund_free_errors_refund() {
+        use hopr_api::types::primitive::prelude::GeneralError;
+
+        assert!(!StrategyError::CriteriaNotSatisfied.moved_no_funds(), "ambiguous");
+
+        // `GeneralError` is fund-free only for `InvalidInput`; the other variants say nothing
+        // about funds.
+        assert!(StrategyError::GeneralError(GeneralError::InvalidInput).moved_no_funds());
+        assert!(!StrategyError::GeneralError(GeneralError::ParseError("x".into())).moved_no_funds());
+        assert!(!StrategyError::GeneralError(GeneralError::NonSpecificError("x".into())).moved_no_funds());
+
+        // An opaque failure may have moved funds.
+        assert!(!StrategyError::other(anyhow::anyhow!("lost confirmation")).moved_no_funds());
+
+        // A pool that classifies its own error is believed.
+        assert!(
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+                .moved_no_funds()
+        );
+    }
+
+    /// The ledger's own contract: a release zeroes only the entry it names, and an expired entry
+    /// is dropped rather than refunded.
+    #[test]
+    fn test_spend_ledger_releases_only_the_named_entry() {
+        let window = StdDuration::from_secs(3600);
+        let now = std::time::Instant::now();
+        let mut ledger = SpendLedger::default();
+
+        let first = ledger.commit(HoprBalance::new_base(10), now);
+        ledger.commit(HoprBalance::new_base(20), now);
+        assert_eq!(ledger.spent(window, now), HoprBalance::new_base(30));
+
+        ledger.release(first);
+        assert_eq!(ledger.spent(window, now), HoprBalance::new_base(20));
+
+        // Releasing the same entry twice is harmless, and leaves the other one counted.
+        ledger.release(first);
+        assert_eq!(ledger.spent(window, now), HoprBalance::new_base(20));
+
+        // Once the window passes, an expired entry contributes nothing even unreleased.
+        let later = now + StdDuration::from_secs(3601);
+        assert_eq!(ledger.spent(window, later), HoprBalance::zero());
+    }
+
+    /// A release subtracts the reservation, so a folded successor keeps its other amounts.
+    #[test]
+    fn test_release_after_a_fold_keeps_the_other_reservations() {
+        let window = StdDuration::from_secs(3600);
+        let now = std::time::Instant::now();
+        let mut ledger = SpendLedger::default();
+
+        // Fill to capacity, then one more so the oldest folds into its successor.
+        let mut entries = Vec::new();
+        for _ in 0..=SPEND_LEDGER_CAPACITY {
+            entries.push(ledger.commit(HoprBalance::new_base(7), now));
+        }
+        let folded = entries[0];
+        let committed = 7 * (SPEND_LEDGER_CAPACITY as u64 + 1);
+        assert_eq!(
+            ledger.spent(window, now),
+            HoprBalance::new_base(committed),
+            "folding preserves the total"
+        );
+
+        // The folded entry's range was absorbed by its successor, so this subtracts its amount
+        // rather than zeroing the survivor — zeroing would refund the survivor's own 7 as well.
+        ledger.release(folded);
+        assert_eq!(ledger.spent(window, now), HoprBalance::new_base(committed - 7));
+        // And releasing it again must not subtract a second time.
+        ledger.release(folded);
+        assert_eq!(ledger.spent(window, now), HoprBalance::new_base(committed - 7));
+    }
+
+    /// Releasing an expired reservation must not touch a live one.
+    ///
+    /// A slow deposit that outlives the window and then fails fund-free must refund nothing: its
+    /// entry is gone, and a by-amount fallback would subtract from whatever live reservation
+    /// happened to be there.
+    #[test]
+    fn test_release_of_an_expired_reservation_leaves_live_ones_alone() {
+        let window = StdDuration::from_secs(10);
+        let start = std::time::Instant::now();
+
+        let mut ledger = SpendLedger::default();
+        let slow = ledger.commit(HoprBalance::new_base(30), start);
+
+        // The slow deposit ages out, and a live one is committed afterwards.
+        let later = start + StdDuration::from_secs(50);
+        assert_eq!(ledger.spent(window, later), HoprBalance::zero());
+        let live = HoprBalance::new_base(10);
+        ledger.commit(live, later);
+
+        // Releasing the expired reservation must leave the live one counted.
+        ledger.release(slow);
+        assert_eq!(ledger.spent(window, later), live);
+    }
+
+    /// A retry that lands and is then refused by the gate must not refund: an earlier attempt
+    /// already moved funds.
+    ///
+    /// `backon` reports only the last attempt's error, so the pool records that it reached the
+    /// transfer (`after_attempt`) and the strategy treats a refusal carrying that as ambiguous.
+    #[test]
+    fn test_gate_refusal_after_an_attempt_is_not_fund_free() {
+        let before = crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false };
+        let after = crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: true };
+        assert!(StrategyError::other(before).moved_no_funds());
+        assert!(
+            !StrategyError::other(after).moved_no_funds(),
+            "an earlier attempt may have landed"
+        );
+    }
+
+    /// A pool scripted per item, so each failure's class is attributed exactly.
+    ///
+    /// `whole_batch_fails` reproduces the Curvy contract: one allocation call for the chunk, so
+    /// every item gets the same error. Otherwise each item is independent, as for the plain pool's
+    /// default `join_all` fan-out.
+    struct ScriptedBatchPool {
+        /// Per item: `(fund_free, fails)`. A short vector returns fewer outcomes than deposits.
+        script: parking_lot::Mutex<Vec<(bool, bool)>>,
+        /// Return one error for the whole batch, shaped like the Curvy chunk failure.
+        whole_batch_fails: bool,
+        /// Return a single `Err` for the whole call, so the pool-wide failure arm runs.
+        whole_call_fails: bool,
+        /// When set, return exactly this instead of running the script, so a test can shape
+        /// outcomes a well-behaved pool would not produce (a repeated id, say). Each entry is
+        /// either a success id or a failure class.
+        raw_outcomes: Option<Vec<RawOutcome>>,
+    }
+
+    /// The awaiting flush path: whatever failed is given up on at once, as on shutdown.
+    async fn flush_then_abandon(
+        pool: Arc<ScriptedBatchPool>,
+        ledger: &parking_lot::Mutex<SpendLedger>,
+        batch: Vec<super::BufferedDeposit<Arc<ScriptedBatchPool>, EthDepositKey>>,
+    ) {
+        let in_flight = moka::sync::Cache::builder().max_capacity(1).build();
+        let (failed, refused) = flush_deposit_batch::<_, EthDepositKey>(
+            pool,
+            moka::sync::Cache::builder().max_capacity(1).build(),
+            in_flight.clone(),
+            ledger,
+            &super::PixDepositCancel::default(),
+            batch,
+        )
+        .await;
+        super::abandon_deposits::<Arc<ScriptedBatchPool>, EthDepositKey>(failed, &in_flight, ledger);
+        super::abandon_deposits::<Arc<ScriptedBatchPool>, EthDepositKey>(refused, &in_flight, ledger);
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("scripted failure")]
+    struct ScriptedFailure;
+
+    /// One outcome a [`ScriptedBatchPool`] returns verbatim.
+    #[derive(Clone, Copy, Debug)]
+    enum RawOutcome {
+        Success(PixAddressId),
+        FundFreeFailure,
+    }
+
+    #[async_trait::async_trait]
+    impl hopr_api::chain::DepositPool<EthDepositKey> for ScriptedBatchPool {
+        type Error = StrategyError;
+        type PoolDepositData = ByteDepositData;
+        type Receipt = ();
+
+        async fn generate_deposit_data(
+            &self,
+            id: &PixAddressId,
+        ) -> std::result::Result<Self::PoolDepositData, StrategyError> {
+            Ok(ByteDepositData::new(*id, DEPOSIT_MARKER_PAYLOAD))
+        }
+
+        async fn deposit_funds_to(
+            &self,
+            _: &PixAddressId,
+            _: &Address,
+            _: HoprBalance,
+            _: Self::PoolDepositData,
+        ) -> std::result::Result<Self::Receipt, StrategyError> {
+            // Follow the script, so a single-item flush exercises a real failure rather than
+            // always succeeding.
+            let script = self.script.lock().first().copied().unwrap_or((true, false));
+            match script {
+                (_, false) => Ok(()),
+                (true, true) => Err(StrategyError::GeneralError(
+                    hopr_api::types::primitive::prelude::GeneralError::InvalidInput,
+                )),
+                (false, true) => Err(StrategyError::other(ScriptedFailure)),
+            }
+        }
+
+        async fn deposit_funds_to_multiple(
+            &self,
+            deposits: &[(PixAddressId, Address, HoprBalance, Self::PoolDepositData)],
+        ) -> Result<Vec<std::result::Result<(PixAddressId, Self::Receipt), Self::Error>>, Self::Error> {
+            if self.whole_call_fails {
+                return Err(StrategyError::other(ScriptedFailure));
+            }
+            if let Some(raw) = self.raw_outcomes.clone() {
+                return Ok(raw
+                    .into_iter()
+                    .map(|outcome| match outcome {
+                        RawOutcome::Success(id) => Ok((id, ())),
+                        RawOutcome::FundFreeFailure => Err(StrategyError::GeneralError(
+                            hopr_api::types::primitive::prelude::GeneralError::InvalidInput,
+                        )),
+                    })
+                    .collect());
+            }
+            let script = self.script.lock().clone();
+            if self.whole_batch_fails {
+                // The first item's class applies to all, as one chunk failure does.
+                let fund_free = script.first().map(|(fund_free, _)| *fund_free).unwrap_or(true);
+                return Ok(deposits
+                    .iter()
+                    .map(|(id, ..)| {
+                        Err(if fund_free {
+                            StrategyError::GeneralError(hopr_api::types::primitive::prelude::GeneralError::InvalidInput)
+                        } else {
+                            StrategyError::other(ScriptedFailure)
+                        })
+                        .map(|_: ()| (*id, ()))
+                    })
+                    .collect());
+            }
+            let mut outcomes = Vec::new();
+            for ((id, ..), (fund_free, fails)) in deposits.iter().zip(script) {
+                if fails {
+                    outcomes.push(if fund_free {
+                        Err(StrategyError::GeneralError(
+                            hopr_api::types::primitive::prelude::GeneralError::InvalidInput,
+                        ))
+                    } else {
+                        Err(StrategyError::other(ScriptedFailure))
+                    });
+                } else {
+                    outcomes.push(Ok((*id, ())));
+                }
+            }
+            Ok(outcomes)
+        }
+
+        fn notify_deposit(
+            &self,
+            _: PixAddressId,
+            _: Address,
+            _: HoprBalance,
+        ) -> std::result::Result<hopr_api::chain::DepositNotification<'static, Address, Self::Error>, Self::Error>
+        {
+            Err(StrategyError::CriteriaNotSatisfied)
+        }
+
+        async fn withdraw_deposit(
+            &self,
+            _: &PixAddressId,
+            _: &EthDepositKey,
+            _: Address,
+            _: Option<HoprBalance>,
+        ) -> std::result::Result<Self::Receipt, StrategyError> {
+            Ok(())
+        }
+
+        async fn pool_transfer(
+            &self,
+            _: PoolTransferSource<'_, EthDepositKey>,
+            _: &PixAddressId,
+            _: Address,
+            _: Self::PoolDepositData,
+            _: Option<HoprBalance>,
+        ) -> std::result::Result<Self::Receipt, StrategyError> {
+            Ok(())
+        }
+
+        /// Not funded by this mock: the funding policy is never exercised against it.
+        async fn fund(&self, _amount: HoprBalance) -> std::result::Result<(), StrategyError> {
+            Err(StrategyError::CriteriaNotSatisfied)
+        }
+
+        /// Zero available: the funding policy is never exercised against this mock, and a
+        /// zero balance would refuse a top-up it cannot pay for.
+        async fn available_balance(&self) -> std::result::Result<HoprBalance, StrategyError> {
+            Ok(HoprBalance::zero())
+        }
+    }
+
+    /// Projects one event's flush input without a live pool.
+    fn buffered(address: Address, amount: HoprBalance) -> (PixAddressId, Address, HoprBalance, ByteDepositData) {
+        let id = pix_id(1);
+        (id, address, amount, ByteDepositData::new(id, DEPOSIT_MARKER_PAYLOAD))
+    }
+
+    fn scripted_pool(script: (bool, bool)) -> Arc<ScriptedBatchPool> {
+        Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(vec![script]),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: None,
+        })
+    }
+
+    /// gnosis/gnosis_vpn#843: a deposit that failed during an outage lands once the pool recovers,
+    /// and keeps its destination and spend until then.
+    #[test_log::test(tokio::test)]
+    async fn a_failed_deposit_is_requeued_until_the_pool_recovers() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        let pool = scripted_pool((false, true));
+        let processed: moka::sync::Cache<PixAddressId, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        in_flight.insert(address, ());
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            pool.clone(),
+            processed.clone(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(60),
+            stop,
+            super::PixDepositCancel::default(),
+            vec![((id, address, amount, data, spend), true)],
+        ));
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        assert!(!processed.contains_key(&id) && in_flight.contains_key(&address));
+
+        *pool.script.lock() = vec![(true, false)];
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+        drop(stop_tx);
+
+        assert!(processed.contains_key(&id), "the requeued deposit must land");
+        assert!(
+            !in_flight.contains_key(&address),
+            "a landed deposit frees its destination"
+        );
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            amount,
+            "a landed deposit keeps its spend"
+        );
+        Ok(())
+    }
+
+    /// Past the window the deposit is abandoned like before the requeue existed: destination
+    /// freed, fund-free spend refunded. The pool would accept it, so it must not even be tried.
+    #[test_log::test(tokio::test)]
+    async fn a_requeued_deposit_is_abandoned_once_its_window_runs_out() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        let processed: moka::sync::Cache<PixAddressId, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        in_flight.insert(address, ());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        tokio::time::timeout(
+            StdDuration::from_secs(10),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                scripted_pool((true, false)),
+                processed.clone(),
+                in_flight.clone(),
+                Arc::clone(&ledger),
+                None,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_millis(300),
+                stop,
+                super::PixDepositCancel::default(),
+                vec![((id, address, amount, data, spend), true)],
+            ),
+        )
+        .await?;
+
+        assert!(!processed.contains_key(&id), "an expired deposit is not retried");
+        assert!(!in_flight.contains_key(&address));
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::zero()
+        );
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn shutdown_abandons_requeued_deposits_at_once() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        in_flight.insert(address, ());
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        stop_tx.send_replace(true);
+
+        tokio::time::timeout(
+            StdDuration::from_secs(1),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                scripted_pool((false, true)),
+                moka::sync::Cache::builder().max_capacity(8).build(),
+                in_flight.clone(),
+                Arc::clone(&ledger),
+                None,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_secs(3600),
+                stop,
+                super::PixDepositCancel::default(),
+                vec![((id, address, amount, data, spend), true)],
+            ),
+        )
+        .await?;
+        assert!(!in_flight.contains_key(&address));
+        Ok(())
+    }
+
+    /// Deposit data the pool cannot read is not requeued: a corrected event for the same
+    /// destination must find it free.
+    #[test_log::test(tokio::test)]
+    async fn a_permanently_refused_deposit_is_not_requeued() {
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = SpendLedger::default().commit(amount, std::time::Instant::now());
+        let (failed, refused) = flush_deposit_batch::<_, EthDepositKey>(
+            scripted_pool((true, true)),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            &parking_lot::Mutex::new(SpendLedger::default()),
+            &super::PixDepositCancel::default(),
+            vec![(id, address, amount, data, spend)],
+        )
+        .await;
+        assert!(failed.is_empty());
+        assert_eq!(refused.len(), 1);
+    }
+
+    /// [`DepositPool`] promises no idempotency, so a failure that may have paid is not requeued.
+    #[test_log::test(tokio::test)]
+    async fn a_failure_that_may_have_paid_is_not_requeued() {
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(30));
+        let spend = SpendLedger::default().commit(amount, std::time::Instant::now());
+        let (failed, given_up) = flush_deposit_batch::<_, EthDepositKey>(
+            scripted_pool((false, true)),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            &parking_lot::Mutex::new(SpendLedger::default()),
+            &super::PixDepositCancel::default(),
+            vec![(id, address, amount, data, spend)],
+        )
+        .await;
+        assert!(failed.is_empty());
+        assert_eq!(given_up.len(), 1);
+    }
+
+    /// A flush blocked on an earlier operation is reported as pending, not as a failed deposit.
+    #[cfg(feature = "strategy-pix-curvy")]
+    #[test]
+    fn a_pending_flush_failure_is_reported_as_pending() {
+        use crate::pix::pools::curvy::CurvyDepositPoolError;
+
+        let pending: StrategyError = CurvyDepositPoolError::ReconciliationPending.into();
+        assert!(pending.is_reconciliation_pending());
+        report_deposit_flush_failure(&pending, Some(&pix_id(1)), 1);
+
+        let failed = StrategyError::other(ScriptedFailure);
+        assert!(!failed.is_reconciliation_pending());
+        report_deposit_flush_failure(&failed, None, 2);
+    }
+
+    /// Batch refunds are attributed per item: a fund-free item among successful ones still
+    /// refunds, and one ambiguous failure stops every refund in the batch.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_refunds_only_when_every_failure_is_fund_free() -> anyhow::Result<()> {
+        let first: Address = [0x42u8; 20].into();
+        let second: Address = [0x43u8; 20].into();
+
+        // Attempt 1: one settles, one fails fund-free. Only the failure's amount comes back.
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        for address in [first, second] {
+            let amount = HoprBalance::new_base(10);
+            let (id, address, amount, data) = buffered(address, amount);
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            batch.push((id, address, amount, data, spend));
+        }
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(vec![(true, false), (true, true)]),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: None,
+        });
+        flush_then_abandon(pool.clone(), &ledger, batch).await;
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(10),
+            "the settled item stays counted and the fund-free failure is refunded"
+        );
+        Ok(())
+    }
+
+    /// The Curvy batch shape: one error for the whole chunk, fanned out to every item.
+    ///
+    /// A fund-free chunk failure refunds all items; an ambiguous one refunds none.
+    #[test_log::test(tokio::test)]
+    async fn test_a_whole_batch_failure_refunds_every_item_or_none() -> anyhow::Result<()> {
+        for (fund_free, expected_spent) in [(true, HoprBalance::zero()), (false, HoprBalance::new_base(20))] {
+            let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+            let mut batch = Vec::new();
+            for address in [[0x42u8; 20].into(), [0x43u8; 20].into()] {
+                let (id, address, amount, data) = buffered(address, HoprBalance::new_base(10));
+                let spend = ledger.lock().commit(amount, std::time::Instant::now());
+                batch.push((id, address, amount, data, spend));
+            }
+            let pool = Arc::new(ScriptedBatchPool {
+                script: parking_lot::Mutex::new(vec![(fund_free, true)]),
+                whole_call_fails: false,
+                whole_batch_fails: true,
+                raw_outcomes: None,
+            });
+            flush_then_abandon(pool, &ledger, batch).await;
+            assert_eq!(
+                ledger
+                    .lock()
+                    .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+                expected_spent,
+                "fund_free={fund_free}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A pool-wide failure is one error for the whole call, not one per item; an opaque one
+    /// refunds nothing.
+    #[test_log::test(tokio::test)]
+    async fn test_a_whole_call_failure_keeps_every_reservation() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        for address in [[0x42u8; 20].into(), [0x43u8; 20].into()] {
+            let (id, address, amount, data) = buffered(address, HoprBalance::new_base(10));
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            batch.push((id, address, amount, data, spend));
+        }
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(Vec::new()),
+            whole_call_fails: true,
+            whole_batch_fails: false,
+            raw_outcomes: None,
+        });
+        flush_then_abandon(pool, &ledger, batch).await;
+
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(20),
+            "an opaque pool-wide failure refunds nothing"
+        );
+        Ok(())
+    }
+
+    /// A pool that repeats a success id must not have an unaccounted deposit refunded.
+    ///
+    /// The batch is `[A, B]` and the pool answers `[Ok(A), Ok(A), Err(fund-free)]`. Only A is
+    /// accounted for and B's fate is unknown, so B must stay counted — even though pairing one
+    /// failure with the one unaccounted deposit would otherwise look consistent.
+    #[test_log::test(tokio::test)]
+    async fn test_duplicate_success_ids_refund_nothing() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        for address in [[0x42u8; 20].into(), [0x43u8; 20].into()] {
+            let (id, address, amount, data) = buffered(address, HoprBalance::new_base(10));
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            batch.push((id, address, amount, data, spend));
+        }
+        let ids: Vec<PixAddressId> = batch.iter().map(|(id, ..)| *id).collect();
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(Vec::new()),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: Some(vec![
+                RawOutcome::Success(ids[0]),
+                RawOutcome::Success(ids[0]),
+                RawOutcome::FundFreeFailure,
+            ]),
+        });
+        flush_then_abandon(pool, &ledger, batch).await;
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(20),
+            "a repeated success id must not refund an unaccounted deposit"
+        );
+        Ok(())
+    }
+
+    /// A success id from outside the batch must not count as an accounted-for deposit.
+    ///
+    /// The batch is `[A, B]` and the pool answers `[Ok(X), Err(fund-free)]`. `X` settles nothing
+    /// in this batch, so neither A nor B has been accounted for and both must stay counted.
+    #[test_log::test(tokio::test)]
+    async fn test_foreign_success_id_refunds_nothing() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        for address in [[0x42u8; 20].into(), [0x43u8; 20].into()] {
+            let (id, address, amount, data) = buffered(address, HoprBalance::new_base(10));
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            batch.push((id, address, amount, data, spend));
+        }
+        let foreign = pix_id(1);
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(Vec::new()),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: Some(vec![RawOutcome::Success(foreign), RawOutcome::FundFreeFailure]),
+        });
+        flush_then_abandon(pool, &ledger, batch).await;
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(20),
+            "a foreign success id must not refund a batch item whose fate is unknown"
+        );
+        Ok(())
+    }
+
+    /// A short `BatchOutcomes` leaves items unaccounted for, so nothing is refunded.
+    #[test_log::test(tokio::test)]
+    async fn test_short_batch_outcomes_refund_nothing() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let mut batch = Vec::new();
+        for address in [[0x42u8; 20].into(), [0x43u8; 20].into()] {
+            let (id, address, amount, data) = buffered(address, HoprBalance::new_base(10));
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            batch.push((id, address, amount, data, spend));
+        }
+        // Two deposits, one outcome: the other item's fate is unknown.
+        let pool = Arc::new(ScriptedBatchPool {
+            script: parking_lot::Mutex::new(vec![(true, true)]),
+            whole_call_fails: false,
+            whole_batch_fails: false,
+            raw_outcomes: None,
+        });
+        flush_then_abandon(pool.clone(), &ledger, batch).await;
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(20)
+        );
+        Ok(())
+    }
+
     /// A zero window would evict every entry the instant it was written, silently disabling a
     /// limit the operator believes is armed. The builder is where that is caught — and it did not
     /// validate its config at all before this.
@@ -2780,6 +4937,31 @@ mod tests {
         Ok(())
     }
 
+    /// The plain pool pays from the Safe: a funding policy would read the Safe and fund nothing
+    /// on every flush, so the builder refuses it rather than letting it run as a no-op.
+    #[test_log::test(tokio::test)]
+    async fn test_build_non_anonymous_rejects_a_funding_policy() -> anyhow::Result<()> {
+        let (cc, node, _pool) = entry_side(&[]).await?;
+        let cfg = PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(1),
+                top_up: HoprBalance::new_base(2),
+                fund_at_startup: false,
+            }),
+            ..Default::default()
+        };
+
+        let result = PixStrategy::new(cfg)
+            .build_non_anonymous_with_client::<_, Address, _>(node, BOB_KP.clone(), Default::default(), cc.client())
+            .map(|_| ());
+
+        assert!(
+            matches!(result, Err(StrategyError::InvalidConfiguration(_))),
+            "a funding policy on the plain pool must be refused, got {result:?}"
+        );
+        Ok(())
+    }
+
     /// Zero retries means "one attempt, no backoff" — the documented meaning of a budget counted
     /// *in addition to* the first attempt, and what most of the tests in this file rely on.
     ///
@@ -2803,7 +4985,8 @@ mod tests {
     }
 
     /// The curvy pool validates its config before it looks for the operator key or opens the
-    /// state file, which is why this needs neither.
+    /// state file, which is why this needs neither. It does need the state password, which the
+    /// builder resolves before it constructs the pool.
     ///
     /// Validation happens inside `CurvyDepositPool::new` rather than in the builder — the
     /// environment overrides have to be applied first — so this also pins that the builder still
@@ -2815,26 +4998,115 @@ mod tests {
 
         let (_cc, node, _pool) = entry_side(&[]).await?;
 
-        let result = PixStrategy::new(PixStrategyConfig::default()).build_curvy::<_, BjjPublicKey>(
+        let result = PixStrategy::new(PixStrategyConfig {
+            pix_recovery_password: Some("test_password".to_owned().into()),
+            ..Default::default()
+        })
+        .build_curvy::<_, BjjPublicKey>(
             node,
-            hopr_api::ChainKeypair::random(),
             crate::pix::pools::curvy::PoolConfig {
                 max_deposit_tracking_time: StdDuration::ZERO,
                 ..Default::default()
             },
         );
 
-        assert!(matches!(result, Err(StrategyError::InvalidConfiguration(_))));
+        match result {
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains("max_deposit_tracking_time"), "{message}")
+            }
+            other => panic!("expected a rejected pool config, got {:?}", other.err()),
+        }
         Ok(())
     }
 
-    /// Direct shielding signs `execTransactionFromModule` with the node key, which the module's
-    /// `nodeOnly` check accepts from the node alone — so a foreign key is refused at startup
-    /// rather than reverting every shield.
+    #[test]
+    fn test_pix_recovery_password_prefers_the_configured_value_over_the_environment() {
+        const ENV: &str = "HOPRD_TEST_PIX_RECOVERY_PASSWORD_PRECEDENCE";
+        let environment = |value: &'static str| move |name: &str| (name == ENV).then(|| value.to_owned());
+        let empty_environment = |_: &str| None;
+
+        let neither = PixStrategyConfig::default();
+        match neither.pix_recovery_password_with("test", environment("from the environment")) {
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains("pix_recovery_password"), "{message}")
+            }
+            other => panic!("expected a missing password, got {:?}", other.err()),
+        }
+
+        let from_env = PixStrategyConfig {
+            pix_recovery_password_env: Some(ENV.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            from_env
+                .pix_recovery_password_with("test", environment("from the environment"))
+                .unwrap(),
+            "from the environment"
+        );
+        match from_env.pix_recovery_password_with("test", empty_environment) {
+            Err(StrategyError::InvalidConfiguration(message)) => assert!(message.contains(ENV), "{message}"),
+            other => panic!("expected a missing variable, got {:?}", other.err()),
+        }
+
+        let configured = PixStrategyConfig {
+            pix_recovery_password: Some("from the configuration".to_owned().into()),
+            ..from_env
+        };
+        assert_eq!(
+            configured
+                .pix_recovery_password_with("test", environment("from the environment"))
+                .unwrap(),
+            "from the configuration"
+        );
+
+        // The configured password is neither printed nor written back out.
+        assert!(!format!("{configured:?}").contains("from the configuration"));
+        let dumped = serde_json::to_string(&configured).unwrap();
+        assert!(!dumped.contains("\"pix_recovery_password\""), "{dumped}");
+        assert!(dumped.contains("\"pix_recovery_password_env\""), "{dumped}");
+    }
+
+    /// A key derived from an empty password seals nothing, so it is refused from either source,
+    /// and the error says which one supplied it.
+    #[test]
+    fn test_pix_recovery_password_rejects_an_empty_password() {
+        const ENV: &str = "HOPRD_TEST_PIX_RECOVERY_PASSWORD_EMPTY";
+        let empty_variable = |name: &str| (name == ENV).then(String::new);
+
+        let configured = PixStrategyConfig {
+            pix_recovery_password: Some(String::new().into()),
+            ..Default::default()
+        };
+        match configured.pix_recovery_password_with("test", empty_variable) {
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains("pix_recovery_password must not be empty"), "{message}")
+            }
+            other => panic!("expected an empty password, got {:?}", other.err()),
+        }
+
+        let from_env = PixStrategyConfig {
+            pix_recovery_password_env: Some(ENV.to_owned()),
+            ..Default::default()
+        };
+        match from_env.pix_recovery_password_with("test", empty_variable) {
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains(&format!("{ENV} must not be empty")), "{message}")
+            }
+            other => panic!("expected an empty password, got {:?}", other.err()),
+        }
+    }
+
+    /// The Curvy state file is sealed under the PIX recovery password, so a build without one —
+    /// neither the field nor the environment variable it names — is refused at startup rather
+    /// than opening an unsealed state file.
     #[cfg(feature = "strategy-pix-curvy")]
     #[test_log::test(tokio::test)]
-    async fn test_build_curvy_rejects_a_foreign_node_key_for_direct_shielding() -> anyhow::Result<()> {
+    async fn test_build_curvy_requires_the_pix_recovery_password() -> anyhow::Result<()> {
         use hopr_api::types::crypto::prelude::BjjPublicKey;
+
+        // Never set by anything, so the builder finds it missing; the process environment is
+        // only ever read here, never written.
+        const UNSET_PASSWORD_ENV: &str = "HOPRD_TEST_CURVY_STATE_PASSWORD_NEVER_SET";
 
         let (_cc, node, _pool) = entry_side(&[]).await?;
         let state = tempfile::tempdir()?;
@@ -2843,18 +5115,34 @@ mod tests {
             state_path: Some(state.path().join("curvy.redb")),
             ..Default::default()
         };
+        let strategy_cfg = || PixStrategyConfig {
+            pix_recovery_password: Some("test_password".to_owned().into()),
+            ..Default::default()
+        };
 
-        let result = PixStrategy::new(PixStrategyConfig::default()).build_curvy::<_, BjjPublicKey>(
-            Arc::clone(&node),
-            hopr_api::ChainKeypair::random(),
-            cfg(),
-        );
+        // The state file is sealed under the PIX recovery password, so the field is required...
+        let result =
+            PixStrategy::new(PixStrategyConfig::default()).build_curvy::<_, BjjPublicKey>(Arc::clone(&node), cfg());
         match result {
-            Err(StrategyError::InvalidConfiguration(message)) => assert!(message.contains("node key"), "{message}"),
-            other => panic!("expected a rejected node key, got {:?}", other.err()),
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains("pix_recovery_password_env"), "{message}")
+            }
+            other => panic!("expected a missing recovery password, got {:?}", other.err()),
+        }
+        // ...and so is the variable it names.
+        let result = PixStrategy::new(PixStrategyConfig {
+            pix_recovery_password_env: Some(UNSET_PASSWORD_ENV.to_owned()),
+            ..Default::default()
+        })
+        .build_curvy::<_, BjjPublicKey>(Arc::clone(&node), cfg());
+        match result {
+            Err(StrategyError::InvalidConfiguration(message)) => {
+                assert!(message.contains(UNSET_PASSWORD_ENV), "{message}")
+            }
+            other => panic!("expected a missing recovery password, got {:?}", other.err()),
         }
 
-        PixStrategy::new(PixStrategyConfig::default()).build_curvy::<_, BjjPublicKey>(node, BOB_KP.clone(), cfg())?;
+        PixStrategy::new(strategy_cfg()).build_curvy::<_, BjjPublicKey>(node, cfg())?;
         Ok(())
     }
 
@@ -2916,9 +5204,6 @@ mod tests {
     async fn test_build_with_recovery_path_opens_store() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("pix.redb");
-        // SAFETY: `BUILD_PASSWORD_ENV` is touched by this test alone, so no other test
-        // thread can observe or clobber it.
-        unsafe { std::env::set_var(BUILD_PASSWORD_ENV, "test_password") };
         let sim = BlokliTestStateBuilder::default()
             .with_generated_accounts(
                 &[&*ALICE, &*BOB, &*CHRIS],
@@ -2933,7 +5218,7 @@ mod tests {
             price_per_byte: HoprBalance::new_base(1),
             max_ssa_allocation: HoprBalance::new_base(100),
             pix_recovery_db_path: Some(db.clone()),
-            pix_recovery_password_env: Some(BUILD_PASSWORD_ENV.to_string()),
+            pix_recovery_password: Some("test_password".to_owned().into()),
             deposit_buffer_period: StdDuration::ZERO,
             withdrawal_buffer_period: StdDuration::ZERO,
             ..Default::default()
@@ -2944,8 +5229,6 @@ mod tests {
             Default::default(),
         )?;
         assert!(db.exists());
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(BUILD_PASSWORD_ENV) };
         Ok(())
     }
 
@@ -3164,8 +5447,10 @@ mod tests {
 
         let dst_id = pix_id(2);
         pool.pool_transfer(
-            &pix_id(1),
-            &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+            PoolTransferSource::Deposit {
+                id: &pix_id(1),
+                key: &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+            },
             &dst_id,
             *CHRIS,
             ByteDepositData::new(dst_id, DEPOSIT_MARKER_PAYLOAD),
@@ -3227,8 +5512,10 @@ mod tests {
         let dst_id = pix_id(2);
         let result = pool
             .pool_transfer(
-                &pix_id(1),
-                &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                PoolTransferSource::Deposit {
+                    id: &pix_id(1),
+                    key: &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                },
                 &dst_id,
                 *CHRIS,
                 ByteDepositData::new(dst_id, DEPOSIT_MARKER_PAYLOAD),
@@ -3309,8 +5596,10 @@ mod tests {
         let dst_id = pix_id(2);
         let transferred = pool
             .pool_transfer(
-                &id,
-                &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                PoolTransferSource::Deposit {
+                    id: &id,
+                    key: &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                },
                 &dst_id,
                 *CHRIS,
                 ByteDepositData::new(dst_id, [0xde, 0xad, 0xbe, 0xef]),
@@ -3416,8 +5705,10 @@ mod tests {
         let dst_id = pix_id(3);
         let transferred = pool
             .pool_transfer(
-                &id,
-                &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                PoolTransferSource::Deposit {
+                    id: &id,
+                    key: &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                },
                 &dst_id,
                 *CHRIS,
                 misfiled,
@@ -3487,8 +5778,10 @@ mod tests {
         let dst_id = pix_id(2);
         let result = pool
             .pool_transfer(
-                &pix_id(1),
-                &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                PoolTransferSource::Deposit {
+                    id: &pix_id(1),
+                    key: &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+                },
                 &dst_id,
                 *CHRIS,
                 ByteDepositData::new(dst_id, DEPOSIT_MARKER_PAYLOAD),
@@ -3887,9 +6180,8 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn test_build_fails_when_password_env_var_missing() -> anyhow::Result<()> {
+        // Never set by anything; the process environment is only ever read, never written.
         let ev = "HOPRD_TEST_ENV_THAT_DOES_NOT_EXIST_HOPEFULLY";
-        // SAFETY: single-threaded test, no concurrent access to this variable.
-        unsafe { std::env::remove_var(ev) };
         let sim = BlokliTestStateBuilder::default()
             .with_generated_accounts(
                 &[&*ALICE, &*BOB, &*CHRIS],
@@ -4241,6 +6533,50 @@ mod tests {
         Ok(())
     }
 
+    /// A deposit this pool already swept to the Safe still counts as received: the sweep can empty
+    /// the address within one poll interval of the deposit landing.
+    #[test_log::test(tokio::test)]
+    async fn test_notify_deposit_counts_a_deposit_already_swept() -> anyhow::Result<()> {
+        use hopr_api::chain::DepositPool;
+
+        let deposit = HoprBalance::new_base(40);
+        let rk = hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+        let ra = ChainKeypair::from_secret(&rk)?.public().to_address();
+        let sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                false,
+                XDaiBalance::new_base(2),
+                HoprBalance::new_base(1000),
+            )
+            .with_balances([(ra, deposit)])
+            .with_balances([(ra, XDaiBalance::new_base(1))])
+            .build_dynamic_client(MODULE_ADDRESS.into());
+        let mut connector = TestChainConnector::new(sim, *BOB, BOB_KP.clone(), MODULE_ADDRESS.into());
+        connector.connect().await?;
+        let client = connector.client();
+        let cc = Arc::new(connector);
+        let pool = NonAnonymousDepositPool::with_client(
+            Arc::new(ChainNode(Arc::clone(&cc))),
+            BOB_KP.clone(),
+            pool_cfg(StdDuration::from_secs(2), XDaiBalance::zero()),
+            client,
+        );
+
+        pool.withdraw_deposit(
+            &pix_id(1),
+            &crate::pix::pools::plain::EthDepositKey::from_secret(&rk)?,
+            *CHRIS,
+            None,
+        )
+        .await?;
+        assert_eq!(hopr_balance(&*cc, ra).await?, HoprBalance::zero());
+
+        let (_, _, received) = pool.notify_deposit(pix_id(1), ra, deposit)?.await?;
+        assert_eq!(received, deposit);
+        Ok(())
+    }
+
     /// The non-anonymous pool generates its marker payload, filed under the allocation asked about.
     ///
     /// Asserted through the round trip to `PixDepositData` rather than on `ByteDepositData`
@@ -4336,6 +6672,2160 @@ mod tests {
                 "every id must be released from the in-flight guard"
             );
         }
+        Ok(())
+    }
+
+    /// A pool that records what the funding policy asks of it and answers with a scripted
+    /// available balance. Everything else is unreachable from the policy.
+    struct FundingProbePool {
+        /// Before any `fund`; each recorded funding adds to it, as on a real pool.
+        available: HoprBalance,
+        funded: Arc<parking_lot::Mutex<Vec<HoprBalance>>>,
+        /// When set, `fund` waits on it before it records anything: a funding that is still on the
+        /// chain.
+        hold: Option<Arc<tokio::sync::Notify>>,
+        /// For each deposit, how many fundings had been recorded when it arrived.
+        deposits: Arc<parking_lot::Mutex<Vec<usize>>>,
+        /// When set, every deposit fails with what it builds.
+        deposit_failure: parking_lot::Mutex<Option<fn() -> StrategyError>>,
+        /// While set, `fund` fails without recording anything, as on a Safe short of the top-up.
+        refuse_funding: Arc<std::sync::atomic::AtomicBool>,
+        /// Every `fund` call, refused or not.
+        fund_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        /// What the pool answers to `accepts_funding`.
+        accepts_funding: bool,
+        /// When set, a refused `fund` fails as a Curvy pool whose Safe cannot cover the top-up.
+        safe_balance_low: bool,
+        /// When set, every deposit waits on it after it is recorded: a call still in flight.
+        hold_deposit: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hopr_api::chain::DepositPool<crate::pix::pools::plain::EthDepositKey> for FundingProbePool {
+        type Error = StrategyError;
+        type PoolDepositData = crate::pix::ByteDepositData;
+        type Receipt = ();
+
+        async fn generate_deposit_data(
+            &self,
+            _id: &PixAddressId,
+        ) -> std::result::Result<Self::PoolDepositData, StrategyError> {
+            unreachable!("the funding policy generates nothing")
+        }
+
+        fn accepts_funding(&self) -> bool {
+            self.accepts_funding
+        }
+
+        async fn fund(&self, amount: HoprBalance) -> std::result::Result<(), StrategyError> {
+            self.fund_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse_funding.load(std::sync::atomic::Ordering::SeqCst) {
+                #[cfg(feature = "strategy-pix-curvy")]
+                if self.safe_balance_low {
+                    return Err(StrategyError::other(
+                        crate::pix::pools::curvy::CurvyDepositPoolError::SafeBalanceTooLow {
+                            safe_balance: HoprBalance::zero(),
+                            requested: amount,
+                        },
+                    ));
+                }
+                return Err(StrategyError::CriteriaNotSatisfied);
+            }
+            if let Some(hold) = &self.hold {
+                // Held as a Curvy commitment is on a multi-thread runtime: blocking its task.
+                let handle = tokio::runtime::Handle::current();
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    tokio::task::block_in_place(|| handle.block_on(hold.notified()));
+                } else {
+                    hold.notified().await;
+                }
+            }
+            self.funded.lock().push(amount);
+            Ok(())
+        }
+
+        async fn available_balance(&self) -> std::result::Result<HoprBalance, StrategyError> {
+            let funded = self
+                .funded
+                .lock()
+                .iter()
+                .fold(HoprBalance::zero(), |sum, amount| sum + *amount);
+            Ok(self.available + funded)
+        }
+
+        async fn deposit_funds_to(
+            &self,
+            _id: &PixAddressId,
+            _dst: &Address,
+            _amount: HoprBalance,
+            _additional_data: Self::PoolDepositData,
+        ) -> std::result::Result<(), StrategyError> {
+            self.deposits.lock().push(self.funded.lock().len());
+            if let Some(hold) = &self.hold_deposit {
+                hold.notified().await;
+            }
+            let failure = *self.deposit_failure.lock();
+            failure.map_or(Ok(()), |failure| Err(failure()))
+        }
+
+        fn notify_deposit(
+            &self,
+            _id: PixAddressId,
+            _dst: Address,
+            _min_amount: HoprBalance,
+        ) -> std::result::Result<hopr_api::chain::DepositNotification<'static, Address, Self::Error>, StrategyError>
+        {
+            unreachable!("the funding policy watches nothing")
+        }
+
+        async fn withdraw_deposit(
+            &self,
+            _id: &PixAddressId,
+            _key: &crate::pix::pools::plain::EthDepositKey,
+            _dst: Address,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("the funding policy withdraws nothing")
+        }
+
+        async fn pool_transfer(
+            &self,
+            _src: hopr_api::chain::PoolTransferSource<'_, crate::pix::pools::plain::EthDepositKey>,
+            _dst_id: &PixAddressId,
+            _dst: Address,
+            _additional_dst_data: Self::PoolDepositData,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("the funding policy transfers nothing")
+        }
+    }
+
+    async fn funding_policy_run(
+        available: HoprBalance,
+        funding: Option<crate::pix::strategy::PixFundingPolicy>,
+    ) -> anyhow::Result<Vec<HoprBalance>> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available,
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let cfg = PixStrategyConfig {
+            funding,
+            ..Default::default()
+        };
+        let strategy = PixStrategyInner::new(pool, node, cfg, *BOB, None);
+        super::apply_funding_policy::<_, _>(
+            &strategy.pool,
+            strategy.cfg.funding.as_ref(),
+            &strategy.funding_gate,
+            &strategy.refill_owed,
+            None,
+        )
+        .await;
+        let calls = funded.lock().clone();
+        Ok(calls)
+    }
+
+    fn probe_pool(
+        hold: Option<Arc<tokio::sync::Notify>>,
+        hold_deposit: Option<Arc<tokio::sync::Notify>>,
+    ) -> Arc<FundingProbePool> {
+        Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Default::default(),
+            hold,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit,
+        })
+    }
+
+    /// An empty pool whose first top-up failed is topped up again before the retry, so the
+    /// deposit lands once the Safe can pay, with no new traffic to trigger a flush.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_requeued_deposit_is_funded_before_its_retry() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(1));
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        let pool = probe_pool(None, None);
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            ledger,
+            funding_cfg().funding,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(60),
+            stop,
+            super::PixDepositCancel::default(),
+            vec![((id, address, amount, data, spend), true)],
+        )
+        .await;
+
+        assert_eq!(*pool.funded.lock(), vec![HoprBalance::new_base(2)]);
+        assert_eq!(*pool.deposits.lock(), vec![1], "the retry comes after the top-up");
+        Ok(())
+    }
+
+    /// Shutdown, or a dropped strategy, while the first retry of a round is in flight: it finishes
+    /// and records its outcome, and the second never starts.
+    #[rstest::rstest]
+    #[case::shutdown(true)]
+    #[case::dropped(false)]
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn shutdown_during_a_retry_call_starts_no_further_deposit(#[case] shutdown: bool) -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&hold)));
+        let processed: moka::sync::Cache<PixAddressId, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let (failed, ids): (Vec<_>, Vec<_>) = [(0x42u8, 1u32), (0x43, 2)]
+            .into_iter()
+            .map(|(byte, n)| {
+                let id = pix_id(n);
+                let (_, address, amount, data) = buffered([byte; 20].into(), HoprBalance::new_base(1));
+                in_flight.insert(address, ());
+                let spend = ledger.lock().commit(amount, std::time::Instant::now());
+                (((id, address, amount, data, spend), true), id)
+            })
+            .unzip();
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            processed.clone(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(60),
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
+        if shutdown {
+            stop_tx.send_replace(true);
+        } else {
+            drop(stop_tx);
+        }
+        hold.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+
+        assert_eq!(pool.deposits.lock().len(), 1, "the second retry must not start");
+        assert!(
+            processed.contains_key(&ids[0]),
+            "the call in flight records its outcome"
+        );
+        assert!(!processed.contains_key(&ids[1]));
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "both destinations are freed");
+        Ok(())
+    }
+
+    /// One buffered deposit, its destination claimed and its spend reserved, as `on_pix_event` leaves it.
+    fn claimed_deposit(
+        ledger: &parking_lot::Mutex<SpendLedger>,
+        in_flight: &moka::sync::Cache<Address, ()>,
+    ) -> super::BufferedDeposit<Arc<FundingProbePool>, EthDepositKey> {
+        let (id, address, amount, data) = buffered([0x42u8; 20].into(), HoprBalance::new_base(1));
+        in_flight.insert(address, ());
+        let spend = ledger.lock().commit(amount, std::time::Instant::now());
+        (id, address, amount, data, spend)
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn a_closed_sessions_deposit_is_never_attempted() -> anyhow::Result<()> {
+        let ledger = parking_lot::Mutex::new(SpendLedger::default());
+        let pool = probe_pool(None, None);
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let deposit = claimed_deposit(&ledger, &in_flight);
+        let cancel = super::PixDepositCancel::default();
+        cancel.cancel_session(deposit.0.session_id());
+
+        let (failed, given_up) = flush_deposit_batch::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            &ledger,
+            &cancel,
+            vec![deposit],
+        )
+        .await;
+        assert!(failed.is_empty(), "a closed session's deposit is not requeued");
+        assert!(given_up.is_empty(), "it is released inside the flush");
+
+        assert!(pool.deposits.lock().is_empty(), "no pool call is made");
+        let spent = ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        assert_eq!(spent, HoprBalance::zero(), "its spend is handed back");
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "its destination is freed");
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_closed_sessions_requeued_deposit_is_not_retried() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let deposit = claimed_deposit(&ledger, &in_flight);
+        let cancel = super::PixDepositCancel::default();
+        cancel.cancel_session(deposit.0.session_id());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        timeout(
+            StdDuration::from_secs(60),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                Arc::clone(&pool),
+                moka::sync::Cache::builder().max_capacity(8).build(),
+                in_flight.clone(),
+                Arc::clone(&ledger),
+                None,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_secs(600),
+                stop,
+                cancel,
+                vec![(deposit, true)],
+            ),
+        )
+        .await
+        .context("the requeue kept a closed session's deposit")?;
+
+        assert!(pool.deposits.lock().is_empty(), "no retry is made");
+        let spent = ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        assert_eq!(spent, HoprBalance::zero());
+        Ok(())
+    }
+
+    /// A cancel during the backoff releases the deposit at once, not at the next retry.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_requeued_deposit_is_released_as_its_session_closes() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let deposit = claimed_deposit(&ledger, &in_flight);
+        let session = deposit.0.session_id();
+        let cancel = super::PixDepositCancel::default();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(600),
+            stop,
+            cancel.clone(),
+            vec![(deposit, true)],
+        ));
+        tokio::task::yield_now().await;
+        cancel.cancel_session(session);
+        timeout(StdDuration::from_secs(60), requeue).await??;
+
+        assert!(
+            started.elapsed() < super::DEPOSIT_REQUEUE_FIRST_BACKOFF,
+            "released at the cancel"
+        );
+        assert!(pool.deposits.lock().is_empty(), "no retry is made");
+        let spent = ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        assert_eq!(spent, HoprBalance::zero(), "its spend is handed back");
+        Ok(())
+    }
+
+    /// A batch for two Sessions, one of them closed, pays only the open one.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_requeued_batch_pays_only_its_open_session() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let closed = claimed_deposit(&ledger, &in_flight);
+        let open = {
+            let (id, address, amount, data) = buffered([0x43u8; 20].into(), HoprBalance::new_base(1));
+            in_flight.insert(address, ());
+            let spend = ledger.lock().commit(amount, std::time::Instant::now());
+            (id, address, amount, data, spend)
+        };
+        let cancel = super::PixDepositCancel::default();
+        cancel.cancel_session(closed.0.session_id());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        timeout(
+            StdDuration::from_secs(60),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                Arc::clone(&pool),
+                moka::sync::Cache::builder().max_capacity(8).build(),
+                in_flight.clone(),
+                Arc::clone(&ledger),
+                None,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_secs(600),
+                stop,
+                cancel,
+                vec![(closed, true), (open, true)],
+            ),
+        )
+        .await?;
+
+        assert_eq!(pool.deposits.lock().len(), 1, "only the open session's deposit is made");
+        let spent = ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        assert_eq!(
+            spent,
+            HoprBalance::new_base(1),
+            "only the closed session's spend is handed back"
+        );
+        Ok(())
+    }
+
+    /// A late event from a closed Session must not take budget a live Session's deposit needs.
+    #[test_log::test(tokio::test)]
+    async fn a_late_event_from_a_closed_session_reserves_nothing() -> anyhow::Result<()> {
+        let (first, second): (Address, Address) = ([0x42u8; 20].into(), [0x43u8; 20].into());
+        let (_cc, node, pool) = entry_side(&[first, second]).await?;
+        let mut cfg = spend_cfg(HoprBalance::new_base(30), StdDuration::from_secs(3600));
+        cfg.deposit_buffer_period = StdDuration::from_secs(60);
+        let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
+        let id = pix_id(1);
+        s.deposit_cancel.cancel_session(id.session_id());
+
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+            id,
+            address: first.into(),
+            quota: 30,
+            deposit_data: pool_deposit_data(id),
+        }))
+        .await?;
+        assert!(s.deposit_buffer.is_empty(), "nothing is buffered for a closed session");
+        assert_eq!(s.spent_in_window(), HoprBalance::zero());
+
+        s.on_pix_event(new_deposit(second, 30)).await?;
+        assert_eq!(s.deposit_buffer.len(), 1, "the live session's deposit is admitted");
+        Ok(())
+    }
+
+    /// A batch whose Sessions all closed is given up without moving Safe funds.
+    #[rstest::rstest]
+    #[case::awaited(false)]
+    #[case::detached(true)]
+    #[test_log::test(tokio::test)]
+    async fn a_closed_batch_is_not_funded(#[case] detached: bool) -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let pool = probe_pool(None, None);
+        let mut cfg = funding_cfg();
+        cfg.funding.as_mut().unwrap().fund_at_startup = false;
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.deposit_cancel.cancel_session(id.session_id());
+
+        if detached {
+            strategy.detach_flush_deposits();
+            timeout(StdDuration::from_secs(30), async {
+                while !strategy.spent_in_window().is_zero() {
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("the closed session's spend was never handed back")?;
+            // Lets a wrongly started refill reach the pool before the check.
+            tokio::time::sleep(StdDuration::from_millis(200)).await;
+        } else {
+            strategy.flush_deposits().await;
+        }
+
+        assert_eq!(
+            pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no Safe funding for a closed batch"
+        );
+        assert!(pool.deposits.lock().is_empty());
+        assert_eq!(strategy.spent_in_window(), HoprBalance::zero());
+        Ok(())
+    }
+
+    /// A closed Session's deposit queued behind the funding gate is released without waiting for it.
+    #[test_log::test(tokio::test)]
+    async fn a_closed_deposit_waiting_for_the_funding_gate_is_released() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let pool = probe_pool(None, None);
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, lazy_funding_cfg(), *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        let gate = Arc::clone(&strategy.funding_gate);
+        let held = gate.lock().await;
+
+        strategy.detach_flush_deposits();
+        strategy.deposit_cancel.cancel_session(id.session_id());
+        timeout(StdDuration::from_secs(30), async {
+            while !strategy.spent_in_window().is_zero() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the closed session's spend stayed reserved behind the gate")?;
+        drop(held);
+        // Lets a wrongly started funding or deposit reach the pool before the check.
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+
+        assert_eq!(pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(pool.deposits.lock().is_empty());
+        Ok(())
+    }
+
+    /// The batch can close while the balance is read; the top-up is decided after the read.
+    #[test_log::test(tokio::test)]
+    async fn a_top_up_is_skipped_when_its_batch_closed_during_the_balance_read() {
+        let pool = probe_pool(None, None);
+        let policy = lazy_funding_cfg().funding.unwrap();
+
+        super::fund_below_floor::<_, EthDepositKey>(&pool, &policy, &std::sync::atomic::AtomicBool::new(false), || {
+            false
+        })
+        .await;
+
+        assert_eq!(pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A deposit whose Session closes during the head top-up is released before the top-up ends.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_closed_during_the_top_up_is_released_before_it_ends() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&hold)), None);
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, lazy_funding_cfg(), *BOB, None);
+        let amount = HoprBalance::new_base(1);
+        let (closed, live) = (pix_id(1), pix_id(2));
+        for id in [closed, live] {
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        }
+
+        strategy.detach_flush_deposits();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the top-up never started")?;
+        strategy.deposit_cancel.cancel_session(closed.session_id());
+        timeout(StdDuration::from_secs(30), async {
+            while strategy.spent_in_window() != amount {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the closed session's spend stayed reserved through the top-up")?;
+        assert!(pool.funded.lock().is_empty(), "the top-up is still in flight");
+
+        hold.notify_one();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the live deposit never reached the pool")?;
+        assert_eq!(pool.deposits.lock().len(), 1, "only the live deposit is attempted");
+        Ok(())
+    }
+
+    /// A closed batch member is refunded before the pool call for the live ones, which can take minutes.
+    #[test_log::test(tokio::test)]
+    async fn a_closed_batch_member_is_released_before_the_live_deposit_call() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&hold)));
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, PixStrategyConfig::default(), *BOB, None);
+        let amount = HoprBalance::new_base(1);
+        let (closed, live) = (pix_id(1), pix_id(2));
+        for id in [closed, live] {
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        }
+        strategy.deposit_cancel.cancel_session(closed.session_id());
+
+        strategy.detach_flush_deposits();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the live deposit never reached the pool")?;
+
+        assert_eq!(
+            strategy.spent_in_window(),
+            amount,
+            "only the live deposit stays reserved"
+        );
+        hold.notify_one();
+        Ok(())
+    }
+
+    /// A batch whose Session closed during its fund-free deposit call starts no tail refill.
+    #[test_log::test(tokio::test)]
+    async fn a_batch_closed_during_its_deposit_call_is_not_refilled() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&release)));
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, lazy_funding_cfg(), *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.detach_flush_deposits();
+        timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the deposit never reached the pool")?;
+        let head_fundings = pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst);
+        pool.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        strategy.deposit_cancel.cancel_session(id.session_id());
+        release.notify_one();
+        timeout(StdDuration::from_secs(30), async {
+            while !strategy.spent_in_window().is_zero() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the closed session's spend was never handed back")?;
+
+        assert_eq!(
+            pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            head_fundings,
+            "no tail refill for a batch nothing paid and nothing retries"
+        );
+        Ok(())
+    }
+
+    /// A deposit whose window runs out while an earlier retry of its round is in flight is
+    /// abandoned, not retried.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_deposit_expiring_behind_a_retry_call_is_not_retried() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&hold)));
+        let window = StdDuration::from_secs(60);
+        let now = std::time::Instant::now();
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        // The second was buffered long enough ago that its window ends a second from now.
+        let failed = [(0x42u8, 1u32, now), (0x43, 2, now - window + StdDuration::from_secs(1))]
+            .into_iter()
+            .map(|(byte, n, at)| {
+                let id = pix_id(n);
+                let (_, address, amount, data) = buffered([byte; 20].into(), HoprBalance::new_base(1));
+                in_flight.insert(address, ());
+                let spend = ledger.lock().commit(amount, at);
+                ((id, address, amount, data, spend), true)
+            })
+            .collect();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            window,
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(
+            now.elapsed() < StdDuration::from_secs(1),
+            "the second deposit must still be live when the first call starts"
+        );
+        // Deadlines are wall-clock, so the hold has to outlast the second one for real.
+        std::thread::sleep(StdDuration::from_millis(1200));
+        hold.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+
+        assert_eq!(pool.deposits.lock().len(), 1, "the expired deposit must not be retried");
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "both destinations are freed");
+        Ok(())
+    }
+
+    /// Waking for one deposit's expiry does not pull the retry of the others ahead of their backoff.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn an_expiry_wake_does_not_retry_early() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let window = StdDuration::from_secs(60);
+        let now = std::time::Instant::now();
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        // The second one's window ends a second from now, well before the first retry is due.
+        let failed = [(0x42u8, 1u32, now), (0x43, 2, now - window + StdDuration::from_secs(1))]
+            .into_iter()
+            .map(|(byte, n, at)| {
+                let id = pix_id(n);
+                let (_, address, amount, data) = buffered([byte; 20].into(), HoprBalance::new_base(1));
+                in_flight.insert(address, ());
+                let spend = ledger.lock().commit(amount, at);
+                ((id, address, amount, data, spend), true)
+            })
+            .collect();
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            window,
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF - StdDuration::from_millis(100)).await;
+        assert!(pool.deposits.lock().is_empty(), "no retry before the first backoff");
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+        assert!(!pool.deposits.lock().is_empty(), "the retry runs on its own schedule");
+        Ok(())
+    }
+
+    /// Shutdown while a retry round is funding: the funding finishes, no deposit starts after it.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn shutdown_during_a_retry_round_starts_no_further_deposit() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&hold)), None);
+        let in_flight: moka::sync::Cache<Address, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let failed = [0x42u8, 0x43]
+            .into_iter()
+            .map(|byte| {
+                let (id, address, amount, data) = buffered([byte; 20].into(), HoprBalance::new_base(1));
+                in_flight.insert(address, ());
+                let spend = ledger.lock().commit(amount, std::time::Instant::now());
+                ((id, address, amount, data, spend), true)
+            })
+            .collect();
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            funding_cfg().funding,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(60),
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::sleep(StdDuration::from_secs(10)).await;
+        stop_tx.send_replace(true);
+        hold.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+
+        assert_eq!(pool.funded.lock().len(), 1, "a funding that began runs to its end");
+        assert!(pool.deposits.lock().is_empty(), "no deposit starts after shutdown");
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "both destinations are freed");
+        Ok(())
+    }
+
+    /// One requeued deposit per byte, each reserving 1 from `ledger` as of `at`.
+    fn requeued(
+        ledger: &parking_lot::Mutex<SpendLedger>,
+        in_flight: &moka::sync::Cache<Address, ()>,
+        bytes: &[u8],
+        at: std::time::Instant,
+    ) -> Vec<super::FailedDeposit<Arc<FundingProbePool>, EthDepositKey>> {
+        bytes
+            .iter()
+            .zip(1u32..)
+            .map(|(byte, n)| {
+                let id = pix_id(n);
+                let (_, address, amount, data) = buffered([*byte; 20].into(), HoprBalance::new_base(1));
+                in_flight.insert(address, ());
+                let spend = ledger.lock().commit(amount, at);
+                ((id, address, amount, data, spend), true)
+            })
+            .collect()
+    }
+
+    /// A retry that fails without moving funds is retried again, until it lands.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_fund_free_retry_failure_is_retried_until_it_lands() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        let processed: moka::sync::Cache<PixAddressId, ()> = moka::sync::Cache::builder().max_capacity(8).build();
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let failed = requeued(&ledger, &in_flight, &[0x42], std::time::Instant::now());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            processed.clone(),
+            in_flight,
+            ledger,
+            None,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(3600),
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
+        *pool.deposit_failure.lock() = None;
+        tokio::time::timeout(StdDuration::from_secs(600), requeue).await??;
+
+        assert_eq!(pool.deposits.lock().len(), 2);
+        processed.run_pending_tasks();
+        assert_eq!(processed.entry_count(), 1, "the second call lands");
+        Ok(())
+    }
+
+    /// A retry that may have paid is given up after that one call: a pool that does not reconcile
+    /// it could pay the allocation twice. Its spend stays reserved.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_retry_that_may_have_paid_is_not_retried_again() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        *pool.deposit_failure.lock() = Some(|| StrategyError::CriteriaNotSatisfied);
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let failed = requeued(&ledger, &in_flight, &[0x42], std::time::Instant::now());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        tokio::time::timeout(
+            StdDuration::from_secs(600),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                Arc::clone(&pool),
+                moka::sync::Cache::builder().max_capacity(8).build(),
+                in_flight.clone(),
+                Arc::clone(&ledger),
+                None,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_secs(3600),
+                stop,
+                super::PixDepositCancel::default(),
+                failed,
+            ),
+        )
+        .await?;
+
+        assert_eq!(pool.deposits.lock().len(), 1);
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "the destination is freed");
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(1)
+        );
+        Ok(())
+    }
+
+    /// A deposit whose window ran out while its retry waited for the funding gate pays for no
+    /// top-up: with Curvy that would be a shielding fee for a Session that cannot be paid.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_deposit_expiring_behind_the_funding_gate_funds_nothing() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let window = StdDuration::from_secs(60);
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let at = std::time::Instant::now() - window + StdDuration::from_secs(1);
+        let failed = requeued(&ledger, &in_flight, &[0x42], at);
+        let gate: Arc<futures::lock::Mutex<()>> = Default::default();
+        let held_elsewhere = gate.lock().await;
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            ledger,
+            funding_cfg().funding,
+            Arc::clone(&gate),
+            Default::default(),
+            window,
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF * 2).await;
+        // Deadlines are wall-clock, so the gate has to be held past this one for real.
+        std::thread::sleep(StdDuration::from_millis(1200));
+        drop(held_elsewhere);
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+
+        assert_eq!(pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(pool.deposits.lock().is_empty());
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "the destination is freed");
+        Ok(())
+    }
+
+    /// A deposit expiring while its retry waits for a gate held elsewhere frees its destination
+    /// and its spend at its deadline, not when the holder lets go.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_deposit_expiring_behind_a_held_gate_is_released_at_its_deadline() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        let window = StdDuration::from_secs(60);
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let at = std::time::Instant::now() - window + StdDuration::from_secs(1);
+        let failed = requeued(&ledger, &in_flight, &[0x42], at);
+        let gate: Arc<futures::lock::Mutex<()>> = Default::default();
+        let _held_elsewhere = gate.lock().await;
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            funding_cfg().funding,
+            Arc::clone(&gate),
+            Default::default(),
+            window,
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::sleep(super::DEPOSIT_REQUEUE_FIRST_BACKOFF * 2).await;
+        // Deadlines are wall-clock, so the deadline has to pass for real.
+        std::thread::sleep(StdDuration::from_millis(1200));
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+
+        assert!(pool.deposits.lock().is_empty());
+        in_flight.run_pending_tasks();
+        assert_eq!(in_flight.entry_count(), 0, "the destination is freed");
+        assert!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
+                .is_zero(),
+            "the spend is handed back"
+        );
+        Ok(())
+    }
+
+    /// A retry round that spent from the pool refills it before letting go of the gate, as a
+    /// flush does, so the next Session does not wait out the shield.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_retry_round_that_spent_refills_the_pool() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let pool = probe_pool(None, None);
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let failed = requeued(&ledger, &in_flight, &[0x42], std::time::Instant::now());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        tokio::time::timeout(
+            StdDuration::from_secs(600),
+            super::requeue_failed_deposits::<_, EthDepositKey>(
+                Arc::clone(&pool),
+                moka::sync::Cache::builder().max_capacity(8).build(),
+                in_flight,
+                ledger,
+                funding_cfg().funding,
+                Default::default(),
+                Default::default(),
+                StdDuration::from_secs(3600),
+                stop,
+                super::PixDepositCancel::default(),
+                failed,
+            ),
+        )
+        .await?;
+
+        assert_eq!(pool.deposits.lock().len(), 1);
+        assert_eq!(
+            pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one top-up before the retry, one after it spent"
+        );
+        Ok(())
+    }
+
+    /// A retry the pool refuses for good frees its destination and spend before the next call of
+    /// the round, so a corrected event for that destination is not turned away meanwhile.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_refused_retry_is_released_before_the_next_call() -> anyhow::Result<()> {
+        let ledger = Arc::new(parking_lot::Mutex::new(SpendLedger::default()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(None, Some(Arc::clone(&hold)));
+        *pool.deposit_failure.lock() =
+            Some(|| StrategyError::GeneralError(hopr_api::types::primitive::prelude::GeneralError::InvalidInput));
+        let in_flight = moka::sync::Cache::builder().max_capacity(8).build();
+        let failed = requeued(&ledger, &in_flight, &[0x42, 0x43], std::time::Instant::now());
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+
+        let requeue = tokio::spawn(super::requeue_failed_deposits::<_, EthDepositKey>(
+            Arc::clone(&pool),
+            moka::sync::Cache::builder().max_capacity(8).build(),
+            in_flight.clone(),
+            Arc::clone(&ledger),
+            None,
+            Default::default(),
+            Default::default(),
+            StdDuration::from_secs(3600),
+            stop,
+            super::PixDepositCancel::default(),
+            failed,
+        ));
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first retry never reached the pool");
+        hold.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(30), async {
+            while pool.deposits.lock().len() < 2 {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second retry never reached the pool");
+
+        in_flight.run_pending_tasks();
+        assert!(!in_flight.contains_key(&Address::from([0x42u8; 20])));
+        assert!(in_flight.contains_key(&Address::from([0x43u8; 20])));
+        assert_eq!(
+            ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now()),
+            HoprBalance::new_base(1),
+            "only the call still in flight keeps its spend"
+        );
+
+        hold.notify_one();
+        tokio::time::timeout(StdDuration::from_secs(30), requeue).await??;
+        Ok(())
+    }
+
+    /// A strategy that never starts consuming events funds nothing: the startup top-up is
+    /// spawned only once the event subscription succeeded, so a failed `run` leaves the Safe
+    /// untouched.
+    #[test_log::test(tokio::test)]
+    async fn a_failed_subscription_funds_nothing() -> anyhow::Result<()> {
+        struct NoEvents;
+
+        impl ActionableEventSource for NoEvents {
+            fn subscribe_to_actionable_events(
+                &self,
+                _: Option<&[ActionableEventDiscriminant]>,
+            ) -> std::result::Result<futures::stream::BoxStream<'static, ActionableEvent>, String> {
+                Err("no event stream".to_owned())
+            }
+        }
+
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let cfg = PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(50),
+                top_up: HoprBalance::new_base(200),
+                fund_at_startup: true,
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(NoEvents), cfg, *BOB, None);
+        assert!(
+            crate::strategy::Strategy::run(&mut strategy).await.is_err(),
+            "no subscription, no strategy"
+        );
+
+        // Room for a task spawned before the subscription to have run, had there been one.
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+        assert!(
+            funded.lock().is_empty(),
+            "nothing was funded for a strategy that never ran"
+        );
+        Ok(())
+    }
+
+    /// The threshold must be below one top-up, or every flush could shield again.
+    #[test]
+    fn a_funding_policy_with_a_floor_not_below_its_top_up_is_invalid() {
+        let policy = |min: u64, top: u64| crate::pix::strategy::PixFundingPolicy {
+            min_available: HoprBalance::new_base(min),
+            top_up: HoprBalance::new_base(top),
+            fund_at_startup: false,
+        };
+        assert!(validator::Validate::validate(&policy(250, 100)).is_err());
+        assert!(validator::Validate::validate(&policy(101, 100)).is_err());
+        assert!(validator::Validate::validate(&policy(100, 100)).is_err());
+        assert!(validator::Validate::validate(&policy(99, 100)).is_ok());
+        assert!(validator::Validate::validate(&policy(50, 100)).is_ok());
+        // Reached through the strategy config's nested validation too.
+        let cfg = PixStrategyConfig {
+            funding: Some(policy(250, 100)),
+            ..Default::default()
+        };
+        assert!(validator::Validate::validate(&cfg).is_err());
+    }
+
+    /// Shutdown allocates what the pool already holds and starts no shield: the deposit is
+    /// flushed, the funding policy is not applied.
+    #[test_log::test(tokio::test)]
+    async fn shutdown_flushes_without_funding() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let deposits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Arc::clone(&deposits),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let cfg = PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(1),
+                top_up: HoprBalance::new_base(2),
+                fund_at_startup: true,
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(pool, node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.shut_down().await;
+
+        assert!(funded.lock().is_empty(), "nothing is funded on the way out");
+        assert_eq!(
+            *deposits.lock(),
+            vec![0],
+            "the deposit was flushed against what was there"
+        );
+        assert!(*strategy.funding_stop.borrow(), "and nothing funds after it");
+        Ok(())
+    }
+
+    /// A buffered deposit that cannot be made at shutdown is lost with the memory-only buffer,
+    /// whatever the reason, and counted; shutdown still completes.
+    #[test_log::test(tokio::test)]
+    async fn buffered_deposits_that_fail_at_shutdown_are_counted() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let deposits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Arc::clone(&deposits),
+            deposit_failure: parking_lot::Mutex::new(Some(|| StrategyError::CriteriaNotSatisfied)),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
+        let amount = HoprBalance::new_base(1);
+        for n in [1, 2] {
+            let id = pix_id(n);
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        }
+        assert_eq!(
+            strategy.flush_buffered_deposits().await,
+            2,
+            "both are counted as not made"
+        );
+
+        let id = pix_id(3);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.shut_down().await;
+
+        assert!(strategy.deposit_buffer.is_empty(), "shutdown flushed the buffer");
+        assert!(funded.lock().is_empty(), "and funded nothing");
+        Ok(())
+    }
+
+    /// With requeueing off, a fund-free failure frees its destination and spend before the tail
+    /// refill, which can take minutes, not after it.
+    #[test_log::test(tokio::test)]
+    async fn a_failure_with_requeueing_off_is_released_before_the_tail_refill() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let refill = Arc::new(tokio::sync::Notify::new());
+        let deposit = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&refill)), Some(Arc::clone(&deposit)));
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        // The head funding is refused, so only the tail refill reaches `fund` and waits on `refill`.
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cfg = PixStrategyConfig {
+            deposit_requeue_window: StdDuration::ZERO,
+            ..funding_cfg()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        strategy.in_flight_destinations.insert(*BOB, ());
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.detach_flush_deposits();
+        settle(|| !pool.deposits.lock().is_empty()).await;
+        pool.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        deposit.notify_one();
+        settle(|| pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 2).await;
+
+        strategy.in_flight_destinations.run_pending_tasks();
+        assert!(
+            !strategy.in_flight_destinations.contains_key(&*BOB),
+            "the destination is freed while the refill is on the chain"
+        );
+        assert!(
+            strategy
+                .spend_ledger
+                .lock()
+                .spent(StdDuration::from_secs(3600), std::time::Instant::now())
+                .is_zero(),
+            "and so is the spend"
+        );
+        refill.notify_one();
+        Ok(())
+    }
+
+    /// A fund-free failure whose window runs out while the tail refill is still on the chain is
+    /// released then, not when the refill returns, even while the refill blocks its thread.
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn a_failure_expiring_during_the_tail_refill_is_released_on_time() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let refill = Arc::new(tokio::sync::Notify::new());
+        let deposit = Arc::new(tokio::sync::Notify::new());
+        let pool = probe_pool(Some(Arc::clone(&refill)), Some(Arc::clone(&deposit)));
+        *pool.deposit_failure.lock() = Some(|| {
+            StrategyError::other(crate::pix::pools::plain::PlainDepositError::Unaffordable { after_attempt: false })
+        });
+        pool.refuse_funding.store(true, std::sync::atomic::Ordering::SeqCst);
+        let window = StdDuration::from_secs(1);
+        let cfg = PixStrategyConfig {
+            deposit_requeue_window: window,
+            ..funding_cfg()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        strategy.in_flight_destinations.insert(*BOB, ());
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.detach_flush_deposits();
+        settle(|| !pool.deposits.lock().is_empty()).await;
+        pool.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        deposit.notify_one();
+        settle(|| pool.fund_attempts.load(std::sync::atomic::Ordering::SeqCst) == 2).await;
+        tokio::time::sleep(window + StdDuration::from_millis(300)).await;
+
+        strategy.in_flight_destinations.run_pending_tasks();
+        let destination_held = strategy.in_flight_destinations.contains_key(&*BOB);
+        let spend = strategy
+            .spend_ledger
+            .lock()
+            .spent(StdDuration::from_secs(3600), std::time::Instant::now());
+        // Released before asserting: a refill still blocking its thread would hang the runtime's shutdown.
+        refill.notify_one();
+        assert!(
+            !destination_held,
+            "the destination is freed once the window runs out, with the refill still on the chain"
+        );
+        assert!(spend.is_zero(), "and so is the spend");
+        Ok(())
+    }
+
+    /// A pool that says its funding is the Safe cannot take a funding policy: `build_with_pool`
+    /// refuses it up front, naming the stanza, and accepts the same policy for a pool that can.
+    #[test_log::test(tokio::test)]
+    async fn build_with_pool_refuses_a_funding_policy_only_for_a_pool_that_cannot_be_funded() -> anyhow::Result<()> {
+        for accepts_funding in [false, true] {
+            let (_cc, node, _pool) = entry_side(&[]).await?;
+            let pool = Arc::new(FundingProbePool {
+                available: HoprBalance::zero(),
+                funded: Default::default(),
+                hold: None,
+                deposits: Default::default(),
+                deposit_failure: Default::default(),
+                refuse_funding: Default::default(),
+                fund_attempts: Default::default(),
+                accepts_funding,
+                safe_balance_low: false,
+                hold_deposit: None,
+            });
+
+            let result = PixStrategy::new(funding_cfg())
+                .build_with_pool::<_, _, crate::pix::pools::plain::PoolKeypair>(pool, node, *BOB)
+                .map(|_| ());
+
+            match (accepts_funding, result) {
+                (true, Ok(())) => {}
+                (false, Err(StrategyError::InvalidConfiguration(message))) => {
+                    assert!(message.contains("`funding`"), "{message}");
+                    assert!(message.contains("does not take funding"), "{message}");
+                }
+                (accepts, result) => panic!("accepts_funding {accepts} gave {result:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// A strategy that ran and stopped funds again when it runs again.
+    #[test_log::test(tokio::test)]
+    async fn a_second_run_funds_again() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let cfg = PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(1),
+                top_up: HoprBalance::new_base(2),
+                fund_at_startup: true,
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), cfg, *BOB, None);
+
+        crate::strategy::Strategy::run(&mut strategy).await?;
+        // The first run's startup funding is detached: let it finish before clearing.
+        settle(|| !funded.lock().is_empty()).await;
+        funded.lock().clear();
+        crate::strategy::Strategy::run(&mut strategy).await?;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            funded.lock().len(),
+            1,
+            "the second run's startup funding was not stopped"
+        );
+        Ok(())
+    }
+
+    /// An event source whose stream gives the loop one turn, then closes.
+    struct ClosingEvents;
+
+    impl ActionableEventSource for ClosingEvents {
+        fn subscribe_to_actionable_events(
+            &self,
+            _: Option<&[ActionableEventDiscriminant]>,
+        ) -> std::result::Result<futures::stream::BoxStream<'static, ActionableEvent>, String> {
+            // One yield first, so that the startup funding gets to run as far as it can.
+            Ok(futures::stream::once(tokio::task::yield_now())
+                .filter_map(|()| futures::future::ready(None::<ActionableEvent>))
+                .boxed())
+        }
+    }
+
+    /// A policy that also funds at startup, so the tests that assert on the startup application
+    /// exercise it. [`lazy_funding_cfg`] is the default shape.
+    fn funding_cfg() -> PixStrategyConfig {
+        PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(1),
+                top_up: HoprBalance::new_base(2),
+                fund_at_startup: true,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The default policy: funding only at the head of a deposit flush.
+    fn lazy_funding_cfg() -> PixStrategyConfig {
+        PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(1),
+                top_up: HoprBalance::new_base(2),
+                fund_at_startup: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Lets spawned tasks run until `done` or a second has passed.
+    async fn settle(done: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    }
+
+    /// An event source whose stream never yields and never closes: the loop runs on its timers alone.
+    struct SilentEvents;
+
+    impl ActionableEventSource for SilentEvents {
+        fn subscribe_to_actionable_events(
+            &self,
+            _: Option<&[ActionableEventDiscriminant]>,
+        ) -> std::result::Result<futures::stream::BoxStream<'static, ActionableEvent>, String> {
+            Ok(futures::stream::pending().boxed())
+        }
+    }
+
+    struct RefillProbe {
+        refuse_funding: Arc<std::sync::atomic::AtomicBool>,
+        fund_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        funded: Arc<parking_lot::Mutex<Vec<HoprBalance>>>,
+        run: tokio::task::JoinHandle<()>,
+    }
+
+    impl RefillProbe {
+        fn attempts(&self) -> usize {
+            self.fund_attempts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Runs the strategy's loop with no events over an empty pool that refuses funding while `refused`.
+    fn run_refill_probe(cfg: PixStrategyConfig, refused: bool) -> RefillProbe {
+        let refuse_funding = Arc::new(std::sync::atomic::AtomicBool::new(refused));
+        let fund_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Arc::clone(&refuse_funding),
+            fund_attempts: Arc::clone(&fund_attempts),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(SilentEvents), cfg, *BOB, None);
+        let run = tokio::spawn(async move {
+            let _ = crate::strategy::Strategy::run(&mut strategy).await;
+        });
+        RefillProbe {
+            refuse_funding,
+            fund_attempts,
+            funded,
+            run,
+        }
+    }
+
+    /// Once a short Safe can pay, a refused refill succeeds within one period, with no deposit.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_refused_refill_is_retried_without_a_deposit() -> anyhow::Result<()> {
+        let probe = run_refill_probe(funding_cfg(), true);
+        settle(|| probe.attempts() == 1).await;
+        assert!(probe.funded.lock().is_empty(), "the startup refill was refused");
+
+        probe.refuse_funding.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(super::REFILL_RETRY_PERIOD).await;
+        settle(|| !probe.funded.lock().is_empty()).await;
+
+        assert_eq!(*probe.funded.lock(), vec![HoprBalance::new_base(2)], "one top-up");
+        assert_eq!(probe.attempts(), 2, "the startup attempt and one retry");
+
+        tokio::time::sleep(3 * super::REFILL_RETRY_PERIOD).await;
+        assert_eq!(probe.attempts(), 2, "nothing is retried once the refill succeeded");
+        probe.run.abort();
+        Ok(())
+    }
+
+    /// A Safe too low to cover the top-up is not a failed funding: the refill stays owed, nothing
+    /// is recorded and the timer retries it.
+    #[cfg(feature = "strategy-pix-curvy")]
+    #[test_log::test(tokio::test)]
+    async fn a_safe_too_low_for_the_refill_keeps_it_owed() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pool = FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            fund_attempts: Arc::clone(&attempts),
+            accepts_funding: true,
+            safe_balance_low: true,
+            hold_deposit: None,
+        };
+        let policy = funding_cfg().funding.expect("funding policy");
+        let owed = std::sync::atomic::AtomicBool::new(false);
+
+        super::fund_below_floor::<_, _>(&pool, &policy, &owed, || true).await;
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(owed.load(std::sync::atomic::Ordering::SeqCst), "the refill stays owed");
+        assert!(funded.lock().is_empty(), "nothing was funded");
+        Ok(())
+    }
+
+    /// While the Safe stays short, every period tries once more.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_refill_refused_for_good_is_retried_every_period() -> anyhow::Result<()> {
+        let probe = run_refill_probe(funding_cfg(), true);
+        settle(|| probe.attempts() == 1).await;
+
+        tokio::time::sleep(3 * super::REFILL_RETRY_PERIOD).await;
+        settle(|| probe.attempts() == 4).await;
+
+        assert_eq!(probe.attempts(), 4, "the startup attempt and one per period");
+        assert!(probe.funded.lock().is_empty());
+        probe.run.abort();
+        Ok(())
+    }
+
+    /// A lazy policy on a node that never sees a deposit never touches the Safe, timer or not.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn an_idle_lazy_node_is_never_retried() -> anyhow::Result<()> {
+        let probe = run_refill_probe(lazy_funding_cfg(), false);
+
+        tokio::time::sleep(3 * super::REFILL_RETRY_PERIOD).await;
+        settle(|| false).await;
+
+        assert_eq!(probe.attempts(), 0, "nothing failed, so nothing is retried");
+        probe.run.abort();
+        Ok(())
+    }
+
+    /// The awaited flush — what a caller driving the strategy without its loop gets — funds ahead
+    /// of its batch like a detached one. Only the flush at shutdown does not.
+    #[test_log::test(tokio::test)]
+    async fn an_awaited_flush_funds_ahead_of_its_batch() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let deposits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Arc::clone(&deposits),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+        strategy.flush_deposits().await;
+        strategy.flush_deposits().await;
+
+        assert_eq!(
+            *funded.lock(),
+            vec![HoprBalance::new_base(2)],
+            "funded once, for the one batch"
+        );
+        assert_eq!(*deposits.lock(), vec![1]);
+        Ok(())
+    }
+
+    /// The default policy is lazy: a strategy that starts and sees no deposit leaves the Safe
+    /// untouched, and the funding happens at the flush of the first deposit instead.
+    #[test_log::test(tokio::test)]
+    async fn a_lazy_policy_funds_nothing_at_startup_and_funds_at_the_first_flush() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let deposits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Arc::clone(&deposits),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), lazy_funding_cfg(), *BOB, None);
+
+        crate::strategy::Strategy::run(&mut strategy).await?;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            funded.lock().is_empty(),
+            "an idle node must not debit its Safe, whatever the funding policy"
+        );
+
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.flush_deposits().await;
+
+        assert_eq!(
+            *funded.lock(),
+            vec![HoprBalance::new_base(2)],
+            "the first deposit's flush funds the pool"
+        );
+        assert_eq!(
+            *deposits.lock(),
+            vec![1],
+            "the deposit was made from the funding the same flush put there"
+        );
+        Ok(())
+    }
+
+    /// The two modes differ only in *when* the policy is first applied: with `fund_at_startup` the
+    /// pool is funded by the time `run` returns, without it not until a deposit's flush.
+    #[test_log::test(tokio::test)]
+    async fn a_startup_funding_is_opt_in_and_the_default_policy_leaves_the_safe_alone() -> anyhow::Result<()> {
+        for fund_at_startup in [false, true] {
+            let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let pool = Arc::new(FundingProbePool {
+                available: HoprBalance::zero(),
+                funded: Arc::clone(&funded),
+                hold: None,
+                deposits: Default::default(),
+                deposit_failure: Default::default(),
+                refuse_funding: Default::default(),
+                fund_attempts: Default::default(),
+                accepts_funding: true,
+                safe_balance_low: false,
+                hold_deposit: None,
+            });
+            let cfg = PixStrategyConfig {
+                funding: Some(crate::pix::strategy::PixFundingPolicy {
+                    min_available: HoprBalance::new_base(1),
+                    top_up: HoprBalance::new_base(2),
+                    fund_at_startup,
+                }),
+                ..Default::default()
+            };
+            let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), cfg, *BOB, None);
+
+            crate::strategy::Strategy::run(&mut strategy).await?;
+            // The eager grant is detached: let it finish before asserting.
+            settle(|| !funded.lock().is_empty()).await;
+
+            assert_eq!(
+                funded.lock().len(),
+                usize::from(fund_at_startup),
+                "fund_at_startup {fund_at_startup}: the startup application must follow the flag"
+            );
+        }
+        Ok(())
+    }
+
+    /// `fund_at_startup` is optional in the configuration and defaults to the lazy behaviour, so a
+    /// written policy funds at a flush unless it spells the flag out.
+    #[test]
+    fn a_funding_policy_defaults_to_lazy_and_can_ask_to_fund_at_startup() -> anyhow::Result<()> {
+        let lazy: crate::pix::strategy::PixFundingPolicy =
+            serde_json::from_str(r#"{"min_available":"50 wxHOPR","top_up":"100 wxHOPR"}"#)?;
+        assert!(!lazy.fund_at_startup, "the default is lazy");
+
+        let eager: crate::pix::strategy::PixFundingPolicy =
+            serde_json::from_str(r#"{"min_available":"50 wxHOPR","top_up":"100 wxHOPR","fund_at_startup":true}"#)?;
+        assert!(eager.fund_at_startup);
+        Ok(())
+    }
+
+    /// A startup funding still waiting for the gate when the stream closes never starts, and `run`
+    /// does not wait for it.
+    #[test_log::test(tokio::test)]
+    async fn a_startup_funding_queued_at_shutdown_never_starts() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), funding_cfg(), *BOB, None);
+        let gate = Arc::clone(&strategy.funding_gate);
+        let held = gate.lock().await;
+
+        tokio::time::timeout(StdDuration::from_secs(5), crate::strategy::Strategy::run(&mut strategy)).await??;
+        drop(held);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(funded.lock().is_empty(), "the queued funding never started");
+        Ok(())
+    }
+
+    /// A startup funding already inside `fund` when the stream closes is not cancelled: `run`
+    /// returns without waiting for it, and it completes in the background once released.
+    #[test_log::test(tokio::test)]
+    async fn a_startup_funding_in_flight_at_shutdown_finishes_in_the_background() -> anyhow::Result<()> {
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: Some(Arc::clone(&hold)),
+            deposits: Default::default(),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, Arc::new(ClosingEvents), funding_cfg(), *BOB, None);
+
+        tokio::time::timeout(StdDuration::from_secs(5), crate::strategy::Strategy::run(&mut strategy)).await??;
+        assert!(funded.lock().is_empty(), "still on the chain when `run` returned");
+
+        for _ in 0..100 {
+            hold.notify_one();
+            if !funded.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert_eq!(*funded.lock(), vec![HoprBalance::new_base(2)], "it ran to its end");
+        Ok(())
+    }
+
+    /// A detached flush whose funding is still queued on the gate when the stream closes is funded
+    /// before its batch: the batch depends on it.
+    #[test_log::test(tokio::test)]
+    async fn a_queued_flush_funding_still_runs_before_its_batch() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let funded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let deposits = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let pool = Arc::new(FundingProbePool {
+            available: HoprBalance::zero(),
+            funded: Arc::clone(&funded),
+            hold: None,
+            deposits: Arc::clone(&deposits),
+            deposit_failure: Default::default(),
+            refuse_funding: Default::default(),
+            fund_attempts: Default::default(),
+            accepts_funding: true,
+            safe_balance_low: false,
+            hold_deposit: None,
+        });
+        let mut strategy = PixStrategyInner::new(pool, node, funding_cfg(), *BOB, None);
+        let gate = Arc::clone(&strategy.funding_gate);
+        let held = gate.lock().await;
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(1);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.detach_flush_deposits();
+
+        // The buffer is the flush's now, so shutdown has nothing to wait for.
+        strategy.shut_down().await;
+        assert!(funded.lock().is_empty());
+        drop(held);
+        settle(|| !deposits.lock().is_empty()).await;
+
+        assert_eq!(*funded.lock(), vec![HoprBalance::new_base(2)], "funded once");
+        assert_eq!(*deposits.lock(), vec![1], "the batch came after its funding");
+        Ok(())
+    }
+
+    /// A pool whose balance falls only once a deposit is made, as the Curvy pool's does: a deposit
+    /// waits for a permit — its proof being made — with its funds still counted, and is refused
+    /// when the balance cannot pay for it by then.
+    struct ProvingPool {
+        balance: parking_lot::Mutex<HoprBalance>,
+        funded: parking_lot::Mutex<Vec<HoprBalance>>,
+        proving: tokio::sync::Semaphore,
+        /// Deposits that have started their proof.
+        started: std::sync::atomic::AtomicUsize,
+        /// Whether each deposit was made, in the order they finished.
+        made: parking_lot::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hopr_api::chain::DepositPool<crate::pix::pools::plain::EthDepositKey> for ProvingPool {
+        type Error = StrategyError;
+        type PoolDepositData = crate::pix::ByteDepositData;
+        type Receipt = ();
+
+        async fn generate_deposit_data(
+            &self,
+            _id: &PixAddressId,
+        ) -> std::result::Result<Self::PoolDepositData, StrategyError> {
+            unreachable!("the flush generates nothing")
+        }
+
+        async fn fund(&self, amount: HoprBalance) -> std::result::Result<(), StrategyError> {
+            self.funded.lock().push(amount);
+            *self.balance.lock() += amount;
+            Ok(())
+        }
+
+        async fn available_balance(&self) -> std::result::Result<HoprBalance, StrategyError> {
+            Ok(*self.balance.lock())
+        }
+
+        async fn deposit_funds_to(
+            &self,
+            _id: &PixAddressId,
+            _dst: &Address,
+            amount: HoprBalance,
+            _additional_data: Self::PoolDepositData,
+        ) -> std::result::Result<(), StrategyError> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.proving.acquire().await.expect("never closed").forget();
+            let made = {
+                let mut balance = self.balance.lock();
+                let made = *balance >= amount;
+                if made {
+                    *balance -= amount;
+                }
+                made
+            };
+            self.made.lock().push(made);
+            if made {
+                Ok(())
+            } else {
+                Err(StrategyError::other(anyhow::anyhow!(
+                    "the pool cannot pay for {amount}"
+                )))
+            }
+        }
+
+        fn notify_deposit(
+            &self,
+            _id: PixAddressId,
+            _dst: Address,
+            _min_amount: HoprBalance,
+        ) -> std::result::Result<hopr_api::chain::DepositNotification<'static, Address, Self::Error>, StrategyError>
+        {
+            unreachable!("the flush watches nothing")
+        }
+
+        async fn withdraw_deposit(
+            &self,
+            _id: &PixAddressId,
+            _key: &crate::pix::pools::plain::EthDepositKey,
+            _dst: Address,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("the flush withdraws nothing")
+        }
+
+        async fn pool_transfer(
+            &self,
+            _src: hopr_api::chain::PoolTransferSource<'_, crate::pix::pools::plain::EthDepositKey>,
+            _dst_id: &PixAddressId,
+            _dst: Address,
+            _additional_dst_data: Self::PoolDepositData,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("the flush transfers nothing")
+        }
+    }
+
+    /// Two flushes at once each decide on the balance the other leaves. With 60 available, a floor
+    /// of 50 and two deposits of 40, the first needs no top-up at its head and refills at its tail,
+    /// since it leaves 20; a second flush reading the balance while the first is still proving would
+    /// see 60 too, skip the top-up, and fail.
+    #[test_log::test(tokio::test)]
+    async fn concurrent_flushes_each_fund_for_what_the_one_before_left() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let pool = Arc::new(ProvingPool {
+            balance: parking_lot::Mutex::new(HoprBalance::new_base(60)),
+            funded: Default::default(),
+            proving: tokio::sync::Semaphore::new(0),
+            started: Default::default(),
+            made: Default::default(),
+        });
+        let cfg = PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(50),
+                top_up: HoprBalance::new_base(100),
+                fund_at_startup: false,
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, cfg, *BOB, None);
+        let amount = HoprBalance::new_base(40);
+        for id in [pix_id(1), pix_id(2)] {
+            let spend = strategy.commit_spend(amount);
+            strategy
+                .deposit_buffer
+                .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+            strategy.detach_flush_deposits();
+        }
+
+        // The first is proving; the second has had every chance to read the balance meanwhile.
+        settle(|| pool.started.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+        pool.proving.add_permits(2);
+        settle(|| pool.made.lock().len() == 2).await;
+
+        assert_eq!(*pool.made.lock(), vec![true, true], "both deposits were made");
+        assert_eq!(
+            *pool.funded.lock(),
+            vec![HoprBalance::new_base(100)],
+            "topped up once, on the 20 the first left"
+        );
+        Ok(())
+    }
+
+    fn proving_pool(balance: u64, permits: usize) -> Arc<ProvingPool> {
+        Arc::new(ProvingPool {
+            balance: parking_lot::Mutex::new(HoprBalance::new_base(balance)),
+            funded: Default::default(),
+            proving: tokio::sync::Semaphore::new(permits),
+            started: Default::default(),
+            made: Default::default(),
+        })
+    }
+
+    fn floor_50_top_up_100() -> PixStrategyConfig {
+        PixStrategyConfig {
+            funding: Some(crate::pix::strategy::PixFundingPolicy {
+                min_available: HoprBalance::new_base(50),
+                top_up: HoprBalance::new_base(100),
+                fund_at_startup: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A batch refills the pool at its tail only when it spent it below the floor.
+    #[test_log::test(tokio::test)]
+    async fn a_flush_refills_at_its_tail_only_below_the_floor() -> anyhow::Result<()> {
+        for detached in [false, true] {
+            for (balance, expected) in [(60, vec![HoprBalance::new_base(100)]), (90, vec![])] {
+                let (_cc, node, _pool) = entry_side(&[]).await?;
+                let pool = proving_pool(balance, 1);
+                let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, floor_50_top_up_100(), *BOB, None);
+                let id = pix_id(1);
+                let amount = HoprBalance::new_base(40);
+                let spend = strategy.commit_spend(amount);
+                strategy
+                    .deposit_buffer
+                    .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+
+                if detached {
+                    strategy.detach_flush_deposits();
+                    settle(|| !pool.made.lock().is_empty()).await;
+                    // The flush holds the gate through its tail refill.
+                    tokio::time::timeout(StdDuration::from_secs(5), strategy.funding_gate.lock()).await?;
+                } else {
+                    strategy.flush_deposits().await;
+                }
+
+                assert_eq!(*pool.made.lock(), vec![true]);
+                assert_eq!(
+                    *pool.funded.lock(),
+                    expected,
+                    "detached {detached}: {balance} less 40 against a floor of 50"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A stopping node makes its in-flight batch but starts no refill shield after it.
+    #[test_log::test(tokio::test)]
+    async fn a_flush_finishing_after_shutdown_does_not_refill() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let pool = proving_pool(60, 0);
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, floor_50_top_up_100(), *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(40);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.detach_flush_deposits();
+        settle(|| pool.started.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+
+        strategy.shut_down().await;
+        pool.proving.add_permits(1);
+        settle(|| !pool.made.lock().is_empty()).await;
+        tokio::time::timeout(StdDuration::from_secs(5), strategy.funding_gate.lock()).await?;
+
+        assert_eq!(*pool.made.lock(), vec![true], "the batch was made");
+        assert!(pool.funded.lock().is_empty(), "and nothing refilled after it");
+        Ok(())
+    }
+
+    /// A dropped strategy, like an ended run, starts no refill shield after its in-flight batch.
+    #[test_log::test(tokio::test)]
+    async fn a_flush_finishing_after_the_strategy_is_dropped_does_not_refill() -> anyhow::Result<()> {
+        let (_cc, node, _pool) = entry_side(&[]).await?;
+        let pool = proving_pool(60, 0);
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), node, floor_50_top_up_100(), *BOB, None);
+        let id = pix_id(1);
+        let amount = HoprBalance::new_base(40);
+        let spend = strategy.commit_spend(amount);
+        strategy
+            .deposit_buffer
+            .push((id, *BOB, amount, crate::pix::ByteDepositData::for_id(id), spend));
+        strategy.detach_flush_deposits();
+        settle(|| pool.started.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+
+        let gate = Arc::clone(&strategy.funding_gate);
+        drop(strategy);
+        pool.proving.add_permits(1);
+        settle(|| !pool.made.lock().is_empty()).await;
+        tokio::time::timeout(StdDuration::from_secs(5), gate.lock()).await?;
+
+        assert_eq!(*pool.made.lock(), vec![true], "the batch was made");
+        assert!(pool.funded.lock().is_empty(), "and nothing refilled after it");
+        Ok(())
+    }
+
+    /// The policy is the only thing in the strategy that funds, and only when the pool reports
+    /// less than `min_available`.
+    #[test_log::test(tokio::test)]
+    async fn the_funding_policy_tops_up_only_below_its_floor() -> anyhow::Result<()> {
+        let policy = crate::pix::strategy::PixFundingPolicy {
+            min_available: HoprBalance::new_base(50),
+            top_up: HoprBalance::new_base(200),
+            fund_at_startup: false,
+        };
+
+        let low = funding_policy_run(HoprBalance::new_base(49), Some(policy.clone())).await?;
+        assert_eq!(low, vec![HoprBalance::new_base(200)], "below the floor: fund top_up");
+
+        let at_floor = funding_policy_run(HoprBalance::new_base(50), Some(policy.clone())).await?;
+        assert!(at_floor.is_empty(), "at the floor: nothing to do");
+
+        let unconfigured = funding_policy_run(HoprBalance::zero(), None).await?;
+        assert!(
+            unconfigured.is_empty(),
+            "no policy: the strategy never funds, whatever the pool holds"
+        );
         Ok(())
     }
 }

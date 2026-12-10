@@ -1,4 +1,10 @@
 //! ## Auto Funding Strategy
+//!
+//! Legacy strategy, superseded by `ChannelLifecycleStrategy` (feature
+//! `strategy-channel-lifecycle`), which manages opening, funding, closing and
+//! finalization together. Retained for existing consumers and configurations;
+//! new integrations should use the channel lifecycle strategy.
+//!
 //! Watches for balance-decrease events and periodically scans outgoing channels
 //! to re-stake any that have dropped below `min_stake_threshold` HOPR.
 //!
@@ -26,13 +32,13 @@ use hopr_api::{
     node::{ActionableEventDiscriminant, ActionableEventSource, HasChainApi},
     types::{
         internal::prelude::{ChannelDirection, ChannelEntry, ChannelId, ChannelStatus, ChannelStatusDiscriminants},
-        primitive::prelude::HoprBalance,
+        primitive::prelude::{HoprBalance, WxHOPR},
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use tracing::{Instrument, debug, info, trace, warn};
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
 use crate::{errors::StrategyError, strategy::Strategy as StrategyTrait};
 
@@ -42,13 +48,6 @@ lazy_static::lazy_static! {
         hopr_api::types::telemetry::SimpleCounter::new("hopr_strategy_auto_funding_funding_count", "Count of initiated automatic fundings").unwrap();
     static ref METRIC_COUNT_AUTO_FUNDING_FAILURES: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new("hopr_strategy_auto_funding_failure_count", "Count of failed automatic funding attempts").unwrap();
-}
-
-fn validate_funding_amount(amount: &HoprBalance) -> std::result::Result<(), ValidationError> {
-    if amount.is_zero() {
-        return Err(ValidationError::new("funding_amount must be greater than zero"));
-    }
-    Ok(())
 }
 
 /// Configuration for `AutoFundingStrategy`.
@@ -81,7 +80,7 @@ pub struct AutoFundingStrategyConfig {
     /// Default is 10 wxHOPR.
     #[serde_as(as = "DisplayFromStr")]
     #[default(HoprBalance::new_base(10))]
-    #[validate(custom(function = "validate_funding_amount"))]
+    #[validate(custom(function = "crate::validation::validate_positive_balance"))]
     pub funding_amount: HoprBalance,
 }
 
@@ -97,6 +96,10 @@ pub struct AutoFundingStrategy {
 
 impl AutoFundingStrategy {
     /// Create a new builder with the given configuration.
+    #[deprecated(
+        since = "5.5.1",
+        note = "Use ChannelLifecycleStrategy (feature `strategy-channel-lifecycle`) instead."
+    )]
     pub fn new(cfg: AutoFundingStrategyConfig, interval: Duration) -> Self {
         if cfg.funding_amount.le(&cfg.min_stake_threshold) {
             warn!(
@@ -230,7 +233,8 @@ where
         let channel_id = *channel.get_id();
 
         if !self.in_flight.insert(channel_id) {
-            // Counted in the tick summary; one line per tick per channel would repeat until it confirms.
+            // When called from `on_tick`, counted in the tick summary; one line per tick per
+            // channel would repeat until it confirms.
             trace!(%channel, "skipping channel with in-flight funding");
             return Ok(false);
         }
@@ -279,7 +283,11 @@ where
         Ok(true)
     }
 
-    /// Returns the available safe balance, or zero if the safe is not registered.
+    /// Returns the available safe budget, or zero if the safe is not registered.
+    ///
+    /// The budget is the lesser of the safe's wxHOPR balance and its wxHOPR
+    /// allowance to the HoprChannels contract — a fund tx that clears a
+    /// balance-only check but exceeds the allowance still reverts on-chain.
     async fn safe_balance_budget(&self) -> crate::errors::Result<HoprBalance> {
         let me = *self.node.chain_api().me();
         let chain = self.node.chain_api().clone();
@@ -294,10 +302,27 @@ where
             return Ok(HoprBalance::zero());
         };
 
-        chain
+        let balance = chain
             .balance(safe.address)
             .await
-            .map_err(|e| StrategyError::Other(e.into()))
+            .map_err(|e| StrategyError::Other(e.into()))?;
+        let allowance = chain
+            .safe_allowance::<WxHOPR, _>(safe.address)
+            .await
+            .map_err(|e| StrategyError::Other(e.into()))?;
+
+        // Only warn once the allowance actually falls short of what a funding pass
+        // wants to spend; an allowance that merely trails ticket-redemption income
+        // (balance) but still covers `funding_amount` is not yet a problem.
+        if allowance < balance && allowance < self.cfg.funding_amount {
+            warn!(
+                %allowance, %balance, funding_amount = %self.cfg.funding_amount, safe = %safe.address,
+                "auto-funding: safe wxHOPR allowance to HoprChannels is too small to fund a channel; \
+                 increase the Safe's allowance to resume funding"
+            );
+        }
+
+        Ok(balance.min(allowance))
     }
 
     /// Periodic scan: fund any outgoing open channels below the threshold.
@@ -816,6 +841,113 @@ mod tests {
         Ok(())
     }
 
+    /// Regression for hoprnet#8475: a safe can hold plenty of wxHOPR balance yet have
+    /// too small an allowance granted to the HoprChannels contract. A balance-only
+    /// affordability check would pass and dispatch a fund tx that then reverts
+    /// on-chain, spamming "failed to enqueue"/"funding transaction failed" warnings
+    /// every tick. The budget must be capped at the allowance so `on_tick` skips,
+    /// exactly as it already does for an insufficient balance.
+    #[test_log::test(tokio::test)]
+    async fn test_on_tick_skips_when_safe_allowance_below_funding_amount() -> anyhow::Result<()> {
+        let stake_limit = HoprBalance::from(7_u32);
+        let fund_amount = HoprBalance::from(5_u32);
+
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(3)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        // Mirrors `BlokliTestStateBuilder::with_generated_accounts`'s own derivation
+        // of a generated safe address, so the allowance override below lands on
+        // BOB's actual safe rather than an unrelated address.
+        let bob_safe_address: Address = {
+            let pseudo = hopr_api::types::crypto::types::Hash::create(&[(*BOB).as_ref()]).hash();
+            Address::new(&pseudo.as_ref()[0..Address::SIZE])
+        };
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                // Balance alone is ample for the 5 wxHOPR funding_amount...
+                HoprBalance::new_base(1000),
+            )
+            // ...but the allowance to HoprChannels is below it.
+            .with_safe_allowances([(bob_safe_address, HoprBalance::from(1_u32))])
+            .with_channels([c1])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector = create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?;
+        register_test_safe(&chain_connector, *BOB).await?;
+
+        // Guards against the derivation above drifting from a future hopr-utilities
+        // release: if it ever stops matching, the allowance override silently lands
+        // on the wrong address and this test would otherwise pass for the wrong reason.
+        let registered_safe = chain_connector
+            .safe_info(SafeSelector::NodeAddress(*BOB))
+            .await?
+            .context("BOB's safe must be registered")?;
+        assert_eq!(
+            registered_safe.address, bob_safe_address,
+            "derived safe address must match the one `with_generated_accounts` actually assigned to BOB"
+        );
+
+        let chain_connector = Arc::new(chain_connector);
+        let events = chain_connector.subscribe()?;
+
+        let cfg = AutoFundingStrategyConfig {
+            min_stake_threshold: stake_limit,
+            funding_amount: fund_amount,
+        };
+
+        let afs = AutoFundingStrategyInner {
+            cfg,
+            interval: std::time::Duration::from_secs(60),
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            in_flight: Arc::new(DashSet::new()),
+        };
+
+        // Pins down the actual fix directly: without it, this budget would be the
+        // 1000 wxHOPR balance, not the 1 wxHOPR allowance — and `on_tick` below
+        // would still show "no funding event" either way, because the dispatched
+        // tx reverts on-chain rather than succeeding, which is the exact spam this
+        // regression is about.
+        assert_eq!(
+            afs.safe_balance_budget().await?,
+            HoprBalance::from(1_u32),
+            "budget must be capped at the allowance, not the much larger balance"
+        );
+
+        afs.on_tick().await?;
+
+        assert!(
+            afs.in_flight.is_empty(),
+            "on_tick must not even attempt a doomed funding tx when the allowance is too small"
+        );
+
+        let no_funding_event = events
+            .filter(|event| {
+                futures::future::ready(
+                    matches!(event, ChainEvent::ChannelBalanceIncreased(c, amount) if c.get_id() == c1.get_id() && amount == &fund_amount),
+                )
+            })
+            .next()
+            .timeout(futures_time::time::Duration::from_secs(1))
+            .await;
+
+        assert!(
+            no_funding_event.is_err(),
+            "on_tick should skip funding when safe allowance is below funding_amount"
+        );
+
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_on_tick_funds_only_channels_affordable_by_safe_balance() -> anyhow::Result<()> {
         let stake_limit = HoprBalance::from(7_u32);
@@ -1185,6 +1317,7 @@ mod tests {
     /// Tests the public builder API: `AutoFundingStrategy::new(...).build(node)` must
     /// return a `Box<dyn Strategy + Send>` with the expected Display string.
     #[tokio::test]
+    #[allow(deprecated)] // Intentionally tests the legacy constructor until its removal.
     async fn test_build_returns_strategy_trait_object() -> anyhow::Result<()> {
         let blokli_sim = BlokliTestStateBuilder::default()
             .with_generated_accounts(
@@ -1216,6 +1349,7 @@ mod tests {
     /// invoke, so a zero-amount config built a strategy that could never fund.
     /// `build` now enforces it and returns `InvalidConfiguration`, never panics.
     #[tokio::test]
+    #[allow(deprecated)] // Intentionally tests the legacy constructor until its removal.
     async fn build_should_reject_zero_funding_amount() -> anyhow::Result<()> {
         let blokli_sim = BlokliTestStateBuilder::default()
             .with_generated_accounts(

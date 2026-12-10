@@ -33,6 +33,7 @@ use tracing::{Instrument as _, debug, info, warn};
 use super::{
     ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache,
     config::{ResolvedFunding, StartupPhase},
+    consolidation::{ConsolidationCandidate, consolidation_closes},
     selector::{
         BucketCell, BucketView, CloseCandidate, ForwardingView, LatencyBucket, OpenCandidate, PeerEdgeInfo,
         SelectorContext, SignalSet, StakeView, SubnetBucket,
@@ -61,6 +62,22 @@ enum OpenAttempt {
     /// The on-chain re-read found the channel needs a top-up, redirecting from a plain
     /// open — but the safe cannot afford that top-up.
     Underfunded,
+}
+
+/// Result of [`ChannelLifecycleStrategyInner::safe_balance_budget`]: the safe's two
+/// distinct numbers, kept separate so each feeds only the decision it governs.
+///
+/// `balance` answers "does the safe actually have the stake" — the scarcity question
+/// behind `stranded` and the consolidation pass's close-count math. `spendable` (the
+/// lesser of `balance` and the wxHOPR allowance to HoprChannels) answers "how much of
+/// that can a tx move right now" — the only number safe to pass to `try_fund_channel`
+/// or `try_open_channel`. A Safe with ample balance but a too-small allowance must
+/// never read as stranded: that would close channels to reclaim stake that was never
+/// actually scarce, over a problem an operator fixes by raising the allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SafeBudget {
+    pub(super) balance: HoprBalance,
+    pub(super) spendable: HoprBalance,
 }
 
 /// Publishes one tick's accumulated [`StrategyState`] exactly once, when this guard
@@ -100,6 +117,38 @@ impl<N> Drop for StatePublisher<'_, N> {
     }
 }
 
+/// Whether the graph's loopback-based starvation verdict is usable evidence for this peer.
+#[derive(Clone, Copy)]
+enum LoopbackVerdict {
+    /// The peer has a channel, so a loopback can route: a zeroed edge is measured-dead.
+    Trusted,
+    /// The peer has no channel, so every loopback fails for lack of one: a zeroed edge
+    /// falls back to the direct probe stream instead of reading as measured-dead.
+    Unroutable,
+}
+
+/// wxHOPR held by all open outgoing channels together.
+#[cfg(any(test, feature = "telemetry"))]
+fn total_channel_balance(open_channels: &[&ChannelEntry]) -> HoprBalance {
+    open_channels
+        .iter()
+        .map(|ch| ch.balance)
+        .fold(HoprBalance::zero(), |sum, b| sum + b)
+}
+
+/// Number of open channels the fund pass would top up: balance at or below `threshold`,
+/// the same comparison it makes.
+#[cfg(any(test, feature = "telemetry"))]
+fn channels_at_or_below(open_channels: &[&ChannelEntry], threshold: HoprBalance) -> usize {
+    open_channels.iter().filter(|ch| ch.balance <= threshold).count()
+}
+
+/// wxHOPR base units as an `f64`, the value type every telemetry gauge takes.
+#[cfg(any(test, feature = "telemetry"))]
+fn base_units(balance: HoprBalance) -> f64 {
+    balance.amount().low_u128() as f64
+}
+
 impl<N> ChannelLifecycleStrategyInner<N>
 where
     N: HasChainApi + HasNetworkView + HasGraphView + ActionableEventSource + PacketTransport + Send + Sync + 'static,
@@ -117,13 +166,26 @@ where
     // Helpers
     // ─────────────────────────────────────────────────────────────────────
 
-    /// Returns the available safe balance, `Some(zero)` if the safe is not
+    /// Returns the safe's [`SafeBudget`], `Some(zero, zero)` if the safe is not
     /// registered, or `None` if the chain could not answer.
     ///
     /// `None` means *unknown*, not zero: only the passes that spend from the safe
     /// (fund, open) are skipped.  Reporting zero would make an unreachable chain
     /// look like an empty safe.
-    pub(super) async fn safe_balance_budget(&self, deadline: Instant) -> Option<HoprBalance> {
+    ///
+    /// `spendable` is the lesser of the safe's wxHOPR balance and its wxHOPR
+    /// allowance to the HoprChannels contract. A fund/open tx that clears a
+    /// balance-only check but exceeds the allowance still reverts on-chain,
+    /// so gating spend on both avoids retrying the same doomed transaction every
+    /// tick. `balance` is reported unmodified for callers (`stranded`, consolidation)
+    /// that reason about actual scarcity rather than what a single tx can move.
+    ///
+    /// A tighter allowance than balance is logged at `debug!`, not `warn!`: it is
+    /// only a problem once it actually falls short of what a pass wants to spend,
+    /// and the fund/open passes already warn at that point ("safe cannot afford
+    /// ..."). Warning here unconditionally would fire every tick for any node
+    /// whose allowance simply trails its ticket-redemption income.
+    pub(super) async fn safe_balance_budget(&self, deadline: Instant) -> Option<SafeBudget> {
         let me = *self.node.chain_api().me();
         let chain = self.node.chain_api().clone();
 
@@ -133,10 +195,33 @@ where
 
         let Some(safe) = safe else {
             debug!(%me, "channel-lifecycle: safe not registered");
-            return Some(HoprBalance::zero());
+            return Some(SafeBudget {
+                balance: HoprBalance::zero(),
+                spendable: HoprBalance::zero(),
+            });
         };
 
-        self.read("safe_balance", deadline, chain.balance(safe.address)).await
+        let balance = self.read("safe_balance", deadline, chain.balance(safe.address)).await?;
+        let allowance = self
+            .read(
+                "safe_allowance",
+                deadline,
+                chain.safe_allowance::<WxHOPR, _>(safe.address),
+            )
+            .await?;
+
+        if allowance < balance {
+            debug!(
+                %allowance, %balance, safe = %safe.address,
+                "channel-lifecycle: safe wxHOPR allowance to HoprChannels is below its balance; \
+                 funding/opening is capped at the allowance until it is raised"
+            );
+        }
+
+        Some(SafeBudget {
+            balance,
+            spendable: balance.min(allowance),
+        })
     }
 
     /// Returns the chain's estimated transaction confirmation time, falling
@@ -213,7 +298,12 @@ where
 
     /// Fetches pre-computed graph edge information for `peer_offchain`.
     /// Returns default (zero) values when no edge record exists.
-    fn peer_edge_info(&self, peer_offchain: &OffchainPublicKey) -> PeerEdgeInfo {
+    ///
+    /// `verdict` says whether the graph's loopback-based starvation verdict is usable
+    /// evidence for this peer. For an unroutable (channel-less) peer, a zeroed combined
+    /// score falls back to the direct probe stream's own score instead of reading as
+    /// measured-dead.
+    fn peer_edge_info(&self, peer_offchain: &OffchainPublicKey, verdict: LoopbackVerdict) -> PeerEdgeInfo {
         let my_key = self.node.graph().identity();
         match self.node.graph().edge(my_key, peer_offchain) {
             Some(e) => {
@@ -224,8 +314,26 @@ where
                 } else {
                     (None, None, None)
                 };
+                let combined_score = e.score();
+                let edge_score = match (combined_score, verdict) {
+                    (Some(0.0), LoopbackVerdict::Unroutable) => {
+                        // A zero combined score with a non-zero direct score can only come
+                        // from the graph's starvation short-circuit: the normal
+                        // `(immediate + intermediate) / 2` combination would be > 0.
+                        let direct_score = e.immediate_qos().and_then(|qos| qos.score());
+                        debug!(
+                            peer = %peer_offchain,
+                            combined_score = ?combined_score,
+                            direct_score = ?direct_score,
+                            "channel-lifecycle: loopback starvation on a channel-less peer; \
+                             scoring on the direct probe stream"
+                        );
+                        direct_score
+                    }
+                    (score, _) => score,
+                };
                 PeerEdgeInfo {
-                    edge_score: e.score(),
+                    edge_score,
                     last_update: e.last_update(),
                     average_latency,
                     probe_success_rate,
@@ -354,15 +462,19 @@ where
             super::METRIC_CHANNEL_FUNDS.increment();
 
             match chain.fund_channel(&channel_id, topup).await {
-                Ok(confirmation) => match confirmation.await {
-                    Ok(_) => info!(
-                        %channel_id,
-                        destination = %channel.destination,
-                        %topup,
-                        "channel-lifecycle: channel funded"
-                    ),
-                    Err(e) => warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"),
-                },
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| {
+                            info!(
+                                %channel_id,
+                                destination = %channel.destination,
+                                %topup,
+                                "channel-lifecycle: channel funded"
+                            )
+                        })
+                        .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: funding tx failed"));
+                }
                 Err(e) => warn!(%channel_id, %e, "channel-lifecycle: failed to submit funding tx"),
             }
         })
@@ -383,15 +495,19 @@ where
             super::METRIC_CHANNEL_CLOSES.increment();
 
             match chain.close_channel(&channel_id).await {
-                Ok(confirmation) => match confirmation.await {
-                    Ok(_) => info!(
-                        %channel_id,
-                        destination = %channel.destination,
-                        balance = %channel.balance,
-                        "channel-lifecycle: channel closure started"
-                    ),
-                    Err(e) => warn!(%channel_id, %e, "channel-lifecycle: close tx failed"),
-                },
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| {
+                            info!(
+                                %channel_id,
+                                destination = %channel.destination,
+                                balance = %channel.balance,
+                                "channel-lifecycle: channel closure started"
+                            )
+                        })
+                        .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: close tx failed"));
+                }
                 Err(e) => warn!(%channel_id, %e, "channel-lifecycle: failed to submit close tx"),
             }
         })
@@ -413,15 +529,19 @@ where
             super::METRIC_CHANNEL_FINALIZES.increment();
 
             match chain.close_channel(&channel_id).await {
-                Ok(confirmation) => match confirmation.await {
-                    Ok(_) => info!(
-                        %channel_id,
-                        destination = %channel.destination,
-                        balance = %channel.balance,
-                        "channel-lifecycle: channel closed"
-                    ),
-                    Err(e) => warn!(%channel_id, %e, "channel-lifecycle: finalize tx failed"),
-                },
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| {
+                            info!(
+                                %channel_id,
+                                destination = %channel.destination,
+                                balance = %channel.balance,
+                                "channel-lifecycle: channel closed"
+                            )
+                        })
+                        .inspect_err(|e| warn!(%channel_id, %e, "channel-lifecycle: finalize tx failed"));
+                }
                 Err(e) => warn!(%channel_id, %e, "channel-lifecycle: failed to submit finalize tx"),
             }
         })
@@ -494,10 +614,12 @@ where
             super::METRIC_CHANNEL_OPENS.increment();
 
             match chain.open_channel(&dest, amount).await {
-                Ok(confirmation) => match confirmation.await {
-                    Ok(_) => info!(destination = %dest, %amount, "channel-lifecycle: channel opened"),
-                    Err(e) => warn!(%dest, %e, "channel-lifecycle: open tx failed"),
-                },
+                Ok(confirmation) => {
+                    let _ = confirmation
+                        .await
+                        .inspect(|_| info!(destination = %dest, %amount, "channel-lifecycle: channel opened"))
+                        .inspect_err(|e| warn!(%dest, %e, "channel-lifecycle: open tx failed"));
+                }
                 Err(e) => warn!(%dest, %e, "channel-lifecycle: failed to submit open tx"),
             }
         });
@@ -505,6 +627,142 @@ where
             OpenAttempt::Spent(amount)
         } else {
             OpenAttempt::Skipped
+        }
+    }
+
+    /// Consolidation pass (hopr-strategy#85), called from the pipeline after the
+    /// close pass. It acts only on the channels the fund pass deferred to it
+    /// (`deferred`): under-funded, refundable, and only when the Safe is stranded.
+    /// An empty `deferred` set (the common, non-stranded case) makes it a no-op.
+    ///
+    /// Closes the minimal set of under-funded channels so the stake they return
+    /// can lift the best survivors to `face_value` (see [`super::consolidation`]
+    /// for why the count is `floor(pool / face_value)`), then tops those survivors
+    /// up to exactly `face_value`, cheapest-to-complete first so scarce safe
+    /// reaches the most channels. The decision is re-evaluated each tick and
+    /// converges as closures reclaim stake over the next ones.
+    ///
+    /// The closes share the close concurrency cap but override `min_open_channels`,
+    /// the same trade the issue asks for: a few usable channels beat many useless
+    /// ones. They run only once the startup guard has fully elapsed, like the
+    /// regular close pass under `ShieldingConnected`. The top-ups are bounded to
+    /// one face value per survivor, never toward full capacity, so the scarce safe
+    /// reaches as many channels as it can.
+    #[allow(clippy::too_many_arguments)] // cohesive per-tick inputs; a wrapper struct would not clarify
+    fn consolidate_stranded_stake(
+        &self,
+        close_candidates: &[CloseCandidate],
+        deferred: &HashSet<ChannelId>,
+        face_value: HoprBalance,
+        reclaiming: HoprBalance,
+        startup_phase: StartupPhase,
+        safe_balance: HoprBalance,
+        safe_remaining: &mut HoprBalance,
+        state: &mut StatePublisher<'_, N>,
+    ) {
+        if face_value.amount().is_zero() || deferred.is_empty() {
+            return;
+        }
+
+        // Act only on the channels the fund pass actually deferred here: under-funded,
+        // refundable, and only when the Safe was stranded. A channel the operator
+        // marked retire-don't-refund (a positive `close_when_drained_below`) is not
+        // refundable, so it never lands in `deferred` and is not rescued here. Skip
+        // any with an in-flight action, since another pass has already acted on it.
+        let is_free = |c: &&CloseCandidate| {
+            deferred.contains(c.channel.get_id())
+                && !self.fund_in_flight.is_held(c.channel.get_id())
+                && !self.close_in_flight.is_held(c.channel.get_id())
+        };
+
+        let underfunded: Vec<ConsolidationCandidate> = close_candidates
+            .iter()
+            .filter(is_free)
+            .map(|c| ConsolidationCandidate {
+                id: *c.channel.get_id(),
+                balance: c.channel.balance,
+                rank: self
+                    .cfg
+                    .eligibility
+                    .composite_quality_score(c.edge_info.quality_score(), c.ticket_score),
+            })
+            .collect();
+
+        if underfunded.is_empty() {
+            return;
+        }
+
+        // Closes reclaim stranded stake, overriding the population floor. They run
+        // only once the startup guard has fully elapsed: a cold view must not drive
+        // mass closures, and during the `ShieldingConnected` window the regular
+        // close pass still shields connected peers, so consolidation holds off too
+        // rather than close a connected (but under-funded) channel out from under it.
+        // `reclaiming` (stake from prior ticks' closures, not yet back in the Safe)
+        // is counted in the pool so the pass does not over-close while they finalize.
+        //
+        // Sized against `safe_balance` (the Safe's actual wxHOPR, read at the top of
+        // this tick), not `*safe_remaining` (this tick's allowance-capped *spend*
+        // budget, already run down by whatever the fund pass dispatched above). A
+        // too-small allowance must never make this pass close channels to reclaim
+        // stake the Safe was never actually short of — that is an operator fix (raise
+        // the allowance), not a reason to retire relays. Using the tick-start balance
+        // as-is, without subtracting this tick's already-dispatched spends, only ever
+        // biases `achievable` up and `close_count` down: this pass may defer a close
+        // to a later, more accurately-sized tick, but it never over-closes.
+        let closes_ranked: Vec<ChannelId> = if startup_phase == StartupPhase::Expired {
+            consolidation_closes(&underfunded, safe_balance, reclaiming, face_value)
+        } else {
+            Vec::new()
+        };
+        let closes: HashSet<ChannelId> = closes_ranked.iter().copied().collect();
+
+        // Dispatch in the decision's worst-first order (not chain-snapshot order), so
+        // the concurrency cap trims the least-bad candidates, leaving the best as
+        // survivors.
+        let by_id: HashMap<ChannelId, &CloseCandidate> =
+            close_candidates.iter().map(|c| (*c.channel.get_id(), c)).collect();
+        let mut close_count = self.close_in_flight.held_count();
+        for id in &closes_ranked {
+            if close_count >= self.cfg.closure.close_max_concurrent {
+                break;
+            }
+            if let Some(c) = by_id.get(id)
+                && self.try_close_channel(&c.channel)
+            {
+                close_count += 1;
+                state.set(StrategyState::Degraded);
+                debug!(channel = %c.channel, "channel-lifecycle: consolidation close");
+            }
+        }
+
+        // Top the kept survivors up to exactly one face value, cheapest first so
+        // the scarce safe makes the most channels usable this tick.
+        let mut survivors: Vec<&CloseCandidate> = close_candidates
+            .iter()
+            .filter(|c| is_free(c) && !closes.contains(c.channel.get_id()))
+            .collect();
+        survivors.sort_by(|a, b| {
+            b.channel
+                .balance
+                .partial_cmp(&a.channel.balance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for c in survivors {
+            let topup = face_value - c.channel.balance;
+            if topup.amount().is_zero() {
+                continue;
+            }
+            if *safe_remaining < topup {
+                // This survivor, and every needier one left, cannot be made
+                // usable this tick; demand is unmet until more stake is reclaimed.
+                state.set(StrategyState::Degraded);
+                break;
+            }
+            if self.try_fund_channel(&c.channel, topup) {
+                *safe_remaining -= topup;
+                debug!(channel = %c.channel, %topup, "channel-lifecycle: consolidation top-up to face value");
+            }
         }
     }
 
@@ -543,11 +801,16 @@ where
         // One budget for every read this tick makes, not one each: see `read`.
         let deadline = self.read_deadline();
 
-        // `safe_balance` is `None` when the chain could not answer: the fund and
+        // `safe_budget` is `None` when the chain could not answer: the fund and
         // open passes are skipped for this tick, close and finalize still run.
-        let (est_tx_time_val, safe_balance) =
+        let (est_tx_time_val, safe_budget) =
             futures::join!(self.est_tx_time(deadline), self.safe_balance_budget(deadline));
         let est_tx_secs = est_tx_time_val.as_secs_f64();
+        // `safe_balance` (actual scarcity, used by `stranded` and consolidation) and
+        // `safe_spendable` (allowance-capped, used to seed the per-tick spend budget
+        // below) are kept apart on purpose — see `SafeBudget`.
+        let safe_balance = safe_budget.map(|b| b.balance);
+        let safe_spendable = safe_budget.map(|b| b.spendable);
 
         // The channel list is the one input no pass can do without.
         let Some(all_channels) = self
@@ -672,6 +935,8 @@ where
             .filter(|c| c.status == ChannelStatus::Open)
             .collect();
         let open_count = open_channels.len() + self.open_in_flight.held_count();
+        self.emit_channel_balance_metrics(&open_channels);
+
         debug!(
             open = open_count,
             in_flight = self.total_in_flight(),
@@ -692,8 +957,16 @@ where
 
         // The fund and open passes share this budget so opens cannot promise
         // stake the funding txs already staked in this same tick.  Zero when the
-        // safe balance is unknown, which keeps both passes from spending.
-        let mut safe_remaining = safe_balance.unwrap_or_else(HoprBalance::zero);
+        // safe balance is unknown, which keeps both passes from spending.  Seeded
+        // from `safe_spendable`, not `safe_balance`: this is what a dispatched tx
+        // can actually move, allowance included.
+        let mut safe_remaining = safe_spendable.unwrap_or_else(HoprBalance::zero);
+
+        // Under-funded channels the fund pass declines to top up in the stranded
+        // regime, handed to the consolidation pass (hopr-strategy#85). Only
+        // refundable channels reach the fund loop, so operator retire-don't-refund
+        // channels never land here and are not rescued by consolidation.
+        let mut deferred_to_consolidation: HashSet<ChannelId> = HashSet::new();
 
         // `state` (declared above): `Degraded` means a pass evaluated fine but was
         // short of what it needed (an affordability gate, or missing peer data); `Failed`
@@ -738,6 +1011,7 @@ where
                 .filter(|ch| {
                     !self.fund_in_flight.is_held(ch.get_id())
                         && !self.close_in_flight.is_held(ch.get_id())
+                        && !self.is_outside_allowlist(&ch.destination)
                         && refundable(ch)
                 })
                 .filter_map(|ch| {
@@ -778,11 +1052,30 @@ where
             );
             #[cfg(all(feature = "telemetry", not(test)))]
             super::METRIC_REQUIRED_SAFE_BALANCE.set(required_safe.amount().low_u128() as f64);
+            #[cfg(all(feature = "telemetry", not(test)))]
+            super::METRIC_LOWER_BALANCE_THRESHOLD.set(base_units(funding.lower_balance_threshold));
+            #[cfg(all(feature = "telemetry", not(test)))]
+            super::METRIC_CHANNELS_AT_OR_BELOW_THRESHOLD
+                .set(channels_at_or_below(&open_channels, funding.lower_balance_threshold) as f64);
+
+            // Stranded: the safe cannot meet the demand it can see. Only then does
+            // the consolidation pass (hopr-strategy#85) take over the under-funded
+            // channels (below one face value, so unable to issue a ticket) to
+            // spread the scarce safe to exactly face value across the most channels,
+            // rather than let this pass pour whole face values into the neediest one.
+            // When the safe can meet demand, this pass funds them toward capacity as
+            // usual, so the common case is unchanged.
+            let stranded = safe_balance < required_safe;
 
             if funding.topup_balance.is_zero() || funding.face_value.is_zero() {
                 debug!("channel-lifecycle: fund pass skipped: resolved topup is zero");
             } else {
                 for (ch, reason) in fund_candidates {
+                    if stranded && ch.balance < funding.face_value {
+                        // Deferred to the consolidation pass; leave the safe for it.
+                        deferred_to_consolidation.insert(*ch.get_id());
+                        continue;
+                    }
                     // Fund a full top-up when the safe can afford one; otherwise the
                     // largest whole number of winning-ticket face values it can still
                     // supply, so a channel keeps issuing tickets instead of stranding
@@ -849,14 +1142,12 @@ where
                 let offchain_key = addr_to_key.get(&ch.destination).copied();
                 let edge_info = offchain_key
                     .as_ref()
-                    .map(|pk| self.peer_edge_info(pk))
+                    .map(|pk| self.peer_edge_info(pk, LoopbackVerdict::Trusted))
                     .unwrap_or_default();
                 let ticket_score = self
                     .peer_ticket_activity
                     .get(&ch.destination)
-                    .map(|v| *v as f64)
-                    .unwrap_or(0.0)
-                    / (max_activity as f64);
+                    .map(|v| *v as f64 / max_activity as f64);
                 CloseCandidate {
                     channel: **ch,
                     offchain_key,
@@ -920,15 +1211,23 @@ where
                 // observable effect with the current iteration source — a follow-up can widen
                 // the source to `peer_addr_map` if that use-case is needed.
 
-                let edge_info = self.peer_edge_info(&offchain_key);
-                let ticket_delta = self.peer_ticket_activity.get(&chain_addr).map(|v| *v).unwrap_or(0);
-                let ticket_score = (ticket_delta as f64) / (max_activity as f64);
+                // Every peer here has no `Open`/`PendingToClose` channel — `existing_dests`
+                // filtered those out above — so a loopback to it cannot route. Its starved
+                // loopback verdict is therefore an artifact of the missing channel, not
+                // evidence that the peer is measured-dead.
+                let edge_info = self.peer_edge_info(&offchain_key, LoopbackVerdict::Unroutable);
+                let ticket_score = self
+                    .peer_ticket_activity
+                    .get(&chain_addr)
+                    .map(|v| *v as f64 / max_activity as f64);
 
                 // Composite-score eligibility gate — same formula as today's
                 // `DefaultSelector`, kept here so the threshold acts as a hard
                 // filter that all selectors inherit.
-                let composite = self.cfg.eligibility.peer_quality_weight * edge_info.quality_score()
-                    + self.cfg.eligibility.ticket_activity_weight * ticket_score;
+                let composite = self
+                    .cfg
+                    .eligibility
+                    .composite_quality_score(edge_info.quality_score(), ticket_score);
                 if composite < self.cfg.eligibility.min_peer_quality_score {
                     return None;
                 }
@@ -1084,6 +1383,30 @@ where
                 .map(|ch| *ch.get_id())
                 .collect();
 
+            // Retired by the operator, so neither the population floor nor the
+            // startup shielding keeps them; only the in-flight ceiling paces them.
+            for ch in open_channels
+                .iter()
+                .copied()
+                .filter(|ch| self.is_outside_allowlist(&ch.destination))
+            {
+                if close_count >= self.cfg.closure.close_max_concurrent {
+                    debug!(
+                        close_count,
+                        cap = self.cfg.closure.close_max_concurrent,
+                        "channel-lifecycle: outside-allowlist closes stopped: concurrency cap reached"
+                    );
+                    break;
+                }
+                if self.close_in_flight.is_held(ch.get_id()) || self.fund_in_flight.is_held(ch.get_id()) {
+                    continue;
+                }
+                debug!(dest = %ch.destination, "channel-lifecycle: closing channel outside the allowlist");
+                if self.try_close_channel(ch) {
+                    close_count += 1;
+                }
+            }
+
             let ranked: HashSet<ChannelId> = closes_ranked.iter().copied().collect();
             let candidates = closes_ranked.iter().chain(disconnected.difference(&ranked));
 
@@ -1142,6 +1465,37 @@ where
                 elapsed = ?self.start_epoch.elapsed(),
                 grace = ?self.cfg.restart.startup_close_grace_period,
                 "channel-lifecycle: close pass skipped: startup grace period active"
+            );
+        }
+
+        // ── 3b. Consolidation pass (hopr-strategy#85) ─────────────────────────
+        // Handles the under-funded channels the fund pass deferred: when the pooled
+        // stake cannot keep them all usable, close the worst so the reclaimed stake
+        // lifts the best to face value, then top the survivors up to exactly face
+        // value, spreading scarce safe across the most channels.  Needs the resolved
+        // economics for `face_value` and a known safe balance; otherwise there is
+        // nothing to size against and the channels wait for a tick that can read the
+        // chain.
+        if let (Some(funding), Some(safe_balance)) = (funding, safe_balance) {
+            // Stake from closures already in flight (PendingToClose, or an open
+            // channel whose close was initiated), not yet back in the Safe. Counted
+            // in the pool so the pass does not over-close while they finalize.
+            let reclaiming: HoprBalance = all_channels
+                .iter()
+                .filter(|c| {
+                    matches!(c.status, ChannelStatus::PendingToClose(_)) || self.close_in_flight.is_held(c.get_id())
+                })
+                .fold(HoprBalance::zero(), |acc, c| acc + c.balance);
+
+            self.consolidate_stranded_stake(
+                &close_candidates,
+                &deferred_to_consolidation,
+                funding.face_value,
+                reclaiming,
+                startup_phase,
+                safe_balance,
+                &mut safe_remaining,
+                &mut state,
             );
         }
 
@@ -1487,6 +1841,15 @@ where
         }
     }
 
+    /// Publish the wxHOPR held by all open channels together.  Called on every successful
+    /// tick before the fund pass, so the figure is fresh even when the pass is skipped for
+    /// lack of chain reads.
+    #[allow(unused_variables)]
+    fn emit_channel_balance_metrics(&self, open_channels: &[&ChannelEntry]) {
+        #[cfg(all(feature = "telemetry", not(test)))]
+        super::METRIC_CHANNELS_BALANCE_SUM.set(base_units(total_channel_balance(open_channels)));
+    }
+
     /// Emit per-axis score averages across open candidates, but only when the
     /// multi-objective selector is active.
     #[allow(unused_variables)]
@@ -1524,9 +1887,12 @@ where
                     LatencyBucket::VerySlow => 0.0,
                 };
                 let w = &mo_cfg.weights;
+                // Absent ticket data counts as zero here: this is telemetry, not
+                // an absolute-threshold decision, so it mirrors the multi-objective
+                // trust-score ranking rather than the eligibility-gate renormalization above.
                 let trust = w.trust_probe * c.edge_info.probe_score()
                     + w.trust_ack * c.edge_info.ack_score()
-                    + w.trust_ticket * c.ticket_score;
+                    + w.trust_ticket * c.ticket_score.unwrap_or(0.0);
                 let stake = ctx.stake_view.score(&c.addr);
                 let cell = BucketCell {
                     latency: LatencyBucket::from_latency(c.edge_info.average_latency),
@@ -1565,7 +1931,7 @@ mod tests {
         PeerId,
         chain::{
             AccountSelector, ChainEvent, ChainEvents, ChainReadAccountOperations, ChainReadChannelOperations,
-            ChainWriteAccountOperations, ChannelSelector, HoprChainApi,
+            ChainReadSafeOperations, ChainWriteAccountOperations, ChannelSelector, HoprChainApi, SafeSelector,
         },
         node::{
             ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, ComponentStatus,
@@ -1586,7 +1952,7 @@ mod tests {
     // `super` here is `pipeline`; `super::super` is `channel_lifecycle`.
     // Private items (ChannelLifecycleStrategyInner, OpenAttempt) are accessible from
     // descendant modules.
-    use super::OpenAttempt;
+    use super::{OpenAttempt, base_units, channels_at_or_below, total_channel_balance};
     use crate::{
         errors::StrategyError,
         strategy::{Strategy as _, StrategyState},
@@ -1871,6 +2237,7 @@ mod tests {
     struct StubEdge {
         last_update: Duration,
         score: f64,
+        immediate: Option<StubMeasurement>,
     }
 
     impl Default for StubEdge {
@@ -1878,6 +2245,7 @@ mod tests {
             Self {
                 last_update: Duration::ZERO,
                 score: 0.5,
+                immediate: None,
             }
         }
     }
@@ -1891,7 +2259,7 @@ mod tests {
         }
 
         fn immediate_qos(&self) -> Option<&Self::ImmediateMeasurement> {
-            None
+            self.immediate.as_ref()
         }
 
         fn intermediate_qos(&self) -> Option<&Self::IntermediateMeasurement> {
@@ -1907,7 +2275,10 @@ mod tests {
         fn record(&mut self, _measurement: hopr_api::graph::traits::EdgeWeightType) {}
     }
 
-    struct StubMeasurement;
+    #[derive(Clone)]
+    struct StubMeasurement {
+        score: Option<f64>,
+    }
 
     impl hopr_api::graph::EdgeLinkObservable for StubMeasurement {
         fn record(&mut self, _: hopr_api::graph::traits::EdgeTransportMeasurement) {}
@@ -1921,7 +2292,7 @@ mod tests {
         }
 
         fn score(&self) -> Option<f64> {
-            None
+            self.score
         }
     }
 
@@ -2128,18 +2499,108 @@ mod tests {
         Ok(())
     }
 
-    /// A safe that cannot afford a full top-up but holds at least one winning-ticket
-    /// face value must still fund the drained channel with the largest whole number
-    /// of face values it can supply — keeping the channel able to issue tickets
-    /// rather than stranding both it and the leftover safe balance. The strategy
-    /// still reports `Degraded`, because a partial top-up leaves demand unmet.
+    /// Regression for hoprnet#8475: a safe can hold plenty of wxHOPR balance yet have
+    /// too small an allowance granted to the HoprChannels contract. A balance-only
+    /// affordability check would pass and dispatch a fund tx that then reverts
+    /// on-chain every tick, spamming "funding tx failed" warnings. The budget must be
+    /// capped at the allowance so the fund pass skips and reports `Degraded`, exactly
+    /// as it already does for an insufficient balance.
     #[tokio::test]
-    async fn fund_pass_partially_tops_up_when_the_safe_cannot_afford_a_full_topup() -> anyhow::Result<()> {
-        let start_balance = HoprBalance::from(2_u32); // 2 wei, far below the 3 wxHOPR threshold
+    async fn fund_pass_should_skip_and_degrade_when_the_safe_allowance_is_too_small() -> anyhow::Result<()> {
+        let initial_balance = HoprBalance::from(2_u32);
 
         let c1 = ChannelEntry::builder()
             .between(*BOB, *ALICE)
-            .amount(2_u32)
+            .amount(2_u32) // below threshold of 3
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        // Mirrors `BlokliTestStateBuilder::with_generated_accounts`'s own derivation
+        // of a generated safe address, so the allowance override below lands on
+        // BOB's actual safe rather than an unrelated address.
+        let bob_safe_address: Address = {
+            let pseudo = hopr_api::types::crypto::types::Hash::create(&[(*BOB).as_ref()]).hash();
+            Address::new(&pseudo.as_ref()[0..Address::SIZE])
+        };
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                false,
+                XDaiBalance::new_base(1),
+                // Balance alone is ample for the 3 wxHOPR topup...
+                HoprBalance::new_base(1000),
+            )
+            // ...but the allowance to HoprChannels is one wxHOPR short of it.
+            .with_safe_allowances([(bob_safe_address, HoprBalance::new_base(1))])
+            .with_channels([c1])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?;
+        let connector = Arc::new(connector);
+        register_test_safe(&*connector, *BOB).await?;
+
+        // Guards against the derivation above drifting from a future hopr-utilities
+        // release: if it ever stops matching, the allowance override silently lands
+        // on the wrong address and this test would otherwise pass for the wrong reason.
+        let registered_safe = connector
+            .safe_info(SafeSelector::NodeAddress(*BOB))
+            .await?
+            .context("BOB's safe must be registered")?;
+        assert_eq!(
+            registered_safe.address, bob_safe_address,
+            "derived safe address must match the one `with_generated_accounts` actually assigned to BOB"
+        );
+
+        let cfg = ChannelLifecycleConfig {
+            funding: FundingConfig {
+                lower_capacity_threshold: ByteSize::b(1),
+                topup_capacity: ByteSize::b(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let inner = fresh_inner_with_chain(cfg, Arc::clone(&connector));
+        inner.run_pipeline().await;
+
+        let channels: Vec<ChannelEntry> = connector
+            .stream_channels(ChannelSelector::default().with_source(*BOB))
+            .context("failed to stream channels for BOB")?
+            .collect()
+            .await;
+        assert!(
+            channels.iter().all(|c| c.balance == initial_balance),
+            "the underfunded channel must be left untouched when the allowance is too small; got {channels:?}"
+        );
+        assert_eq!(
+            inner.state(),
+            StrategyState::Degraded,
+            "safe allowance is short of the one top-up it wants to make"
+        );
+
+        Ok(())
+    }
+
+    /// A safe that cannot afford a full top-up but holds at least one winning-ticket
+    /// face value must still fund a needy channel with the largest whole number of
+    /// face values it can supply, keeping the channel issuing tickets rather than
+    /// stranding both it and the leftover safe balance. The strategy still reports
+    /// `Degraded`, because a partial top-up leaves demand unmet.
+    ///
+    /// The channel sits *at* one face value (3 wxHOPR): needy (below the top-up
+    /// target) but still usable, so the fund pass owns it. A channel below face
+    /// value is instead the consolidation pass's (hopr-strategy#85).
+    #[tokio::test]
+    async fn fund_pass_partially_tops_up_when_the_safe_cannot_afford_a_full_topup() -> anyhow::Result<()> {
+        let start_balance = HoprBalance::new_base(3); // one face value: needy but usable
+
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(start_balance.amount())
             .ticket_index(0)
             .status(ChannelStatus::Open)
             .epoch(0)
@@ -2151,7 +2612,7 @@ mod tests {
                 false,
                 XDaiBalance::new_base(1),
                 // Between one face value (3 wxHOPR) and a full top-up (6 wxHOPR):
-                // enough for exactly one whole winning ticket, not two.
+                // enough for exactly one more whole winning ticket, not two.
                 HoprBalance::new_base(4),
             )
             .with_channels([c1])
@@ -2514,6 +2975,7 @@ mod tests {
             StubEdge {
                 last_update: Duration::from_secs(1),
                 score: 1.0,
+                immediate: None,
             },
         );
 
@@ -2535,6 +2997,173 @@ mod tests {
             "safe is short of the opening stake for the one eligible, connected peer"
         );
 
+        Ok(())
+    }
+
+    /// hopr-strategy#84: a peer with no ticket-redemption history and an edge
+    /// score of 0.6 must still clear the open-eligibility gate. Pre-fix, the
+    /// composite was `0.6 * 0.6 = 0.36` (below the default 0.5 threshold), the
+    /// candidate was dropped before the open pass ever saw it, and the tick found
+    /// nothing to do — `Running`. Post-fix the composite is the edge score alone
+    /// (`0.6`), the candidate clears the gate, and the tick fails to afford it —
+    /// `Degraded` — exercising the exact code path
+    /// `state_is_degraded_when_the_open_pass_cannot_afford_a_new_channel` covers
+    /// at edge score 1.0, but at the boundary this fix actually moves.
+    #[tokio::test]
+    async fn state_is_degraded_for_no_ticket_history_peer_at_edge_only_threshold() -> anyhow::Result<()> {
+        let module_address: Address = [1; Address::SIZE].into();
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1),
+            )
+            .build_dynamic_client(module_address)
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = create_test_blokli_connector(&BOB_KP, blokli_sim, module_address).await?;
+        let connector = Arc::new(connector);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let alice_pk = {
+            use hopr_api::types::crypto::keypairs::Keypair as _;
+            let pseudo = hopr_api::types::crypto::types::Hash::create(&[(*ALICE).as_ref()]);
+            *hopr_api::types::crypto::prelude::OffchainKeypair::from_secret(pseudo.as_ref())
+                .expect("alice offchain key")
+                .public()
+        };
+        let my_key = {
+            use hopr_api::types::crypto::keypairs::Keypair as _;
+            *hopr_api::types::crypto::prelude::OffchainKeypair::from_secret(&[1u8; 32])
+                .expect("my key")
+                .public()
+        };
+
+        let network = StubNetworkView::default();
+        network.connect(PeerId::from(&alice_pk));
+
+        let graph = Arc::new(StubGraph::default());
+        // No `peer_ticket_activity` entry is seeded for Alice: she has no ticket
+        // history. 0.6 clears the default 0.5 gate only as an edge-only score.
+        graph.insert_edge(
+            my_key,
+            alice_pk,
+            StubEdge {
+                last_update: Duration::from_secs(1),
+                score: 0.6,
+                immediate: None,
+            },
+        );
+
+        let cfg = ChannelLifecycleConfig {
+            population: PopulationConfig {
+                min_open_channels: 0,
+                target_open_channels: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let inner = fresh_inner_with_chain_graph_and_network(cfg, Arc::clone(&connector), graph, network);
+        inner.run_pipeline().await;
+
+        assert_eq!(
+            inner.state(),
+            StrategyState::Degraded,
+            "a peer with no ticket history and edge score 0.6 must clear the open-eligibility gate"
+        );
+
+        Ok(())
+    }
+
+    /// Runs one open pass for a connected, channel-less peer whose combined edge
+    /// score is `0.0` (the graph's starved verdict) and whose direct probe stream
+    /// scores `direct_score`.
+    async fn run_open_pass_against_a_starved_edge(direct_score: f64) -> anyhow::Result<StrategyState> {
+        let module_address: Address = [1; Address::SIZE].into();
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1),
+            )
+            .build_dynamic_client(module_address)
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = create_test_blokli_connector(&BOB_KP, blokli_sim, module_address).await?;
+        let connector = Arc::new(connector);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let alice_pk = {
+            use hopr_api::types::crypto::keypairs::Keypair as _;
+            let pseudo = hopr_api::types::crypto::types::Hash::create(&[(*ALICE).as_ref()]);
+            *hopr_api::types::crypto::prelude::OffchainKeypair::from_secret(pseudo.as_ref())
+                .expect("alice offchain key")
+                .public()
+        };
+        let my_key = {
+            use hopr_api::types::crypto::keypairs::Keypair as _;
+            *hopr_api::types::crypto::prelude::OffchainKeypair::from_secret(&[1u8; 32])
+                .expect("my key")
+                .public()
+        };
+
+        let network = StubNetworkView::default();
+        network.connect(PeerId::from(&alice_pk));
+
+        let graph = Arc::new(StubGraph::default());
+        graph.insert_edge(
+            my_key,
+            alice_pk,
+            StubEdge {
+                last_update: Duration::from_secs(1),
+                score: 0.0,
+                immediate: Some(StubMeasurement {
+                    score: Some(direct_score),
+                }),
+            },
+        );
+
+        let cfg = ChannelLifecycleConfig {
+            population: PopulationConfig {
+                min_open_channels: 0,
+                target_open_channels: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let inner = fresh_inner_with_chain_graph_and_network(cfg, Arc::clone(&connector), graph, network);
+        inner.run_pipeline().await;
+        Ok(inner.state())
+    }
+
+    /// A starved loopback must not read as measured-dead when the peer
+    /// has no channel for the loopback to route over. The direct probe stream is
+    /// healthy, so the candidate clears the gate and the tick fails to afford it.
+    #[tokio::test]
+    async fn open_pass_ignores_loopback_starvation_without_a_channel() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(1.0).await?,
+            StrategyState::Degraded,
+            "a channel-less peer whose direct probes are healthy must clear the open-eligibility gate"
+        );
+        Ok(())
+    }
+
+    /// The fallback is not a blanket pass: a channel-less peer whose direct probes
+    /// themselves measured it dead stays excluded.
+    #[tokio::test]
+    async fn open_pass_still_excludes_a_peer_whose_direct_probes_measured_it_dead() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(0.0).await?,
+            StrategyState::Running,
+            "a channel-less peer whose direct probes measured it dead must stay filtered out"
+        );
         Ok(())
     }
 
@@ -2934,6 +3563,223 @@ mod tests {
         Ok(())
     }
 
+    // ── Consolidation pass wiring (hopr-strategy#85) ──────────────────────────
+
+    /// `count` open channels from `BOB`, each staked `stake` wei, to distinct
+    /// announced peers, with the node's Safe holding `safe` wei and a 1-wei ticket
+    /// price (so one winning-ticket face value is 3 wei). Peers are announced, so
+    /// `ChainNode`'s stub network view reports them connected, so connectivity closes
+    /// cannot fire, isolating the consolidation pass.
+    async fn stranded_stake_scenario(
+        count: u8,
+        stake: u32,
+        safe: u32,
+    ) -> anyhow::Result<
+        Arc<crate::testing::TestChainConnector<crate::testing::BlokliTestClient<crate::testing::FullStateEmulator>>>,
+    > {
+        let peers: Vec<Address> = (20..20 + count).map(|n| [n; Address::SIZE].into()).collect();
+        let mut account_refs: Vec<&Address> = vec![&*BOB];
+        account_refs.extend(peers.iter());
+
+        let channels = peers
+            .iter()
+            .map(|p| {
+                ChannelEntry::builder()
+                    .between(*BOB, *p)
+                    .amount(stake)
+                    .ticket_index(0)
+                    .status(ChannelStatus::Open)
+                    .epoch(0)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&account_refs, true, XDaiBalance::new_base(1), HoprBalance::from(safe))
+            .with_ticket_price(HoprBalance::from(1_u32))
+            .with_channels(channels)
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+        Ok(connector)
+    }
+
+    /// Config for the consolidation wiring tests: the startup guard off, the close
+    /// cap wide enough to dispatch every consolidation close in one pass, and the
+    /// default `min_open_channels = 5` kept so the pass demonstrably overrides it.
+    fn consolidation_cfg() -> ChannelLifecycleConfig {
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 5;
+        cfg.population.target_open_channels = 7;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.closure.close_max_concurrent = 8;
+        cfg.finalizer.enabled = false;
+        cfg.proactive_funding.enabled = false;
+        cfg.funding.lower_capacity_threshold = ByteSize::b(1);
+        cfg.funding.topup_capacity = ByteSize::b(1);
+        cfg
+    }
+
+    /// hopr-strategy#85: with the Safe empty and every channel staked below one
+    /// winning-ticket face value (2 < 3 wei), the consolidation pass closes the
+    /// minimum needed so the reclaimed stake can lift the rest to face value.
+    /// Pool is 7×2 = 14 wei, face value 3 → `floor(14/3) = 4` survive, so 3 close.
+    /// That drops the open count to 4, below `min_open_channels = 5`, which the
+    /// pass deliberately overrides: a few usable channels beat many useless ones.
+    #[tokio::test]
+    async fn consolidation_closes_the_excess_under_a_depleted_safe() -> anyhow::Result<()> {
+        let connector = stranded_stake_scenario(7, 2, 0).await?;
+        let inner = fresh_inner_with_chain(consolidation_cfg(), Arc::clone(&connector));
+
+        inner.run_pipeline().await;
+
+        assert_eq!(
+            inner.close_in_flight.held_count(),
+            3,
+            "pool 14 / face 3 → keep 4, close 3; overriding the min_open_channels floor of 5"
+        );
+        Ok(())
+    }
+
+    /// The counterpart: when the Safe can meet demand, nothing is closed. The Safe
+    /// is not stranded, so the fund pass (not consolidation) tops the channels up,
+    /// and consolidation no-ops because every channel already holds a fund slot.
+    #[tokio::test]
+    async fn consolidation_does_not_close_when_the_safe_can_fund() -> anyhow::Result<()> {
+        let connector = stranded_stake_scenario(7, 2, 1000).await?;
+        let inner = fresh_inner_with_chain(consolidation_cfg(), Arc::clone(&connector));
+
+        inner.run_pipeline().await;
+
+        assert_eq!(
+            inner.close_in_flight.held_count(),
+            0,
+            "a funded Safe must not trigger any consolidation closure"
+        );
+        assert!(
+            !inner.fund_in_flight.is_empty(),
+            "the fund pass should top the under-funded channels up instead"
+        );
+        Ok(())
+    }
+
+    /// Regression for a review finding on hoprnet#8475's allowance fix: the
+    /// consolidation pass must size its close count against the Safe's actual
+    /// balance, not the allowance-capped spend budget. A Safe already stranded by
+    /// balance alone (5 wei against 7 channels needing ~3 wei each) correctly closes
+    /// 1 of 7 (`floor((5+14)/3) = 6` survive). An allowance tighter than that balance
+    /// (1 wei) must not inflate the close count: sizing the pool against the capped
+    /// budget instead would compute `floor((1+14)/3) = 5` survive, closing 2 — one
+    /// relay retired for no reason but an operator-fixable allowance, not an actual
+    /// shortage of stake.
+    #[tokio::test]
+    async fn consolidation_close_count_is_sized_by_balance_not_allowance() -> anyhow::Result<()> {
+        let count = 7_u8;
+        let stake = 2_u32;
+        let peers: Vec<Address> = (20..20 + count).map(|n| [n; Address::SIZE].into()).collect();
+        let mut account_refs: Vec<&Address> = vec![&*BOB];
+        account_refs.extend(peers.iter());
+
+        let channels = peers
+            .iter()
+            .map(|p| {
+                ChannelEntry::builder()
+                    .between(*BOB, *p)
+                    .amount(stake)
+                    .ticket_index(0)
+                    .status(ChannelStatus::Open)
+                    .epoch(0)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Mirrors `BlokliTestStateBuilder::with_generated_accounts`'s own derivation
+        // of a generated safe address, so the allowance override below lands on
+        // BOB's actual safe rather than an unrelated address.
+        let bob_safe_address: Address = {
+            let pseudo = hopr_api::types::crypto::types::Hash::create(&[(*BOB).as_ref()]).hash();
+            Address::new(&pseudo.as_ref()[0..Address::SIZE])
+        };
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&account_refs, true, XDaiBalance::new_base(1), HoprBalance::from(5_u32))
+            .with_ticket_price(HoprBalance::from(1_u32))
+            // Balance alone already makes this stranded; the allowance is tighter
+            // still, and must not be allowed to close more than the balance justifies.
+            .with_safe_allowances([(bob_safe_address, HoprBalance::from(1_u32))])
+            .with_channels(channels)
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let inner = fresh_inner_with_chain(consolidation_cfg(), Arc::clone(&connector));
+        inner.run_pipeline().await;
+
+        assert_eq!(
+            inner.close_in_flight.held_count(),
+            1,
+            "pool sized by the 5-wei balance (floor((5+14)/3) = 6 survive) must close exactly 1, not the 2 a \
+             1-wei-allowance-capped pool would compute"
+        );
+        Ok(())
+    }
+
+    /// Healthy channels (`>= face value`) are never closed to consolidate, only
+    /// under-funded ones are candidates. One channel at 5 wei (`>= 3`) alongside
+    /// six at 2 wei, Safe empty: the pool over the six is 12, face value 3, so
+    /// `floor(12/3) = 4` survive and 2 of the six close, while the healthy channel
+    /// is left untouched.
+    #[tokio::test]
+    async fn consolidation_preserves_healthy_channels() -> anyhow::Result<()> {
+        let peers: Vec<Address> = (20u8..27).map(|n| [n; Address::SIZE].into()).collect();
+        let mut account_refs: Vec<&Address> = vec![&*BOB];
+        account_refs.extend(peers.iter());
+
+        // peer[0] is healthy (5 wei ≥ face value 3); the rest are under-funded.
+        let channels = peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                ChannelEntry::builder()
+                    .between(*BOB, *p)
+                    .amount(if i == 0 { 5_u32 } else { 2_u32 })
+                    .ticket_index(0)
+                    .status(ChannelStatus::Open)
+                    .epoch(0)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let healthy_id = *channels[0].get_id();
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&account_refs, true, XDaiBalance::new_base(1), HoprBalance::zero())
+            .with_ticket_price(HoprBalance::from(1_u32))
+            .with_channels(channels)
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let inner = fresh_inner_with_chain(consolidation_cfg(), Arc::clone(&connector));
+        inner.run_pipeline().await;
+
+        assert_eq!(
+            inner.close_in_flight.held_count(),
+            2,
+            "six under-funded, pool 12 / face 3 → keep 4, close 2"
+        );
+        assert!(
+            !inner.close_in_flight.is_held(&healthy_id),
+            "a channel already at face value must never be closed to consolidate"
+        );
+        Ok(())
+    }
+
     fn fresh_inner_with_chain<C>(
         cfg: ChannelLifecycleConfig,
         connector: Arc<C>,
@@ -3054,6 +3900,138 @@ mod tests {
         Ok(())
     }
 
+    /// Runs one tick over open channels to ALICE, CHRIS and DAVE, every peer connected, an
+    /// allowlist of ALICE only, and a population floor above the channel count. Returns
+    /// whether a close, then whether a top-up, is in flight for each channel, in that order.
+    /// With `then_drain`, the tick's top-ups are forgotten and every channel then reports a
+    /// drained balance, so the top-ups returned are the event-driven ones alone.
+    async fn tick_with_allowlist_of_alice(
+        configure: impl FnOnce(&mut ChannelLifecycleConfig),
+        then_drain: bool,
+    ) -> anyhow::Result<([bool; 3], [bool; 3])> {
+        let peers = [*ALICE, *CHRIS, *DAVE];
+        let channels = peers
+            .iter()
+            .map(|peer| {
+                ChannelEntry::builder()
+                    .between(*BOB, *peer)
+                    .amount(5_u32)
+                    .ticket_index(0)
+                    .status(ChannelStatus::Open)
+                    .epoch(0)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS, &*DAVE],
+                true,
+                XDaiBalance::new_base(1),
+                // Enough for the tick's top-up and the event-driven ones after it.
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(channels.clone())
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 5;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.closure.close_max_concurrent = 4;
+        cfg.eligibility.allowlist = Some(HashSet::from([*ALICE]));
+        configure(&mut cfg);
+
+        // Every peer connected, so no connectivity close muddies the result.
+        let network = crate::testing::TestNetworkView::new();
+        for peer in &peers {
+            network.connect(peer);
+        }
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        inner.run_pipeline().await;
+        if then_drain {
+            for ch in &channels {
+                inner.fund_in_flight.release(ch.get_id());
+                let mut drained = *ch;
+                drained.balance = HoprBalance::zero();
+                inner.on_balance_decreased(drained, *BOB).await;
+            }
+        }
+
+        Ok((
+            [0, 1, 2].map(|i| inner.close_in_flight.is_held(channels[i].get_id())),
+            [0, 1, 2].map(|i| inner.fund_in_flight.is_held(channels[i].get_id())),
+        ))
+    }
+
+    #[tokio::test]
+    async fn allowlist_closes_every_channel_not_on_it() -> anyhow::Result<()> {
+        let ([alice, chris, dave], _) = tick_with_allowlist_of_alice(|_| {}, false).await?;
+
+        assert!(!alice, "the allowlisted channel must stay");
+        assert!(
+            chris && dave,
+            "channels outside the allowlist must close, even below the floor"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allowlist_closes_obey_close_max_concurrent() -> anyhow::Result<()> {
+        let (closing, _) = tick_with_allowlist_of_alice(|cfg| cfg.closure.close_max_concurrent = 1, false).await?;
+
+        assert_eq!(closing.iter().filter(|c| **c).count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_allowlist_closes_nothing() -> anyhow::Result<()> {
+        let (closing, _) = tick_with_allowlist_of_alice(|cfg| cfg.eligibility.allowlist = None, false).await?;
+
+        assert_eq!(closing, [false; 3]);
+        Ok(())
+    }
+
+    /// The fund pass runs before the close pass; a top-up it dispatched would make the
+    /// close pass skip the channel as fund-in-flight.
+    #[tokio::test]
+    async fn allowlist_stops_top_ups_outside_it() -> anyhow::Result<()> {
+        let (_, [alice, chris, dave]) = tick_with_allowlist_of_alice(
+            |cfg| cfg.closure.close_max_concurrent = 0, // isolate the fund pass
+            false,
+        )
+        .await?;
+
+        assert!(alice, "the allowlisted channel is drained and must still be topped up");
+        assert!(!chris && !dave, "channels outside the allowlist must not be topped up");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allowlist_stops_event_driven_top_ups_outside_it() -> anyhow::Result<()> {
+        let (_, [alice, chris, dave]) =
+            tick_with_allowlist_of_alice(|cfg| cfg.closure.close_max_concurrent = 0, true).await?;
+
+        assert!(
+            alice,
+            "a drained allowlisted channel must still be topped up on the event"
+        );
+        assert!(
+            !chris && !dave,
+            "channels outside the allowlist must not be topped up on the event"
+        );
+        Ok(())
+    }
+
     /// Build an inner directly over an arbitrary node and selector — used by tests
     /// that need a controllable network view (`LifecycleNode` + `TestNetworkView`)
     /// or a non-default selector, which the `ChainNode`-based helpers can't provide.
@@ -3155,7 +4133,7 @@ mod tests {
             addr: a,
             offchain_key: ok,
             edge_info: selector::PeerEdgeInfo::default(),
-            ticket_score: 0.0,
+            ticket_score: Some(0.0),
             subnet: selector::SubnetBucket::Unknown,
         };
         let candidates = vec![cand(*CHRIS), cand(*ALICE)];
@@ -3567,7 +4545,8 @@ mod tests {
         // Blokli defaults: ticket_price = "1 wxHOPR", win_prob = 1.0; hops is the protocol max, 3.
         // Deterministic sizing (win_prob still sets the one-ticket floor):
         //   capacity_to_balance(1 byte, 1 wxHOPR, 1.0, 3, Deterministic)
-        //     = max(floor = tp·h/p = 3, mean = N·h·tp = 3) = 3 wxHOPR.
+        //     = max(floor = tp·h/p = 3, mean = N·h·tp = 3) = 3 wxHOPR, which is also
+        //   the selector's first-edge requirement (one full-path winning ticket).
         let expected_topup = {
             use super::super::config::CapacitySizingMode;
             let price = HoprBalance::new_base(1); // 1 wxHOPR (Blokli default)
@@ -3609,7 +4588,7 @@ mod tests {
                 // threshold = 0 → only the initial 0-balance channel triggers funding.
                 // After the topup (3 wxHOPR), balance > 0 → no further funding on next tick.
                 lower_capacity_threshold: ByteSize::b(0),
-                // 1 byte = 1 packet → 3 wxHOPR topup at default sim economics.
+                // 1 byte = 1 packet → 3 wxHOPR topup (floored at the selector floor) at default sim economics.
                 topup_capacity: ByteSize::b(1),
                 ..Default::default()
             },
@@ -3620,6 +4599,15 @@ mod tests {
             },
             ..Default::default()
         };
+        // Match the population to the single seeded channel: with the default
+        // min_open_channels (5) the four missing channels make the Safe-balance
+        // demand (one GiB-sized opening stake each) far exceed the funded Safe, so
+        // the node reads as stranded and the consolidation pass (hopr-strategy#85)
+        // tops the channel to one face value instead. This test isolates the fund
+        // pass, which tops to the full capacity-derived amount.
+        let mut cfg = cfg;
+        cfg.population.min_open_channels = 1;
+        cfg.population.target_open_channels = 1;
 
         let node = Arc::new(ChainNode::new(Arc::clone(&connector)));
         let mut strategy: Box<dyn crate::strategy::Strategy + Send> = ChannelLifecycleStrategy::new(cfg).build(node)?;
@@ -3681,7 +4669,7 @@ mod tests {
             channel: ch,
             offchain_key: Some(alice_pk),
             edge_info: PeerEdgeInfo::default(),
-            ticket_score: 0.0,
+            ticket_score: Some(0.0),
         };
 
         let ctx = SelectorContext {
@@ -3734,7 +4722,7 @@ mod tests {
             channel: ch,
             offchain_key: Some(alice_pk),
             edge_info: PeerEdgeInfo::default(),
-            ticket_score: 0.0,
+            ticket_score: Some(0.0),
         };
         let ctx_no_data = SelectorContext {
             cfg: &cfg,
@@ -3760,7 +4748,7 @@ mod tests {
                 last_update: Duration::from_secs(1),
                 ..Default::default()
             },
-            ticket_score: 0.0,
+            ticket_score: Some(0.0),
         };
         let ctx_with_data = SelectorContext {
             cfg: &cfg,
@@ -3949,6 +4937,7 @@ mod tests {
             StubEdge {
                 last_update: Duration::from_secs(1),
                 score: 0.0, // forces low_quality_score close
+                immediate: None,
             },
         );
 
@@ -4152,6 +5141,7 @@ mod tests {
             StubEdge {
                 last_update: Duration::from_secs(1),
                 score: 0.0,
+                immediate: None,
             },
         );
 
@@ -4285,5 +5275,86 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    // ── Per-channel balance telemetry (hopr-strategy#124) ─────────────────────
+
+    /// An open outgoing channel from this node (`BOB`) to `peer`, staked `stake` wei.
+    fn open_channel(peer: Address, stake: u32) -> anyhow::Result<ChannelEntry> {
+        Ok(ChannelEntry::builder()
+            .between(*BOB, peer)
+            .amount(stake)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?)
+    }
+
+    /// The published figure is the wxHOPR of all open channels together, so one series
+    /// carries the node's allocation without a label per peer or per channel.
+    #[test]
+    fn total_channel_balance_should_sum_every_open_channel() -> anyhow::Result<()> {
+        let first = open_channel(*ALICE, 7)?;
+        let second = open_channel(*CHRIS, 11)?;
+
+        assert_eq!(
+            total_channel_balance(&[&first, &second]),
+            HoprBalance::from(18_u32),
+            "the sum of both channel balances"
+        );
+        assert_eq!(
+            total_channel_balance(&[]),
+            HoprBalance::zero(),
+            "no open channel holds nothing"
+        );
+        Ok(())
+    }
+
+    /// The count the alert fires on must use the fund pass's own comparison: a channel
+    /// sitting on the threshold is topped up, so it counts too.
+    #[test]
+    fn channels_at_or_below_should_count_the_threshold_itself() -> anyhow::Result<()> {
+        let threshold = HoprBalance::from(10_u32);
+        let below = open_channel(*ALICE, 4)?;
+        let at = open_channel(*CHRIS, 10)?;
+        let above = open_channel(*DAVE, 11)?;
+
+        assert_eq!(
+            channels_at_or_below(&[&below, &at, &above], threshold),
+            2,
+            "at or below the threshold is topped up; above it is left alone"
+        );
+        Ok(())
+    }
+
+    /// The threshold gauge must report the strategy's own resolved threshold, in base
+    /// units, and follow the configured sizing mode.  An alert that re-derives the
+    /// threshold itself is exactly what this metric replaces.
+    #[test]
+    fn lower_balance_threshold_metric_should_follow_the_configured_sizing_mode() {
+        let price = HoprBalance::new_base(1);
+        let deterministic = FundingConfig::default().resolve::<TestTransport>(price, 0.5);
+        let probabilistic = FundingConfig {
+            sizing_mode: CapacitySizingMode::Probabilistic {
+                success_probability: 0.999,
+            },
+            ..FundingConfig::default()
+        }
+        .resolve::<TestTransport>(price, 0.5);
+
+        assert_eq!(
+            base_units(deterministic.lower_balance_threshold),
+            deterministic.lower_balance_threshold.amount().low_u128() as f64,
+            "deterministic: the gauge carries the resolved threshold in base units"
+        );
+        assert_eq!(
+            base_units(probabilistic.lower_balance_threshold),
+            probabilistic.lower_balance_threshold.amount().low_u128() as f64,
+            "probabilistic: the gauge carries the resolved threshold in base units"
+        );
+        assert!(
+            probabilistic.lower_balance_threshold > deterministic.lower_balance_threshold,
+            "the gauge must follow the configured mode, not assume deterministic sizing"
+        );
     }
 }

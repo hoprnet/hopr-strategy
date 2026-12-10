@@ -1,3 +1,10 @@
+//! ## Closure Finalizer Strategy
+//!
+//! Legacy strategy, superseded by `ChannelLifecycleStrategy` (feature
+//! `strategy-channel-lifecycle`), which manages opening, funding, closing and
+//! finalization together. Retained for existing consumers and configurations;
+//! new integrations should use the channel lifecycle strategy.
+
 use std::{
     fmt::{Debug, Display, Formatter},
     ops::Sub,
@@ -67,6 +74,10 @@ pub struct ClosureFinalizerStrategy {
 
 impl ClosureFinalizerStrategy {
     /// Create a new builder with the given configuration.
+    #[deprecated(
+        since = "5.5.1",
+        note = "Use ChannelLifecycleStrategy (feature `strategy-channel-lifecycle`) instead."
+    )]
     pub fn new(cfg: ClosureFinalizerStrategyConfig, interval: Duration) -> Self {
         Self { cfg, interval }
     }
@@ -143,7 +154,8 @@ where
     <N as HasChainApi>::ChainApi:
         ChainReadChannelOperations + ChainWriteChannelOperations + Clone + Send + Sync + 'static,
 {
-    /// Submits the final close transaction for every outgoing channel whose grace period has ended.
+    /// Submits the final close transaction for every outgoing channel whose grace period has
+    /// ended and that has not been overdue for closure for more than `max_closure_overdue`.
     ///
     /// Logs one summary line for the tick and returns it.
     #[tracing::instrument(name = "closure_finalizer::tick", level = "debug", skip_all)]
@@ -342,6 +354,7 @@ mod tests {
     /// Tests the public builder API: `ClosureFinalizerStrategy::new(...).build(node)` must
     /// return a `Box<dyn Strategy + Send>` with the expected Display string.
     #[tokio::test]
+    #[allow(deprecated)] // Intentionally tests the legacy constructor until its removal.
     async fn test_build_returns_strategy_trait_object() -> anyhow::Result<()> {
         let blokli_sim = BlokliTestStateBuilder::default()
             .with_generated_accounts(

@@ -71,9 +71,9 @@ impl RsCoreCurvyNoteDetector {
 
     /// Decides whether `candidate` belongs to one of the `watched_allocations`.
     ///
-    /// Returns the complete witness note on a match, `Ok(None)` when the note is not ours, and an
-    /// error only when the *public* event is malformed — which the caller quarantines rather than
-    /// retries, since the event will not change.
+    /// Returns the complete witness note on a match, `Ok(None)` when the note is not ours or pays
+    /// nothing (a zero amount), and an error only when the *public* event is malformed — which the
+    /// caller quarantines rather than retries, since the event will not change.
     pub(super) fn detect_owned_note(
         &self,
         candidate: &CurvyPendingNote,
@@ -99,13 +99,6 @@ impl RsCoreCurvyNoteDetector {
         // secret. Integrity is established separately by recomputing the note ID with the
         // SSA-derived public owner.
         for (id, address, scan_secret) in watched_allocations {
-            let expected_owner = match bjj_point(address) {
-                Ok(owner) => owner,
-                Err(error) => {
-                    tracing::warn!(allocation = ?id, %error, "skipping invalid local Curvy watch owner");
-                    continue;
-                }
-            };
             let spend_meta_key = spend_meta_key_dec(scan_secret.spend_meta_key());
             let view_secret = view_secret_hex(scan_secret);
             let matches = stealth::viewer_scan(
@@ -136,6 +129,15 @@ impl RsCoreCurvyNoteDetector {
                 continue;
             }
 
+            // The conversion runs a subgroup check (~3 ms), so it only runs for notes that passed the scan.
+            let expected_owner = match bjj_point(address) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    tracing::warn!(allocation = ?id, %error, "skipping invalid local Curvy watch owner");
+                    continue;
+                }
+            };
+
             let note = KnownOwner::new(expected_owner, shared_secret).note(
                 amount.into_inner(),
                 token.into_inner(),
@@ -144,6 +146,16 @@ impl RsCoreCurvyNoteDetector {
             );
             if note.id() == note_id.into_inner() {
                 let amount = U256::from_big_endian(&fr_to_biguint(&amount.into_inner()).to_bytes_be());
+                // A zero-amount note pays nothing, and a sweep refuses one as an input: recorded, it
+                // would block every sweep of the allocation. Honest Entries never send one.
+                if HoprBalance::from(amount).is_zero() {
+                    tracing::warn!(
+                        allocation = ?id,
+                        note_id = %candidate.note_id.0,
+                        "ignoring a zero-amount Curvy note sent to a PIX allocation"
+                    );
+                    return Ok(None);
+                }
                 return Ok(Some(DetectedCurvyNote {
                     deposit: OwnedCurvyDeposit {
                         id: *id,
@@ -325,7 +337,7 @@ mod tests {
 
     #[test]
     fn secp256k1_meta_key_round_trips_through_curvy_decimal_form() -> anyhow::Result<()> {
-        let (big_k, _) = stealth::get_meta("01", "02")?;
+        let (big_k, _) = stealth::get_meta(&"01".repeat(32), &"02".repeat(32))?;
         let key = public_key_from_dec(&big_k).map_err(anyhow::Error::msg)?;
         assert_eq!(spend_meta_key_dec(&key), big_k);
         Ok(())
@@ -333,10 +345,8 @@ mod tests {
 
     #[test]
     fn bn254_view_key_round_trips_through_curvy_decimal_form() -> anyhow::Result<()> {
-        let (_, big_v) = stealth::get_meta("01", "02")?;
-        let mut v = [0u8; 32];
-        v[31] = 2;
-        let view = Bn254Keypair::from_secret_be(&v)?;
+        let (_, big_v) = stealth::get_meta(&"01".repeat(32), &"02".repeat(32))?;
+        let view = Bn254Keypair::from_secret_be(&[2u8; 32])?;
         assert_eq!(view_key_dec(view.public()).map_err(anyhow::Error::msg)?, big_v);
         Ok(())
     }

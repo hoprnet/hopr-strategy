@@ -21,7 +21,7 @@
 //! | event | who | what this pool does |
 //! |---|---|---|
 //! | `DepositDataRequest` | Exit | mints `(K, V)`, **persists the secret**, returns the public half as [`CurvyDepositData`] |
-//! | `NewDepositAddress` | Entry | shields the float from the Safe on first use, then allocates the priced amount to the SSA owner, discoverable by `(K, V)` |
+//! | `NewDepositAddress` | Entry | allocates the priced amount to the SSA owner from the pool's funding, discoverable by `(K, V)` |
 //! | `DepositAddressReceived` | Exit | watches Blokli's note index with `v` until the allocation is committed and final |
 //! | `PrivateKeyRecovered` | Exit | withdraws the committed notes with the reconstructed key, to the Safe |
 //!
@@ -43,8 +43,8 @@
 //! permission module, ERC-777-`send`s it to Curvy's shield router, whose `tokensReceived` hook
 //! calls `directShield` in the same transaction; any failure reverts the `send`, leaving the float
 //! in the Safe. The only call the Safe makes is on wxHOPR, which every node Safe may call from
-//! deployment, so this needs **no** change to the Safe or its module — only the node's own chain key
-//! to sign the module call, which is why the builder takes one.
+//! deployment, so this needs **no** change to the Safe or its module: the node's chain API signs
+//! the module call with the node's own key, exactly as it does for a withdrawal.
 //!
 //! **Under `submission: relayer` the pool commits nothing.** The relayer refuses
 //! `commitPendingNotes`, and the deployment's shared batch-prover commits every pending note
@@ -80,13 +80,21 @@
 //!   `*.signet.zst` graph per circuit, digest-checked; a `CURVY_*_ZKEY` / `CURVY_*_GRAPH` pair per circuit overrides
 //!   the directory). All ten files ship with each SDK release. Without them the first deposit fails with "location is
 //!   not configured".
-//! * A **Safe with wxHOPR** (Entry): the shield is funded from it through the node's own chain API, like the plain
-//!   pool's deposits. The amount is [`CurvyDepositPoolConfig::initial_funding`], overridable through
-//!   [`INITIAL_FUNDING_ENV`], and it is shielded **lazily** — on the first deposit, not at startup — so a node that
-//!   never deposits never moves anything.
+//! * A **Safe with wxHOPR** (Entry): [`DepositPool::fund`] shields from it through the node's own chain API, like the
+//!   plain pool's deposits. The pool never funds itself: a deposit is a [`DepositPool::pool_transfer`] from the
+//!   funding, and when the funding runs out the deposit fails with a typed error that [`is_out_of_funding`] recognises
+//!   until whoever decides to fund — the strategy's funding policy, or an operator — calls `fund` again.
+//!   [`DepositPool::available_balance`] is what is left to allocate.
 //! * A **state file** ([`CurvyDepositPoolConfig::state_path`]) that survives restarts: it holds the node's Curvy
 //!   identity, the funding notes, every discovered note and the scan secrets. Losing it loses the ability to sweep what
 //!   has not been swept yet.
+//! * The **PIX recovery password**,
+//!   [`PixStrategyConfig::pix_recovery_password`](crate::pix::strategy::PixStrategyConfig::pix_recovery_password) or,
+//!   failing that, the environment variable named by
+//!   [`PixStrategyConfig::pix_recovery_password_env`](crate::pix::strategy::PixStrategyConfig::pix_recovery_password_env).
+//!   The identity and the scan secrets in the state file are sealed under it, so a copy of the file is not spending
+//!   authority over the float. It must be the same on every start: a different one is refused, and losing it loses the
+//!   identity that owns the float. See `state` for the scheme.
 //!
 //! ### Restarts and synchronization
 //!
@@ -105,7 +113,7 @@
 mod detect;
 pub mod indexer;
 mod lifecycle;
-mod module;
+mod notes_cache;
 pub mod relayer;
 mod sdk;
 mod state;
@@ -120,20 +128,24 @@ use curvy_core::{eddsa::ScalarSigningKey, field::fr_to_be_32, stealth, witness::
 pub use detect::RsCoreCurvyNoteDetector;
 use futures::future::BoxFuture;
 use hopr_api::{
-    chain::{BatchOutcomes, ChainWriteAccountOperations, DepositNotification, DepositPool},
+    chain::{
+        BatchOutcomes, ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
+        SubmissionFailure,
+    },
     node::{HasChainApi, PixAddressId, PixDepositData},
     types::{
+        chain::prelude::Erc777Payload,
         crypto::prelude::{
             BjjKeypair, BjjPublicKey, Bn254Keypair, CURVY_SCAN_PUBLIC_KEY_SIZE, CurvyScanPublicKey, CurvyScanSecret,
             Keypair,
         },
-        primitive::prelude::{Address, HoprBalance, IntoEndian, U256},
+        primitive::prelude::{Address, HoprBalance, IntoEndian, U256, WxHOPR},
     },
 };
 pub use lifecycle::{BlokliIndex, CurvyIndexSource, PendingNotesPage};
 pub use sdk::{
-    CurvyChainEndpoints, CurvySdkAdapter, DirectShielder, PortalFunder, RsSdkCurvyAdapter, RsSdkCurvyAdapterConfig,
-    RsSdkCurvyAdapterError,
+    Confirmed, CurvyChainEndpoints, CurvySdkAdapter, DirectShielder, PortalFunder, RsSdkCurvyAdapter,
+    RsSdkCurvyAdapterConfig, RsSdkCurvyAdapterError, ShieldFailure, ShieldResend,
 };
 use serde_with::{DisplayFromStr, serde_as};
 pub use state::{CurvyDepositState, CurvyEventKind, CurvyStateError, RedbCurvyDepositState};
@@ -181,19 +193,17 @@ impl crate::pix::DepositAddressOf<PoolKeypair> for DepositAddress {}
 // Config
 // ---------------------------------------------------------------------------
 
-/// Environment variable that overrides [`CurvyDepositPoolConfig::initial_funding`].
-///
-/// The shield is the one Safe debit this pool makes, and a deployment may size it per run rather
-/// than per config file — the PIX soak test, for one, budgets the Entry to the wxHOPR it expects
-/// to see leave the Safe.
-pub const INITIAL_FUNDING_ENV: &str = "HOPRD_CURVY_INITIAL_FUNDING";
-
 /// Environment variable that overrides [`CurvyDepositPoolConfig::shielding`].
 ///
 /// Accepts `direct` or `portal`. Present for the same reason as [`SUBMISSION_ENV`]: the
 /// localcluster harness builds its PIX stanza from the *plain* pool's config type, so a
 /// Curvy-only YAML key is unreachable from there.
 pub const SHIELDING_ENV: &str = "HOPRD_CURVY_SHIELDING";
+/// Removed with the pool's implicit funding; still looked at so that a leftover value is reported.
+#[deprecated(
+    note = "the pool never funds itself; configure the strategy's `funding` policy or call `DepositPool::fund`"
+)]
+pub const INITIAL_FUNDING_ENV: &str = "HOPRD_CURVY_INITIAL_FUNDING";
 
 /// Environment variable that overrides [`CurvyDepositPoolConfig::submission`].
 ///
@@ -233,7 +243,7 @@ pub enum CurvyNoteSource {
     /// Curvy's shared indexer for the deployment (`/sync` on the gateway named by
     /// [`CurvyDepositPoolConfig::curvy_indexer_url`]). Ready as soon as that service is; useful
     /// when the node's Blokli has not indexed Curvy, or is still catching up. See
-    /// [`indexer`](self::indexer).
+    /// [`indexer`].
     CurvyIndexer,
 }
 
@@ -324,8 +334,12 @@ fn default_max_deposit_tracking_time() -> Duration {
     Duration::from_secs(60)
 }
 
-fn default_initial_funding() -> HoprBalance {
-    HoprBalance::new_base(100)
+fn default_max_funding_time() -> Duration {
+    Duration::from_secs(300)
+}
+
+fn default_direct_shield_settle_grace() -> Duration {
+    sdk::DEFAULT_SHIELD_SETTLE_GRACE
 }
 
 fn default_operator_key_env() -> String {
@@ -396,6 +410,14 @@ pub struct CurvyDepositPoolConfig {
     #[default(default_blokli_url())]
     pub blokli_url: Url,
 
+    /// The address both of the pool's Blokli clients connect to for `blokli_url`'s host instead of
+    /// asking system DNS, e.g. `10.0.0.1:443`, for an embedder whose system DNS is unusable while
+    /// it holds the traffic. `Host` and TLS SNI keep the hostname. Port `0` means the URL's port,
+    /// and a port spelled out in `blokli_url` always wins (reqwest's rule, as for the node's own
+    /// override). Default: `None`.
+    #[serde(default)]
+    pub blokli_dns_override: Option<std::net::SocketAddr>,
+
     /// How long [`DepositPool::notify_deposit`]'s future waits for the allocation to be committed
     /// and final before resolving to an error. Default: 60 seconds.
     ///
@@ -405,6 +427,48 @@ pub struct CurvyDepositPoolConfig {
     #[serde(with = "humantime_serde", default = "default_max_deposit_tracking_time")]
     #[validate(custom(function = "validate_min_1sec"))]
     pub max_deposit_tracking_time: Duration,
+
+    /// How long [`DepositPool::fund`] keeps waiting out lag — a relayed aggregation still settling
+    /// ahead of the shield, a chain read served from behind, a direct shield settling or confirmed
+    /// but not yet indexed — before it fails. Default: 5 minutes.
+    ///
+    /// A budget of its own, apart from `max_deposit_tracking_time`: that one is sized for how
+    /// soon a deposit should fail, this one for how long the Safe's funding is worth waiting for,
+    /// and tuning the first down must not make funding give up. A funding that fails here is
+    /// retried by the next flush, and the deposits it was for fail on their own.
+    #[default(default_max_funding_time())]
+    #[serde(with = "humantime_serde", default = "default_max_funding_time")]
+    #[validate(custom(function = "validate_min_1sec"))]
+    pub max_funding_time: Duration,
+
+    /// How long a shield whose outcome is unknown, or whose confirmation has not shown, is waited
+    /// for before it is sent again. Default: three minutes (`DEFAULT_SHIELD_SETTLE_GRACE`).
+    ///
+    /// Governs both shield modes, and keeps its name for config compatibility. A direct shield
+    /// — handed to the chain, then no answer, or a crash in between — is reported as settling
+    /// within the grace, and after it a note still missing is shielded again, which pays `top_up`
+    /// a second time if the first transaction lands after all. A portal funding is not sent again
+    /// automatically past the grace: a first copy that lands after all would leave twice the
+    /// amount in the portal, which cannot be shielded, so funding reports it unresolved and the
+    /// operator checks the portal.
+    ///
+    /// The grace bounds in-call waiting too: funding waits out a shield that has not shown only
+    /// until the grace ends, whatever `max_funding_time` allows, so that sending it again is
+    /// only ever decided by a later call, never inside one funding's retry loop.
+    ///
+    /// A finality allowance chosen by the operator, not derived: it covers Gnosis finality plus a
+    /// slow block and the aggregator indexing the note. The connector gives a transaction its
+    /// chain's finality times its block time times a multiplier of 2 to confirm, and tracks it for
+    /// 5 minutes (Blokli's tracking timeout and the connector's nonce-gap tolerance) before giving
+    /// up on a dropped one, so the grace is shorter than that window. That is the trade-off: a
+    /// crash mid-shield followed by a restart between the grace and 5 minutes later sends the
+    /// direct shield again while the mempool may still land the first copy, which pays `top_up`
+    /// twice. Raise it to close that gap at the cost of a longer wait before a lost shield is
+    /// replaced.
+    #[default(default_direct_shield_settle_grace())]
+    #[serde(with = "humantime_serde", default = "default_direct_shield_settle_grace")]
+    #[validate(custom(function = "validate_min_1sec"))]
+    pub direct_shield_settle_grace: Duration,
 
     /// The Curvy vault token id of wxHOPR. Default: unset, and the pool resolves it through
     /// Blokli. Overridden by [`TOKEN_ENV`].
@@ -425,16 +489,6 @@ pub struct CurvyDepositPoolConfig {
     #[serde(default)]
     #[validate(range(min = 1))]
     pub token: Option<u64>,
-
-    /// wxHOPR shielded from the Safe into the private pool on the first deposit, gross of the
-    /// deployment's shield fees. Default: 100 wxHOPR. Overridden by [`INITIAL_FUNDING_ENV`].
-    ///
-    /// Deposits are allocated out of this until it runs out, at which point they fail with
-    /// [`StrategyError::CriteriaNotSatisfied`]; the pool does not top itself up.
-    #[default(default_initial_funding())]
-    #[serde_as(as = "DisplayFromStr")]
-    #[serde(default = "default_initial_funding")]
-    pub initial_funding: HoprBalance,
 
     /// Where the pool's durable state lives. Default: `curvy-pix-<node address>.redb` in the
     /// working directory — the address keeps two nodes started from one directory apart.
@@ -494,6 +548,14 @@ pub struct CurvyDepositPoolConfig {
     #[default(default_safe_multisend_address())]
     #[serde(default = "default_safe_multisend_address")]
     pub safe_multisend_address: Address,
+    /// Removed: the pool never funds itself. Kept so that a leftover setting is reported rather
+    /// than ignored; see [`CurvyDepositPool::new`].
+    #[deprecated(
+        note = "the pool never funds itself; configure the strategy's `funding` policy or call `DepositPool::fund`"
+    )]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_funding: Option<HoprBalance>,
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +688,11 @@ pub enum CurvyDepositPoolError {
          state_path for a new deployment"
     )]
     ReconciliationPending,
+    #[error("the Safe holds {safe_balance}, less than the {requested} the pool refill asks for")]
+    SafeBalanceTooLow {
+        safe_balance: HoprBalance,
+        requested: HoprBalance,
+    },
     #[error("Curvy indexer query failed: {0}")]
     Indexer(String),
     #[error("timed out waiting for a Curvy deposit to be committed")]
@@ -636,6 +703,268 @@ pub enum CurvyDepositPoolError {
         "Curvy pool-to-pool transfer is not supported; PIX settlement withdraws reconstructed deposits to the Safe"
     )]
     UnsupportedPoolTransfer,
+    /// A transfer from the funding was asked for without an amount.
+    #[error("a transfer from the funding needs an amount: an allocation is paid from one funding note plus fees")]
+    FundingTransferNeedsAmount,
+}
+
+impl CurvyDepositPoolError {
+    /// Whether this error proves the failed deposit moved no funds.
+    ///
+    /// See [`StrategyError::moved_no_funds`] for the contract. The bar is deliberately high:
+    /// a `false` here costs one window of budget, a wrong `true` under-counts real spend against
+    /// a safety limit.
+    pub fn moved_no_funds(&self) -> bool {
+        match self {
+            // Both are refusals made before this item's aggregation could be submitted. A
+            // failure raised after an earlier chunk was submitted arrives as
+            // `AfterSubmission`, so it is not mistaken for one of these.
+            Self::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+                Some(
+                    sdk::RsSdkCurvyAdapterError::NoFunding { .. }
+                    | sdk::RsSdkCurvyAdapterError::AllocationCancelled
+                    | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. },
+                ) => true,
+                Some(sdk::RsSdkCurvyAdapterError::Sdk(error)) => is_pre_submission_refusal(&error.to_string()),
+                _ => false,
+            },
+            // A batch item rejected for naming another allocation never joined `allocate`, and a
+            // funding transfer with no amount is refused before the adapter is touched.
+            Self::MismatchedDepositData { .. } | Self::FundingTransferNeedsAmount | Self::SafeBalanceTooLow { .. } => {
+                true
+            }
+            // Everything else is ambiguous: `Adapter` usually wraps a submitted aggregation whose
+            // outcome was lost, and the rest leave the allocation in a state a later retry can
+            // still spend.
+            Self::State(_)
+            | Self::InvalidReconstructedSecret(_)
+            | Self::MissingScanSecret(_)
+            | Self::WatcherStopped
+            | Self::ReconciliationPending
+            | Self::Indexer(_)
+            | Self::DepositTimeout
+            | Self::ScanIdentity(_)
+            | Self::UnsupportedPoolTransfer => false,
+        }
+    }
+
+    /// Whether this error is the refill refused up front because the Safe cannot pay it: nothing
+    /// was sent, so it is not a failed funding, and the refill stays owed until the Safe holds enough.
+    pub(crate) fn is_safe_balance_too_low(&self) -> bool {
+        matches!(self, Self::SafeBalanceTooLow { .. })
+    }
+
+    /// Whether this error only means an earlier Curvy operation still has to be reconciled.
+    ///
+    /// Nothing about this deposit failed: the pool refuses to start another aggregation until the
+    /// previous one's outcome is known, and a later flush goes through once it is. A consumer
+    /// counting failed deposits must not count this one, and the spend reservation stays because
+    /// the earlier operation may still have moved funds.
+    pub(crate) fn is_reconciliation_pending(&self) -> bool {
+        match self {
+            // The recovery state is not confirmed by the endpoint yet.
+            Self::ReconciliationPending => true,
+            Self::Adapter(error) => matches!(
+                error.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
+                Some(
+                    sdk::RsSdkCurvyAdapterError::AmbiguousAllocation
+                        | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
+                        | sdk::RsSdkCurvyAdapterError::RelayFinalityPending
+                        | sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(_)
+                )
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether this error means the shielded pool has no funding left to allocate from.
+    ///
+    /// Distinct from [`Self::moved_no_funds`], which is also true for a malformed payload or a
+    /// pre-submission refusal such as a fee-collector mismatch. A consumer watching for
+    /// exhaustion — the expected end of a run — should ask this rather than treat every
+    /// fund-free failure as one.
+    ///
+    /// ```
+    /// # use hopr_strategy::pix::pools::curvy::CurvyDepositPoolError;
+    /// let drained = CurvyDepositPoolError::Adapter(
+    ///     hopr_strategy::pix::pools::curvy::RsSdkCurvyAdapterError::NoFunding { required: 10 }.into(),
+    /// );
+    /// assert!(drained.is_out_of_funding());
+    /// ```
+    pub fn is_out_of_funding(&self) -> bool {
+        let Self::Adapter(error) = self else {
+            return false;
+        };
+        match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+            Some(sdk::RsSdkCurvyAdapterError::NoFunding { .. }) => true,
+            // A drain that followed an earlier chunk keeps its meaning through the tag, so it is
+            // still recognisable as exhaustion even though it is no longer refundable.
+            Some(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission { out_of_funding, .. }
+                | sdk::RsSdkCurvyAdapterError::BeforeSubmission { out_of_funding, .. },
+            ) => *out_of_funding,
+            _ => false,
+        }
+    }
+}
+
+/// Whether a failed allocation means the pool has no funding left, for a caller holding a
+/// [`StrategyError`].
+///
+/// [`CurvyDepositPoolError::is_out_of_funding`] on the wrapped error; anything else is `false`.
+/// ```
+/// # use hopr_strategy::errors::StrategyError;
+/// # use hopr_strategy::pix::pools::curvy::{CurvyDepositPoolError, RsSdkCurvyAdapterError};
+/// let drained = StrategyError::other(CurvyDepositPoolError::Adapter(
+///     RsSdkCurvyAdapterError::NoFunding { required: 10 }.into(),
+/// ));
+/// assert!(hopr_strategy::pix::pools::curvy::is_out_of_funding(&drained));
+/// assert!(!hopr_strategy::pix::pools::curvy::is_out_of_funding(
+///     &StrategyError::CriteriaNotSatisfied
+/// ));
+/// ```
+pub fn is_out_of_funding(error: &StrategyError) -> bool {
+    match error {
+        StrategyError::Other(error) => error
+            .downcast_ref::<CurvyDepositPoolError>()
+            .is_some_and(CurvyDepositPoolError::is_out_of_funding),
+        _ => false,
+    }
+}
+
+/// Reproduces a pool-level error for one batch item, keeping the class a refund keys on.
+///
+/// `StrategyError` is not `Clone`. `allocate` returns `Other(CurvyDepositPoolError)`, which is
+/// rebuilt faithfully; anything else is stringified, which degrades to "ambiguous" — the safe
+/// direction for a refund.
+fn clone_error(error: &StrategyError) -> StrategyError {
+    match error {
+        StrategyError::CriteriaNotSatisfied => StrategyError::CriteriaNotSatisfied,
+        StrategyError::Other(error) => match error.downcast_ref::<CurvyDepositPoolError>() {
+            Some(curvy) => curvy_clone(curvy).into(),
+            None => StrategyError::other(anyhow::anyhow!("{error}")),
+        },
+        other => StrategyError::other(anyhow::anyhow!("{other}")),
+    }
+}
+
+/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
+/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
+/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
+fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
+    let adapter = match error {
+        StrategyError::Other(error) => match error.downcast_ref::<CurvyDepositPoolError>() {
+            Some(CurvyDepositPoolError::Adapter(adapter)) => adapter.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
+        source,
+        out_of_funding,
+        settled,
+        unsubmitted,
+    }) = adapter
+    {
+        if settled.contains(&id) {
+            return Ok((id, ()));
+        }
+        if unsubmitted.contains(&id) {
+            return Err(CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::BeforeSubmission {
+                    source: anyhow::anyhow!("{source}"),
+                    out_of_funding: *out_of_funding,
+                }
+                .into(),
+            )
+            .into());
+        }
+    }
+    Err(clone_error(error))
+}
+
+/// Rebuilds a [`CurvyDepositPoolError`]. Only the variants that can reach a batch outcome are
+/// reproduced; the rest become an opaque `Adapter` error, which is ambiguous.
+fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
+    match error {
+        CurvyDepositPoolError::MismatchedDepositData { expected, actual } => {
+            CurvyDepositPoolError::MismatchedDepositData {
+                expected: *expected,
+                actual: *actual,
+            }
+        }
+        // Rebuilt from its own type, not its Display string: `moved_no_funds` and
+        // `is_reconciliation_pending` downcast, so a string would erase the classification and a
+        // fund-free batch would never refund, nor a pending one be counted as pending.
+        CurvyDepositPoolError::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+            Some(sdk::RsSdkCurvyAdapterError::NoFunding { required }) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::NoFunding { required: *required }.into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                source,
+                out_of_funding,
+                settled,
+                unsubmitted,
+            }) => CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                    source: anyhow::anyhow!("{source}"),
+                    out_of_funding: *out_of_funding,
+                    settled: settled.clone(),
+                    unsubmitted: unsubmitted.clone(),
+                }
+                .into(),
+            ),
+            Some(sdk::RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding }) => {
+                CurvyDepositPoolError::Adapter(
+                    sdk::RsSdkCurvyAdapterError::BeforeSubmission {
+                        source: anyhow::anyhow!("{source}"),
+                        out_of_funding: *out_of_funding,
+                    }
+                    .into(),
+                )
+            }
+            Some(sdk::RsSdkCurvyAdapterError::Sdk(inner)) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("{inner}")).into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::AllocationCancelled) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::AllocationCancelled.into())
+            }
+            // The pending classes travel per item too, or a batched flush reports the wait as a
+            // failed deposit.
+            Some(sdk::RsSdkCurvyAdapterError::AmbiguousAllocation) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::AmbiguousAllocation.into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::RelayAttemptLimit) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::RelayAttemptLimit.into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::RelayFinalityPending) => {
+                CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::RelayFinalityPending.into())
+            }
+            Some(sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason)) => CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason.clone()).into(),
+            ),
+            _ => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{error}")),
+        },
+        CurvyDepositPoolError::ReconciliationPending => CurvyDepositPoolError::ReconciliationPending,
+        other => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{other}")),
+    }
+}
+
+/// Whether an SDK error is a refusal the SDK raised *before* submitting an aggregation.
+///
+/// Matched on text because the SDK reports these as opaque `anyhow` messages. All of them are
+/// local validation in `build_pix_aggregation`: nothing is signed, no nonce is spent and no
+/// attempt is journalled. Anything not listed stays ambiguous, so a submitted-but-lost outcome
+/// stays counted.
+pub(crate) fn is_pre_submission_refusal(message: &str) -> bool {
+    message.contains("fee-collector identity does not own the aggregator's feeNotePublicKey")
+        || message.contains("PIX aggregation requires")
+        || message.contains("PIX allocation amounts must be non-zero")
+        || message.contains("PIX allocation owner must differ from the funding account")
+        || message.contains("PIX aggregation input is not owned by the funding account")
+        || message.contains("PIX aggregation inputs must")
+        || message.contains("PIX relayer note must carry a non-zero gas reimbursement")
+        || message.contains("PIX relayer owner must differ from the funding account")
 }
 
 impl From<CurvyDepositPoolError> for StrategyError {
@@ -651,40 +980,53 @@ impl From<CurvyDepositPoolError> for StrategyError {
 /// in one atomic call. Routing it through an EOA first would work equally well on chain and would
 /// put the node's whole PIX budget behind a hot key.
 ///
-/// Signed with the node's own chain key, which is what the module's `nodeOnly` check requires —
-/// no new key material. See [`module::SafeModuleSubmitter`] for the nonce it shares with the
-/// node's connector, and why that is safe.
-fn safe_direct_shielder<C>(client: Arc<C>, chain_key: hopr_api::ChainKeypair, module_address: Address) -> DirectShielder
+/// [`ChainWriteAccountOperations::send_erc777`] settles through the Safe module like
+/// [`withdraw`](ChainWriteAccountOperations::withdraw) does for [`safe_funder`], so the shield goes
+/// through the node's own transaction sequencer.
+///
+/// The chain API must implement [`ChainWriteAccountOperations::submission_failure`] (the connector
+/// does; a type that wraps it must forward it, as `&`, `Box` and `Arc` do through `auto_impl`): the
+/// trait's default classifies every failure as unknown, which would hold the float through the
+/// whole settle grace for a transaction that was never sent.
+fn safe_direct_shielder<Api>(api: Api) -> DirectShielder
 where
-    C: blokli_client::api::BlokliQueryClient + blokli_client::api::BlokliTransactionClient + Send + Sync + 'static,
+    Api: ChainWriteAccountOperations + Clone + Send + Sync + 'static,
 {
-    let submitter = Arc::new(module::SafeModuleSubmitter::new(client, chain_key, module_address));
-    Arc::new(
-        move |calldata: Vec<u8>,
-              token: Address,
-              router: Address,
-              aggregator: Address,
-              gross: u128,
-              landed: sdk::ShieldLanded| {
-            let submitter = Arc::clone(&submitter);
-            Box::pin(async move {
-                let call = module::encode_safe_router_shield(&token, &router, &aggregator, gross, &calldata)
-                    .map_err(|error| error.to_string())?;
-                submitter
-                    .submit(call, SAFE_DIRECT_SHIELD_GAS, landed)
-                    .await
-                    .map_err(|error| error.to_string())
-            }) as BoxFuture<'static, Result<(), String>>
-        },
-    )
+    Arc::new(move |payload: Erc777Payload, router: Address, gross: u128| {
+        let api = api.clone();
+        Box::pin(async move {
+            // Enqueueing only hands the transaction to the sequencer. Whether it is broadcast —
+            // every refusal by Blokli or the RPC node — comes with the confirmation, so the two
+            // are classified alike.
+            let pending = api
+                .send_erc777(HoprBalance::from(U256::from(gross)), &router, &payload)
+                .await
+                .map_err(|error| ShieldFailure::NotSubmitted(error.to_string()))?;
+            match pending.await {
+                Ok(tx) => {
+                    tracing::info!(%tx, %router, gross, "the direct shield confirmed on chain");
+                    Ok(Confirmed { tx: tx.to_string() })
+                }
+                Err(error) => Err(shield_failure(&api, &error)),
+            }
+        }) as BoxFuture<'static, Result<Confirmed, ShieldFailure>>
+    })
 }
 
-/// Gas for the routed shield: the ERC-777 `send`, the router's hook and the shield it makes.
-///
-/// The shield is a Groth16-free call — the proving happens off chain — but it deploys nothing and
-/// writes one pending note, so this is generous rather than measured. An over-estimate costs
-/// nothing but the block's unused gas.
-const SAFE_DIRECT_SHIELD_GAS: u64 = 1_500_000;
+/// What a failed shield transaction, direct or the portal's funding, leaves the float in: the chain
+/// API's own answer, [`ChainWriteAccountOperations::submission_failure`], where the table of what
+/// each error means now lives.
+fn shield_failure<Api>(api: &Api, error: &Api::Error) -> ShieldFailure
+where
+    Api: ChainWriteAccountOperations,
+{
+    let reason = error.to_string();
+    match api.submission_failure(error) {
+        SubmissionFailure::NotSubmitted => ShieldFailure::NotSubmitted(reason),
+        SubmissionFailure::Reverted => ShieldFailure::Reverted { reason },
+        SubmissionFailure::Unknown => ShieldFailure::Unconfirmed(reason),
+    }
+}
 
 /// How long a single relayer HTTP request may take.
 ///
@@ -702,12 +1044,25 @@ where
     Api: ChainWriteAccountOperations + Clone + Send + Sync + 'static,
 {
     Arc::new(
-        move |portal: Address, amount: HoprBalance| -> BoxFuture<'static, Result<(), String>> {
+        move |portal: Address, amount: HoprBalance| -> BoxFuture<'static, Result<Confirmed, ShieldFailure>> {
             let api = api.clone();
             Box::pin(async move {
-                let pending = api.withdraw(amount, &portal).await.map_err(|error| error.to_string())?;
-                pending.await.map_err(|error| error.to_string())?;
-                Ok(())
+                // As for the direct shield: the call itself only hands the transaction to the
+                // sequencer, so an error from it is from before anything was handed over (the
+                // connector's `withdraw` and `send_erc777` share one `send_tx`). Whether it is
+                // broadcast — every refusal by Blokli or the RPC node — comes with the
+                // confirmation, which is classified like the direct shield's.
+                let pending = api
+                    .withdraw(amount, &portal)
+                    .await
+                    .map_err(|error| ShieldFailure::NotSubmitted(error.to_string()))?;
+                match pending.await {
+                    Ok(tx) => {
+                        tracing::info!(%tx, %portal, "the portal funding confirmed on chain");
+                        Ok(Confirmed { tx: tx.to_string() })
+                    }
+                    Err(error) => Err(shield_failure(&api, &error)),
+                }
             })
         },
     )
@@ -715,6 +1070,22 @@ where
 
 /// How long one request to Curvy's indexer may take.
 pub(super) const INDEXER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many Blokli note lookups one reconciliation check keeps in flight.
+///
+/// Every lookup is a round trip of a few hundred milliseconds up to over a second, and the check
+/// asks about every owned, funding and pending note. Asked one at a time, a journal of a dozen
+/// notes takes longer than the Exit's 3 s deposit-data deadline. Eight overlaps those waits
+/// without turning one check into a burst against Blokli.
+pub(super) const NOTE_CHECK_CONCURRENCY: usize = 8;
+
+/// The first wait between two attempts of the startup reconciliation.
+const RECONCILE_RETRY_MIN: Duration = Duration::from_secs(1);
+
+/// The longest wait between two attempts of the startup reconciliation. The wait doubles from
+/// [`RECONCILE_RETRY_MIN`] up to this, so an endpoint that stays down is asked about once a
+/// minute rather than hammered.
+const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The production note index: whichever [`CurvyNoteSource`] the config selected.
 pub enum NoteIndex {
@@ -790,9 +1161,16 @@ pub struct CurvyDepositPool<N, I = NoteIndex, A = RsSdkCurvyAdapter<BlokliClient
     adapter: Arc<A>,
     tracker: Arc<CurvyLifecycleTracker<S>>,
     cfg: CurvyDepositPoolConfig,
-    initial_funding: HoprBalance,
-    reconciled: tokio::sync::OnceCell<()>,
+    /// Set once the durable state has been checked against the endpoint. Shared (an [`Arc`]) with
+    /// the startup task, which must not hold the pool itself; see [`Self::start_reconciliation`].
+    reconciled: Arc<tokio::sync::OnceCell<()>>,
+    /// The startup reconciliation task, aborted on drop like `watcher`.
+    reconciler: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     watcher: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes this pool's miss path of `generate_deposit_data`, because `store_scan_secret`
+    /// replaces an existing secret. It does not protect callers that write the state outside this
+    /// pool.
+    scan_secret_init: tokio::sync::Mutex<()>,
 }
 
 impl<N> CurvyDepositPool<N>
@@ -800,17 +1178,137 @@ where
     N: HasChainApi + Send + Sync + 'static,
 {
     /// Creates the production pool: a Blokli client from `cfg.blokli_url`, the state file from
-    /// `cfg.state_path`, the operator key from the environment, and the Safe as the shield's
-    /// funding source.
+    /// `cfg.state_path` sealed under `state_password` (the PIX recovery password, see
+    /// [`PixStrategyConfig::pix_recovery_password`](crate::pix::strategy::PixStrategyConfig::pix_recovery_password)),
+    /// the operator key from the environment, and the Safe as the shield's funding source.
     ///
     /// Fails — rather than deferring to the first deposit — when the operator key is not set, the
-    /// state file cannot be opened, an environment override does not parse, or direct shielding is
-    /// given a key that is not the node's.
-    pub fn new(
+    /// state file cannot be opened, or an environment override does not parse.
+    ///
+    /// Inside a Tokio runtime it also starts reconciling the durable state with the endpoint in
+    /// the background, retrying until it passes, so that the first deposit-data request does not
+    /// spend the Exit's 3 s deadline on it.
+    ///
+    /// No chain key is taken: a direct shield is submitted by the node's chain API, which signs
+    /// with the node's own key, and the portal path signs with the operator key from the
+    /// environment.
+    ///
+    /// # Migrating from 8.x
+    ///
+    /// 8.x took the node's chain key as the second argument, and shielded `initial_funding` on its
+    /// own when the first deposit found the pool empty. Neither is the case any more: nothing is
+    /// shielded until something calls [`DepositPool::fund`], whether the strategy's `funding`
+    /// policy ([`PixFundingPolicy`](crate::pix::strategy::PixFundingPolicy)) or the caller, and a
+    /// pool that is never funded fails every deposit for want of funding.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use hopr_api::{chain::DepositPool, node::HasChainApi, types::primitive::prelude::HoprBalance};
+    /// use hopr_strategy::{
+    ///     errors::StrategyError,
+    ///     pix::pools::curvy::{CurvyDepositPool, CurvyDepositPoolConfig},
+    /// };
+    ///
+    /// async fn open_funded<N>(
+    ///     node: Arc<N>,
+    ///     cfg: CurvyDepositPoolConfig,
+    ///     password: &str,
+    ///     top_up: HoprBalance,
+    /// ) -> Result<CurvyDepositPool<N>, StrategyError>
+    /// where
+    ///     N: HasChainApi + Send + Sync + 'static,
+    /// {
+    ///     // 8.x: `CurvyDepositPool::new(node, node_key, cfg, password)`.
+    ///     let pool = CurvyDepositPool::new(node, cfg, password)?;
+    ///     // Shields `top_up` from the Safe, gross of the shield fee.
+    ///     pool.fund(top_up).await?;
+    ///     Ok(pool)
+    /// }
+    /// ```
+    pub fn new(node: Arc<N>, cfg: CurvyDepositPoolConfig, state_password: &str) -> Result<Self, StrategyError> {
+        Self::build(node, cfg, state_password, None)
+    }
+
+    /// Stops a closed Session's allocations before submission; without it a cancelled deposit runs to its end.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hopr_api::node::HasChainApi;
+    /// # use hopr_strategy::pix::{
+    /// #     pools::curvy::{CurvyDepositPool, CurvyDepositPoolConfig},
+    /// #     strategy::{PixStrategy, PixStrategyConfig},
+    /// # };
+    /// # fn open<N>(node: Arc<N>, cfg: CurvyDepositPoolConfig, password: &str) -> anyhow::Result<()>
+    /// # where
+    /// #     N: HasChainApi + Send + Sync + 'static,
+    /// # {
+    /// let builder = PixStrategy::new(PixStrategyConfig::default());
+    /// let pool = CurvyDepositPool::new(node, cfg, password)?.with_deposit_cancel(builder.deposit_cancel());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_deposit_cancel(self, cancel: crate::pix::strategy::PixDepositCancel) -> Self {
+        self.adapter.attach_deposit_cancel(cancel);
+        self
+    }
+
+    /// [`Self::new`], but the requests to the Curvy relayer and the Curvy indexer go through
+    /// `http`, for example to send them from a given local address or through a proxy, outside a
+    /// tunnel. Blokli traffic does not use it; see [`CurvyDepositPoolConfig::blokli_dns_override`].
+    /// Timeouts are the same as under [`Self::new`].
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hopr_api::node::HasChainApi;
+    /// # use hopr_strategy::{
+    /// #     errors::StrategyError,
+    /// #     pix::pools::curvy::{CurvyDepositPool, CurvyDepositPoolConfig},
+    /// # };
+    /// # fn open<N>(node: Arc<N>, cfg: CurvyDepositPoolConfig, password: &str) -> anyhow::Result<CurvyDepositPool<N>>
+    /// # where
+    /// #     N: HasChainApi + Send + Sync + 'static,
+    /// # {
+    /// let http = reqwest::Client::builder()
+    ///     .local_address("192.0.2.10".parse::<std::net::IpAddr>()?)
+    ///     .build()?;
+    /// Ok(CurvyDepositPool::with_http_client(node, cfg, password, http)?)
+    /// # }
+    /// ```
+    pub fn with_http_client(
         node: Arc<N>,
-        node_key: hopr_api::ChainKeypair,
-        mut cfg: CurvyDepositPoolConfig,
+        cfg: CurvyDepositPoolConfig,
+        state_password: &str,
+        http: reqwest::Client,
     ) -> Result<Self, StrategyError> {
+        Self::build(node, cfg, state_password, Some(http))
+    }
+
+    fn build(
+        node: Arc<N>,
+        mut cfg: CurvyDepositPoolConfig,
+        state_password: &str,
+        http: Option<reqwest::Client>,
+    ) -> Result<Self, StrategyError> {
+        // The pool never funds itself any more. Without `deny_unknown_fields` (see the config
+        // docs) a leftover setting would be ignored without a word, and the first deposit would
+        // fail for want of funding with nothing pointing at the setting.
+        #[allow(deprecated)]
+        let leftover_initial_funding = cfg.initial_funding.is_some();
+        if leftover_initial_funding {
+            tracing::warn!(
+                "`initial_funding` is no longer read: the pool never funds itself; configure the strategy's `funding` \
+                 policy or fund the pool through the node API"
+            );
+        }
+        #[allow(deprecated)]
+        let leftover_env = INITIAL_FUNDING_ENV;
+        if std::env::var_os(leftover_env).is_some() {
+            tracing::warn!(
+                "{leftover_env} is no longer read: the pool never funds itself; configure the strategy's `funding` \
+                 policy or fund the pool through the node API"
+            );
+        }
         // Environment overrides are applied before validation, so an override that contradicts
         // the file is caught here rather than at the first deposit.
         if let Ok(raw) = std::env::var(SHIELDING_ENV) {
@@ -840,15 +1338,6 @@ where
         StrategyError::validate_config(&cfg)?;
         // After the overrides, so an env-selected mode is judged rather than the file's default.
         validate_mode_requirements(&cfg)?;
-        // The Safe module's `nodeOnly` check rejects any other signer, so a foreign key would pass
-        // startup and then make every direct shield revert. The portal path never signs with it.
-        if cfg.shielding == CurvyShielding::Direct && node_key.public().to_address() != node.identity().node_address {
-            return Err(StrategyError::InvalidConfiguration(format!(
-                "direct shielding signs with the node key, but the given key belongs to {} while the node is {}",
-                node_key.public().to_address(),
-                node.identity().node_address
-            )));
-        }
 
         // Portal deployment is self-signed even when proofs go through the relayer.
         let operator_key = if cfg.submission == CurvySubmission::Operator || cfg.shielding == CurvyShielding::Portal {
@@ -862,40 +1351,38 @@ where
         } else {
             String::new()
         };
-        let initial_funding = match std::env::var(INITIAL_FUNDING_ENV) {
-            Ok(raw) => HoprBalance::from_str(&raw).map_err(|error| {
-                StrategyError::InvalidConfiguration(format!("{INITIAL_FUNDING_ENV} must be a wxHOPR amount: {error}"))
-            })?,
-            Err(_) => cfg.initial_funding,
-        };
         let state_path = cfg
             .state_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(format!("curvy-pix-{}.redb", node.identity().node_address)));
-        let state = RedbCurvyDepositState::open(&state_path)
+        let state = RedbCurvyDepositState::open(&state_path, state_password)
             .map_err(|error| StrategyError::other(anyhow::anyhow!("{}: {error}", state_path.display())))?;
-        let blokli = Arc::new(BlokliClient::new(cfg.blokli_url.clone(), BlokliClientConfig::default()));
+        let blokli = Arc::new(BlokliClient::new(
+            cfg.blokli_url.clone(),
+            BlokliClientConfig {
+                dns_override: cfg.blokli_dns_override.map(|addr| blokli_client::BlokliDnsOverride {
+                    ip: addr.ip(),
+                    port: Some(addr.port()).filter(|&port| port != 0),
+                }),
+                ..Default::default()
+            },
+        ));
         // One handle, shared by the bridge that stamps the id on notes and the tracker whose
         // detector filters on it, so an unstated id is looked up once and both use the same answer.
         let token = match cfg.token {
             Some(id) => VaultToken::configured(id),
             None => VaultToken::from_blokli(Arc::clone(&blokli)),
         };
-        let adapter = RsSdkCurvyAdapter::new(
+        let mut adapter = RsSdkCurvyAdapter::new(
             Arc::clone(&blokli),
             cfg.blokli_url.to_string(),
             RsSdkCurvyAdapterConfig::new(operator_key, token.clone())
                 .with_modes(cfg.shielding, cfg.submission, cfg.relayer_url.clone())
-                .with_note_source(cfg.note_source, cfg.curvy_indexer_url.clone()),
+                .with_note_source(cfg.note_source, cfg.curvy_indexer_url.clone())
+                .with_direct_shield_settle_grace(cfg.direct_shield_settle_grace),
             safe_funder(node.chain_api().clone()),
             match cfg.shielding {
-                // The node's own chain key, because the module's `nodeOnly` check accepts no
-                // other signer; nothing new is minted or stored here.
-                CurvyShielding::Direct => Some(safe_direct_shielder(
-                    Arc::clone(&blokli),
-                    node_key,
-                    node.identity().module_address,
-                )),
+                CurvyShielding::Direct => Some(safe_direct_shielder(node.chain_api().clone())),
                 CurvyShielding::Portal => None,
             },
             match cfg.submission {
@@ -904,23 +1391,35 @@ where
                         .relayer_url
                         .clone()
                         .expect("validated: `relayer_url` is required for relayed submission");
-                    Some(Arc::new(relayer::RelayClient::new(url, RELAYER_REQUEST_TIMEOUT)?))
+                    Some(Arc::new(match &http {
+                        Some(http) => {
+                            relayer::RelayClient::with_http_client(url, http.clone(), RELAYER_REQUEST_TIMEOUT)
+                        }
+                        None => relayer::RelayClient::new(url, RELAYER_REQUEST_TIMEOUT)?,
+                    }))
                 }
                 CurvySubmission::Operator => None,
             },
             &state,
         )
-        .map_err(StrategyError::other)?;
+        .map_err(StrategyError::other)?
+        .with_indexer_http_client(http.clone());
+        // The SDK's chain needs the override on its own HTTP client.
+        if let Some(addr) = cfg.blokli_dns_override {
+            let blokli_http = sdk::blokli_http_client(&cfg.blokli_url, addr).map_err(StrategyError::other)?;
+            adapter = adapter.with_blokli_http_client(blokli_http);
+        }
         tracing::info!(
             state = %state_path.display(),
             blokli = %cfg.blokli_url,
-            %initial_funding,
+            blokli_dns_override = ?cfg.blokli_dns_override,
             %token,
             shielding = ?cfg.shielding,
             submission = ?cfg.submission,
             relayer = cfg.relayer_url.as_ref().map(|url| url.to_string()),
             note_source = ?cfg.note_source,
             curvy_indexer = cfg.curvy_indexer_url.as_ref().map(|url| url.to_string()),
+            custom_http_client = http.is_some(),
             "Curvy PIX deposit pool ready"
         );
         let index = match cfg.note_source {
@@ -930,8 +1429,11 @@ where
                     .curvy_indexer_url
                     .clone()
                     .expect("validated: `curvy_indexer_url` is required for the Curvy indexer");
-                let api = indexer::HttpSyncApi::new(url, INDEXER_REQUEST_TIMEOUT)
-                    .map_err(|error| StrategyError::other(anyhow::anyhow!(error)))?;
+                let api = match &http {
+                    Some(http) => indexer::HttpSyncApi::with_http_client(url, http.clone(), INDEXER_REQUEST_TIMEOUT),
+                    None => indexer::HttpSyncApi::new(url, INDEXER_REQUEST_TIMEOUT)
+                        .map_err(|error| StrategyError::other(anyhow::anyhow!(error)))?,
+                };
                 // The chain id comes from the same Blokli the pool discovers the deployment through.
                 let chain = Arc::new(indexer::BlokliChainId::new(Arc::clone(&blokli)));
                 NoteIndex::CurvyIndexer(indexer::CurvyIndexerSource(indexer::CurvyIndexerClient::new(
@@ -954,7 +1456,9 @@ where
             });
         }
         let tracker = CurvyLifecycleTracker::for_vault_token(token, Arc::new(state));
-        Ok(Self::assemble(node, cfg, initial_funding, index, adapter, tracker))
+        let pool = Self::assemble(node, cfg, index, adapter, tracker);
+        pool.start_reconciliation();
+        Ok(pool)
     }
 }
 
@@ -973,20 +1477,18 @@ where
     pub fn with_parts(
         node: Arc<N>,
         cfg: CurvyDepositPoolConfig,
-        initial_funding: HoprBalance,
         index: I,
         adapter: A,
         detector: RsCoreCurvyNoteDetector,
         state: S,
     ) -> Self {
         let tracker = CurvyLifecycleTracker::new(Arc::new(detector), Arc::new(state));
-        Self::assemble(node, cfg, initial_funding, index, adapter, tracker)
+        Self::assemble(node, cfg, index, adapter, tracker)
     }
 
     fn assemble(
         node: Arc<N>,
         cfg: CurvyDepositPoolConfig,
-        initial_funding: HoprBalance,
         index: I,
         adapter: A,
         tracker: CurvyLifecycleTracker<S>,
@@ -997,9 +1499,10 @@ where
             adapter: Arc::new(adapter),
             tracker: Arc::new(tracker),
             cfg,
-            initial_funding,
-            reconciled: tokio::sync::OnceCell::new(),
+            reconciled: Arc::new(tokio::sync::OnceCell::new()),
+            reconciler: parking_lot::Mutex::new(None),
             watcher: parking_lot::Mutex::new(None),
+            scan_secret_init: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1011,50 +1514,67 @@ where
     /// Complete reconciliation once the endpoint can account for our durable state.
     /// A failed check leaves the cell uninitialized, so the next operation retries it.
     async fn ensure_reconciled(&self) -> Result<(), CurvyDepositPoolError> {
-        self.reconciled
-            .get_or_try_init(|| async {
-                if self.state_needs_sync().await? {
-                    return Err(CurvyDepositPoolError::ReconciliationPending);
-                }
-                Ok(())
-            })
-            .await
-            .map(|_| ())
+        reconcile_once(&self.reconciled, &*self.index, &*self.tracker.state, &*self.adapter).await
     }
 
-    async fn state_needs_sync(&self) -> Result<bool, CurvyDepositPoolError> {
-        let (head, _) = self
-            .index
-            .indexed_head()
-            .await
-            .map_err(CurvyDepositPoolError::Indexer)?;
-        for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
-            if let Some(cursor) = self.tracker.state.cursor(kind)? {
-                let block = cursor
-                    .block
-                    .0
-                    .parse::<u64>()
-                    .map_err(|error| CurvyStateError::Corrupt(format!("invalid Curvy cursor block: {error}")))?;
-                if block > head {
-                    return Ok(true);
+    /// Runs the reconciliation in the background so that the first request does not pay for it.
+    ///
+    /// The check is a series of Blokli round trips that took 4.7 to 6.3 s in the field, past the
+    /// Exit's fixed 3 s deadline for deposit data, so an Exit whose first request ran it refused
+    /// the Session. Started from [`Self::new`], it is normally finished before any request
+    /// arrives. A request that does arrive earlier waits for the running attempt through the
+    /// shared cell (or retries it if that attempt fails), exactly as before.
+    ///
+    /// The task retries with a doubling wait, from [`RECONCILE_RETRY_MIN`] up to
+    /// [`RECONCILE_RETRY_MAX`], until the check passes, because Blokli may not be reachable yet
+    /// when the node starts. It stops as soon as the cell is set, including when a request set it
+    /// first. Only the pieces the check needs are captured, never `self`, so that dropping the
+    /// pool is what ends the task (see `Drop`), as with [`Self::ensure_watcher`].
+    ///
+    /// Does nothing without a Tokio runtime, like the vault-token head start in [`Self::new`];
+    /// the first operation then reconciles, as it always did.
+    pub(crate) fn start_reconciliation(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Like `ensure_watcher`: a task that is still running is not replaced, so calling this
+        // twice never detaches the first task from `Drop`.
+        let mut reconciler = self.reconciler.lock();
+        if reconciler.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let reconciled = Arc::clone(&self.reconciled);
+        let index = Arc::clone(&self.index);
+        let tracker = Arc::clone(&self.tracker);
+        let adapter = Arc::clone(&self.adapter);
+        let started = tokio::time::Instant::now();
+        *reconciler = Some(runtime.spawn(async move {
+            let mut delay = RECONCILE_RETRY_MIN;
+            let mut attempts = 0_u32;
+            while !reconciled.initialized() {
+                attempts += 1;
+                match reconcile_once(&reconciled, &*index, &*tracker.state, &*adapter).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            elapsed = ?started.elapsed(),
+                            attempts,
+                            "Curvy state reconciled with the endpoint"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            retry_in = ?delay,
+                            attempts,
+                            "could not reconcile the Curvy state with the endpoint yet"
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(RECONCILE_RETRY_MAX);
+                    }
                 }
             }
-        }
-        for note_id in self.tracker.state.owned_note_ids()? {
-            if !self
-                .index
-                .note_known(note_id)
-                .await
-                .map_err(CurvyDepositPoolError::Indexer)?
-            {
-                return Ok(true);
-            }
-        }
-        self.adapter
-            .chain_state_is_consistent()
-            .await
-            .map(|consistent| !consistent)
-            .map_err(|error| CurvyDepositPoolError::Adapter(error.into()))
+        }));
     }
 
     /// A fresh discovery identity. The Exit keeps `v` and `K`; the Entry gets `K` and `V`.
@@ -1180,40 +1700,59 @@ where
         deposits: Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>,
     ) -> Result<(), StrategyError> {
         self.ensure_reconciled().await?;
-        let safe_address = self.node.identity().safe_address;
         // The funding note has to be *committed* before it can be spent, and committed by
         // whoever commits on this deployment: under `submission: relayer` that is the shared
         // batch-prover, on its own schedule, and the SDK's tree — read from a finalized
         // checkpoint when the notes come from Curvy's indexer — follows later still. A deposit
         // that arrives in that window is not a failure, it is early: wait for the tree, within
-        // the same budget discovery gets, rather than fail the flush. The strategy's spend
-        // ledger is never refunded (by design), so failing here would burn the budget on a race.
-        let deadline = tokio::time::Instant::now() + self.cfg.max_deposit_tracking_time;
-        let poll = tree_lag_poll_interval(self.cfg.max_deposit_tracking_time);
-        let mut waited = 0u32;
-        let mut funded = false;
-        loop {
-            let result = async {
-                // Reconciliation can await finality before funding as well as before allocation.
-                // Retry here so the adapter's chain lock is released during the delay.
-                if !funded {
-                    self.adapter.ensure_funded(self.initial_funding, safe_address).await?;
-                    funded = true;
-                }
-                self.adapter.allocate(deposits.clone()).await
+        // the same budget discovery gets, rather than fail the flush. Failing here would burn the
+        // deposit's spend budget on a race.
+        self.wait_out_lag(self.cfg.max_deposit_tracking_time, move || {
+            self.adapter.allocate(deposits.clone())
+        })
+        .await
+        .map_err(|error| {
+            let error = CurvyDepositPoolError::Adapter(error.into());
+            // Out of shielded funds is the expected end of a run, not a fault: the
+            // strategy's budget usually gets there first, and either way the kill switch
+            // ends the Session.
+            if error.is_out_of_funding() {
+                tracing::warn!(%error, "the Curvy pool has no funding left for this deposit");
             }
-            .await;
-            match result {
-                Ok(()) => {
+            // Kept typed rather than collapsed to `CriteriaNotSatisfied`, so
+            // `is_out_of_funding` can tell exhaustion from any other fund-free failure
+            // and the strategy can refund it.
+            StrategyError::other(error)
+        })
+    }
+
+    /// Runs `op` until it succeeds or fails with something other than lag, within `budget`.
+    ///
+    /// Lag — the committed tree not yet holding a note, a chain read served from behind, a
+    /// pending finality, a direct shield settling — is waited out rather than reported, because
+    /// the next attempt sees a different answer; see [`is_retryable_lag`] and [`is_shield_lag`].
+    /// Shared by allocating and funding, which meet the same lag at the same places but on
+    /// budgets of their own: [`CurvyDepositPoolConfig::max_deposit_tracking_time`] for a deposit,
+    /// [`CurvyDepositPoolConfig::max_funding_time`] for a funding.
+    async fn wait_out_lag<T, F, Fut>(&self, budget: Duration, mut op: F) -> Result<T, A::Error>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, A::Error>>,
+    {
+        let deadline = tokio::time::Instant::now() + budget;
+        let poll = tree_lag_poll_interval(budget);
+        let mut waited = 0u32;
+        loop {
+            match op().await {
+                Ok(value) => {
                     if waited > 0 {
-                        tracing::info!(
-                            attempts = waited + 1,
-                            "allocated once the funding note reached the committed tree"
-                        );
+                        tracing::info!(attempts = waited + 1, "done once the chain state caught up");
                     }
-                    return Ok(());
+                    return Ok(value);
                 }
-                Err(error) if is_retryable_lag(&error.to_string()) && tokio::time::Instant::now() + poll < deadline => {
+                Err(error)
+                    if is_lag_worth_waiting_for(&error, poll) && tokio::time::Instant::now() + poll < deadline =>
+                {
                     waited += 1;
                     tracing::info!(
                         %error,
@@ -1223,18 +1762,7 @@ where
                     );
                     tokio::time::sleep(poll).await;
                 }
-                Err(error) => {
-                    let message = error.to_string();
-                    // Out of shielded funds is the expected end of a run, not a fault: the
-                    // strategy's budget usually gets there first, and either way the kill switch
-                    // ends the Session.
-                    return Err(if message.contains("no committed note large enough") {
-                        tracing::warn!(%error, "the Curvy pool has no funding left for this deposit");
-                        StrategyError::CriteriaNotSatisfied
-                    } else {
-                        StrategyError::other(CurvyDepositPoolError::Adapter(error.into()))
-                    });
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1276,15 +1804,116 @@ fn is_retryable_lag(message: &str) -> bool {
     is_tree_lag(message) || is_transient_chain_read(message)
 }
 
+/// Whether a funding error is a shield settling, or confirmed and not yet indexed: the chain or
+/// the aggregator catching up, matched by type rather than text. Carries when the shield's grace
+/// ends, which is `None` for a clock that could not say.
+fn shield_lag(error: &(dyn std::error::Error + 'static)) -> Option<Option<u64>> {
+    match error.downcast_ref::<RsSdkCurvyAdapterError>() {
+        Some(
+            RsSdkCurvyAdapterError::ShieldSettling { resend_after, .. }
+            | RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { resend_after, .. },
+        ) => Some(*resend_after),
+        _ => None,
+    }
+}
+
+/// Whether waiting another `poll` for an error to clear is worth it. Shield lag is waited out
+/// only while the shield's grace has not ended: past it the next `fund` call may send the shield
+/// again, and that decision belongs to a later call, never to this one's retry loop, or a shield
+/// that is merely slow to index would be paid for twice inside one funding. What enforces that is
+/// [`ShieldResend::ObserveOnly`] on every retry; this only stops retrying once a retry could do no
+/// more than look.
+fn is_lag_worth_waiting_for(error: &(dyn std::error::Error + 'static), poll: Duration) -> bool {
+    match shield_lag(error) {
+        Some(resend_after) => resend_after
+            .is_some_and(|after| sdk::unix_now().is_some_and(|now| (now as f64) + poll.as_secs_f64() < after as f64)),
+        None => is_retryable_lag(&error.to_string()),
+    }
+}
+
 /// How often to re-try an allocation that is waiting for the committed tree: a tenth of the
 /// budget, at most every five seconds, so a short budget still gets several attempts.
 fn tree_lag_poll_interval(budget: Duration) -> Duration {
     (budget / 10).min(Duration::from_secs(5)).max(Duration::from_millis(50))
 }
 
+/// Completes the reconciliation held in `reconciled` if it has not been completed yet.
+///
+/// A free function over the pool's shared pieces, so the startup task can run it without holding
+/// the pool. `get_or_try_init` makes a caller that arrives while an attempt is running wait for
+/// it, and run the check itself if that attempt fails; a failure leaves the cell empty.
+async fn reconcile_once<I, A, S>(
+    reconciled: &tokio::sync::OnceCell<()>,
+    index: &I,
+    state: &S,
+    adapter: &A,
+) -> Result<(), CurvyDepositPoolError>
+where
+    I: CurvyIndexSource,
+    A: CurvySdkAdapter,
+    S: CurvyDepositState,
+{
+    reconciled
+        .get_or_try_init(|| async {
+            if state_needs_sync(index, state, adapter).await? {
+                return Err(CurvyDepositPoolError::ReconciliationPending);
+            }
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Whether the endpoint cannot account for our durable state: its indexed head is behind a
+/// stored cursor, an owned note is unknown to it, or the SDK's own journal disagrees with the
+/// chain. The checks run in that order and the first to fail ends the check.
+///
+/// The owned notes are asked about [`NOTE_CHECK_CONCURRENCY`] at a time, stopping at the first
+/// unknown note or the first error: one round trip per note, in sequence, is what made the first
+/// deposit-data request miss the Exit's deadline.
+async fn state_needs_sync<I, A, S>(index: &I, state: &S, adapter: &A) -> Result<bool, CurvyDepositPoolError>
+where
+    I: CurvyIndexSource,
+    A: CurvySdkAdapter,
+    S: CurvyDepositState,
+{
+    use futures::{StreamExt, TryStreamExt};
+
+    let (head, _) = index.indexed_head().await.map_err(CurvyDepositPoolError::Indexer)?;
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        if let Some(cursor) = state.cursor(kind)? {
+            let block = cursor
+                .block
+                .0
+                .parse::<u64>()
+                .map_err(|error| CurvyStateError::Corrupt(format!("invalid Curvy cursor block: {error}")))?;
+            if block > head {
+                return Ok(true);
+            }
+        }
+    }
+    let any_unknown = futures::stream::iter(state.owned_note_ids()?)
+        .map(|note_id| index.note_known(note_id))
+        .buffer_unordered(NOTE_CHECK_CONCURRENCY)
+        .map_err(CurvyDepositPoolError::Indexer)
+        .try_any(|known| std::future::ready(!known))
+        .await?;
+    if any_unknown {
+        return Ok(true);
+    }
+    adapter
+        .chain_state_is_consistent()
+        .await
+        .map(|consistent| !consistent)
+        .map_err(|error| CurvyDepositPoolError::Adapter(error.into()))
+}
+
 impl<N, I, A, S> Drop for CurvyDepositPool<N, I, A, S> {
     fn drop(&mut self) {
         if let Some(handle) = self.watcher.lock().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.reconciler.lock().take() {
             handle.abort();
         }
     }
@@ -1314,33 +1943,82 @@ where
         {
             Some(existing) => existing,
             None => {
-                let secret = Self::generate_scan_secret()?;
-                self.tracker
+                // Only the miss path is serialized: a hit never waits. The re-check under this
+                // one per-pool lock keeps this pool's callers from overwriting each other's secret;
+                // `store_scan_secret` replaces an existing secret, and a caller that writes the
+                // state outside this pool is not covered.
+                let _initializing = self.scan_secret_init.lock().await;
+                match self
+                    .tracker
                     .state
-                    .store_scan_secret(id, &secret)
-                    .map_err(CurvyDepositPoolError::from)?;
-                secret
+                    .scan_secret(id)
+                    .map_err(CurvyDepositPoolError::from)?
+                {
+                    Some(existing) => existing,
+                    None => {
+                        let generated = Self::generate_scan_secret()?;
+                        self.tracker
+                            .state
+                            .store_scan_secret(id, &generated)
+                            .map_err(CurvyDepositPoolError::from)?;
+                        generated
+                    }
+                }
             }
         };
         Ok(CurvyDepositData::new(*id, secret.public()))
     }
 
-    async fn deposit_funds_to(
-        &self,
-        id: &PixAddressId,
-        dst: &BjjPublicKey,
-        amount: HoprBalance,
-        additional_data: Self::PoolDepositData,
-    ) -> Result<Self::Receipt, Self::Error> {
-        if additional_data.id() != id {
-            return Err(CurvyDepositPoolError::MismatchedDepositData {
-                expected: *id,
-                actual: *additional_data.id(),
+    /// Shields `amount` from the node's Safe into the pool, adding a funding note.
+    ///
+    /// Gross of the deployment's shield fee: what becomes allocatable is `amount` less the vault's
+    /// deposit fee.
+    ///
+    /// Lag on the way — a settling aggregation, a chain read from behind, the shield itself
+    /// settling — is waited out within [`CurvyDepositPoolConfig::max_funding_time`].
+    async fn fund(&self, amount: HoprBalance) -> Result<(), Self::Error> {
+        self.ensure_reconciled().await?;
+        let safe_address = self.node.identity().safe_address;
+        // A shield the Safe cannot pay reverts on chain, and the refill would repeat it on every
+        // retry. Nothing is sent when the Safe is short. A channel open can still spend the Safe
+        // between this read and the send, so this narrows the window rather than closing it.
+        //
+        // A journalled shield in flight is resumed with its own amount, and the Safe may already
+        // have paid for it, so a short Safe says nothing about it: no check then.
+        if !self.adapter.shield_in_flight().await {
+            let safe_balance = self
+                .node
+                .chain_api()
+                .balance::<WxHOPR, _>(safe_address)
+                .await
+                .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))?;
+            if safe_balance < amount {
+                return Err(StrategyError::other(CurvyDepositPoolError::SafeBalanceTooLow {
+                    safe_balance,
+                    requested: amount,
+                }));
             }
-            .into());
         }
-        self.allocate(vec![(*id, *dst, *additional_data.scan_key(), amount)])
+        // Only the first attempt may send a shield again whose grace is over. A retry comes after a
+        // sleep and the reads that precede the shield, and could cross the grace on the way: it
+        // only looks, so that one funding never pays twice for a shield whose first copy may
+        // still land. See `ShieldResend`.
+        let mut resend = ShieldResend::AfterGrace;
+        self.wait_out_lag(self.cfg.max_funding_time, move || {
+            let this_attempt = std::mem::replace(&mut resend, ShieldResend::ObserveOnly);
+            self.adapter.fund(amount, safe_address, this_attempt)
+        })
+        .await
+        .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))
+    }
+
+    /// The funding notes as the adapter journals them, which counts a note from the moment its
+    /// shield is submitted: see [`CurvySdkAdapter::available_balance`].
+    async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {
+        self.adapter
+            .available_balance()
             .await
+            .map_err(|error| StrategyError::other(CurvyDepositPoolError::Adapter(error.into())))
     }
 
     /// One proof for the whole batch (up to the aggregator's output budget per proof).
@@ -1371,8 +2049,9 @@ where
         for (index, (id, ..)) in valid {
             outcomes[index] = Some(match &result {
                 Ok(()) => Ok((id, ())),
-                Err(StrategyError::CriteriaNotSatisfied) => Err(StrategyError::CriteriaNotSatisfied),
-                Err(error) => Err(StrategyError::other(anyhow::anyhow!("{error}"))),
+                // One allocation call fails for the whole chunk, so every item carries the same
+                // failure, except where the journal tells an item's own outcome apart.
+                Err(error) => batch_item_outcome(error, id),
             });
         }
         Ok(outcomes
@@ -1483,7 +2162,15 @@ where
                 Err(error) => return Err(CurvyDepositPoolError::Adapter(error.into()).into()),
             }
         };
-        self.remove_spent_notes_retry(id, &outcome.spent_note_ids)?;
+        // A zero-amount note is never withdrawn, so it leaves the store with the sweep.
+        let mut removed = outcome.spent_note_ids;
+        removed.extend(
+            notes
+                .iter()
+                .filter(|note| note.deposit.amount.is_zero())
+                .map(|note| format!("{:#066x}", U256::from_be_bytes(fr_to_be_32(&note.note.id())))),
+        );
+        self.remove_spent_notes_retry(id, &removed)?;
         // Best effort: the secret is useless once the allocation is swept, but a leftover one
         // costs nothing but bytes.
         if let Err(error) = self.tracker.state.remove_scan_secret(id) {
@@ -1518,15 +2205,30 @@ where
         Ok(outcomes)
     }
 
+    /// From the funding: one allocation, paid out of the pool's funding notes, which needs an
+    /// `amount` — an allocation is paid from one note plus fees, so "everything the funding has"
+    /// is not an amount a proof can take. From a deposit: not supported — a PIX deposit is swept
+    /// to an Ethereum address, never moved to another deposit.
     async fn pool_transfer(
         &self,
-        _src_id: &PixAddressId,
-        _key: &BjjKeypair,
-        _dst_id: &PixAddressId,
-        _dst: BjjPublicKey,
-        _additional_dst_data: Self::PoolDepositData,
-        _amount: Option<HoprBalance>,
+        src: PoolTransferSource<'_, BjjKeypair>,
+        dst_id: &PixAddressId,
+        dst: BjjPublicKey,
+        additional_dst_data: Self::PoolDepositData,
+        amount: Option<HoprBalance>,
     ) -> Result<Self::Receipt, Self::Error> {
-        Err(CurvyDepositPoolError::UnsupportedPoolTransfer.into())
+        if matches!(src, PoolTransferSource::Deposit { .. }) {
+            return Err(CurvyDepositPoolError::UnsupportedPoolTransfer.into());
+        }
+        if additional_dst_data.id() != dst_id {
+            return Err(CurvyDepositPoolError::MismatchedDepositData {
+                expected: *dst_id,
+                actual: *additional_dst_data.id(),
+            }
+            .into());
+        }
+        let amount = amount.ok_or(CurvyDepositPoolError::FundingTransferNeedsAmount)?;
+        self.allocate(vec![(*dst_id, dst, *additional_dst_data.scan_key(), amount)])
+            .await
     }
 }

@@ -55,13 +55,15 @@ use curvy_core::{
     stealth,
 };
 use curvy_sdk::{
-    Account, CurvyClient, Identity, OwnedNote, PreparedDeposit, PreparedDirectShield, Route, ScanRecipient, TxLedger,
-    ViewerIdentity,
+    Account, CircuitFamily, CircuitRef, CurvyClient, Identity, LandedShield, OwnedNote, PreparedDeposit,
+    PreparedDirectShield, Route, ScanRecipient, ShieldKind, TxLedger, ViewerIdentity,
 };
-use futures::future::BoxFuture;
+use curvy_types::OnchainNote;
+use futures::{StreamExt, future::BoxFuture};
 use hopr_api::{
     node::PixAddressId,
     types::{
+        chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjPublicKey, CurvyScanPublicKey},
         primitive::prelude::{Address, BytesRepresentable, HoprBalance, U256},
     },
@@ -70,13 +72,15 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CommittedCurvyNote, CurvyNoteSource, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome, Url,
+    CommittedCurvyNote, CurvyNoteSource, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome,
+    NOTE_CHECK_CONCURRENCY, Url,
     detect::{bjj_point, scan_public_key_dec},
-    indexer,
+    indexer, notes_cache,
     relayer::{self, RelayClient},
-    state::{RedbCurvyDepositState, id_bytes},
+    state::{RedbCurvyDepositState, SPENDER_AAD, id_bytes},
     token::VaultToken,
 };
+use crate::pix::store::sealed::Sealer;
 
 const SDK_STATE_TABLE: TableDefinition<u8, Vec<u8>> = TableDefinition::new("curvy_pix_sdk_state");
 const SDK_STATE_KEY: u8 = 0;
@@ -84,52 +88,323 @@ const SDK_ALLOCATIONS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], Vec<u8>> 
     TableDefinition::new("curvy_pix_sdk_allocations");
 /// Verifier profile `(2, 9)`: nine regular outputs, one reserved for change.
 const MAX_ALLOCATIONS_PER_PROOF: usize = 7;
-/// The pending-commitment profile takes at most five note ids.
-const MAX_COMMITMENTS_PER_PROOF: usize = 5;
+/// The pending-commitment circuit's batch: the most note ids one commit proof takes.
+const MAX_COMMITMENTS_PER_PROOF: usize = curvy_sdk::MAX_COMMIT_NOTES;
 /// The PIX withdrawal profile takes at most ten notes.
 const MAX_WITHDRAWAL_INPUTS: usize = 10;
 /// An aggregation spends one or two committed input notes.
 const MAX_ALLOCATION_INPUTS: usize = 2;
-/// How many times, and how far apart, to look for a confirmed direct shield's note.
-const DIRECT_SHIELD_OBSERVATIONS: usize = 3;
-const DIRECT_SHIELD_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How many times, and how far apart, to look for a confirmed shield's note.
+const SHIELD_OBSERVATIONS: usize = 3;
+const SHIELD_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Search budget for an exact whole-note withdrawal; see `select_notes`.
+/// The default of `CurvyDepositPoolConfig::direct_shield_settle_grace`: three minutes, the
+/// operator's allowance for Gnosis finality; see there for the trade-off.
+pub(super) const DEFAULT_SHIELD_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
 const MAX_NOTE_SELECTION_STEPS: usize = 1 << 16;
 /// Never evict an uncertain proof to make room: its private outputs may still be needed.
 const MAX_RELAY_AGGREGATION_ATTEMPTS: usize = 8;
 /// Three full inclusion waits without observed progress permit a replacement on the next call.
 const MAX_RELAY_TIMEOUTS_WITHOUT_PROGRESS: u8 = 3;
+/// How often, and after what waits, the outputs of an aggregation the relayer reports as on chain
+/// are looked for again. The relayer learns of the transaction before the note source has indexed
+/// it, so the first look can come too early; half a second later was enough in the one case
+/// measured. The wait doubles from the first delay up to the longest one, so a short lag costs
+/// little and a long one few lookups: with these values the looks come 0.25, 0.75, 1.75, 3.75,
+/// 5.75, 7.75 and 9.75 s after the first. Kept short, because the chain lock is held meanwhile.
+const RELAY_OUTPUT_RETRIES: usize = 7;
+#[cfg(not(test))]
+const RELAY_OUTPUT_FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(not(test))]
+const RELAY_OUTPUT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const RELAY_OUTPUT_FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+#[cfg(test)]
+const RELAY_OUTPUT_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 /// A finality check runs once per call, with backoff between full snapshots.
 const RELAY_FINALITY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const RELAY_FINALITY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an allocation waits for the finalized notes tree it prefers committed funding from.
+/// The read only sharpens the choice of note, so a slow one is cut short and the choice is made
+/// without it.
+const FUNDING_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Transfers `amount` of wxHOPR to a shield portal, resolving once the transfer is confirmed.
 ///
 /// Built by the pool over the node's chain API — see the module docs for why the Safe pays.
-pub type PortalFunder = Arc<dyn Fn(Address, HoprBalance) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+///
+/// Answers like a [`DirectShielder`], and for the same reason: whether the transfer was broadcast is
+/// known only when its confirmation arrives, and the journal needs to tell a refusal from a lost
+/// answer. A [`Confirmed`] is a transfer that took effect.
+pub type PortalFunder =
+    Arc<dyn Fn(Address, HoprBalance) -> BoxFuture<'static, Result<Confirmed, ShieldFailure>> + Send + Sync>;
 
 /// Performs a direct shield on behalf of the account that holds the float.
 ///
-/// Takes the `directShield` calldata plus the addresses the routed shield needs, and is
-/// responsible for making the call originate from the fund-holding account — the node's Safe.
-/// A callback rather than a method so the pool keeps no chain key of its own and the SDK bridge
-/// stays ignorant of how the Safe is driven.
+/// Takes the shield router's ERC-777 payload plus the router, and is responsible for making the
+/// `send` originate from the fund-holding account — the node's Safe. A callback rather than a
+/// method so the pool keeps no chain key of its own and the SDK bridge stays ignorant of how the
+/// Safe is driven.
 ///
-/// Arguments: the `directShield` calldata, the token, the shield router to `send` it to, the
-/// aggregator the router shields into, the gross amount, and a check of whether the shield's note
-/// already exists — which the shielder consults before resubmitting after a nonce conflict, since
-/// an earlier copy of the same shield may be the transaction that took the nonce.
+/// Arguments: the payload (the aggregator and the note the router shields), the shield router to
+/// `send` it to, and the gross amount.
 ///
-/// `Ok` means the transaction confirmed, not that the shield took effect: the Safe reports a
-/// failed inner call without reverting, so the caller verifies the note on chain.
-pub type DirectShielder = Arc<
-    dyn Fn(Vec<u8>, Address, Address, Address, u128, ShieldLanded) -> BoxFuture<'static, Result<(), String>>
-        + Send
-        + Sync,
->;
+/// One future for the whole of it, because the connector only enqueues a transaction when it is
+/// handed over: whether it is broadcast — every refusal before that, by Blokli or by the RPC node —
+/// is known only when the confirmation arrives. The outcome is therefore a [`ShieldFailure`], which
+/// says what the Safe's float is left in, or [`Confirmed`].
+///
+/// The node's chain API must implement `ChainWriteAccountOperations::submission_failure` (the
+/// connector does; a type that wraps it must forward it, as `&`, `Box` and `Arc` do through
+/// `auto_impl`): the trait's default classifies every failure as unknown, which would hold the
+/// float through the whole settle grace for a transaction that was never sent.
+///
+/// A confirmation is a shield that took effect: the connector turns a failed inner call of the
+/// Safe into an error ([`ShieldFailure::Reverted`]), so a [`Confirmed`] whose note the aggregator
+/// does not know yet is the aggregator lagging, not a failed shield.
+///
+/// # Example
+///
+/// A shielder answers with the [`Confirmed`] transaction, or with the [`ShieldFailure`] that says
+/// what the float was left in, and the adapter's journal follows from that answer. This one is a
+/// test double, as the crate's own tests use: it refuses an empty shield before sending anything,
+/// which leaves the float where it was and lets the next funding send again, and confirms every
+/// other one. A real shielder hands the `send` to the Safe and maps the chain API's answer.
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use futures::future::BoxFuture;
+/// use hopr_api::types::{chain::prelude::Erc777Payload, primitive::prelude::Address};
+/// use hopr_strategy::pix::pools::curvy::{Confirmed, DirectShielder, ShieldFailure};
+///
+/// let shielder: DirectShielder = Arc::new(|_payload: Erc777Payload, _router: Address, gross: u128| {
+///     Box::pin(async move {
+///         if gross == 0 {
+///             return Err(ShieldFailure::NotSubmitted("nothing to shield".into()));
+///         }
+///         Ok(Confirmed { tx: "0x01".into() })
+///     }) as BoxFuture<'static, Result<Confirmed, ShieldFailure>>
+/// });
+/// # drop(shielder);
+/// ```
+pub type DirectShielder =
+    Arc<dyn Fn(Erc777Payload, Address, u128) -> BoxFuture<'static, Result<Confirmed, ShieldFailure>> + Send + Sync>;
 
-/// Whether a direct shield's note is known to the aggregator, i.e. whether the shield executed.
-pub type ShieldLanded = Arc<dyn Fn() -> BoxFuture<'static, Result<bool, String>> + Send + Sync>;
+/// A shield's transaction — a direct shield, or the Safe's transfer to a portal — confirmed on chain.
+///
+/// See [`DirectShielder`] for a shielder that answers with one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Confirmed {
+    /// The transaction hash.
+    pub tx: String,
+}
+
+/// Whether a [`CurvySdkAdapter::fund`] call may send again a shield that was handed to the chain
+/// and has not shown.
+///
+/// A funding waits out lag by calling `fund` again within its budget, and those calls must never
+/// pay for one shield twice: the first copy may still land after its grace, and a second would
+/// debit the Safe again. So only the first call of a funding decides that a grace is over; a
+/// retry only looks, however long the sleep and the chain reads before it took, and leaves the
+/// decision to the next funding. See [`CurvySdkAdapter::fund`] for a funding that uses both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShieldResend {
+    /// Send it again once its grace is over: the first call of a funding.
+    AfterGrace,
+    /// Only look for it, and fail as settling when it has not shown: a retry within a funding.
+    ObserveOnly,
+}
+
+/// How a shield's transaction failed, as far as the float is concerned.
+///
+/// The chain API classifies its own errors: see `ChainWriteAccountOperations::submission_failure`.
+/// See [`DirectShielder`] for a shielder that answers with one.
+#[derive(Debug, thiserror::Error)]
+pub enum ShieldFailure {
+    /// Refused before anything was broadcast: nothing moved and no nonce was consumed.
+    #[error("{0}")]
+    NotSubmitted(String),
+    /// Rejected by the chain, or the Safe's inner call failed: the float did not move.
+    #[error("{reason}")]
+    Reverted { reason: String },
+    /// No answer — a tracking timeout, a transport failure: the transaction may have been
+    /// broadcast, and may still land.
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
+/// What one allocation can draw on from funding notes listed largest first: the sum of the
+/// largest [`MAX_ALLOCATION_INPUTS`] of them. Shared by the allocation, which selects those notes,
+/// and the balance, which reports what they hold.
+fn spendable_total(largest_first: impl IntoIterator<Item = u128>) -> Result<u128, RsSdkCurvyAdapterError> {
+    largest_first
+        .into_iter()
+        .take(MAX_ALLOCATION_INPUTS)
+        .try_fold(0_u128, |total, amount| {
+            total
+                .checked_add(amount)
+                .ok_or_else(|| RsSdkCurvyAdapterError::InvalidValue("funding total overflows u128".to_owned()))
+        })
+}
+
+/// A Unix time for a message, which may be unknown.
+fn unix_time(time: Option<u64>) -> String {
+    time.map_or_else(|| "an unknown time".to_owned(), |time| format!("{time} (Unix seconds)"))
+}
+
+/// Seconds since the Unix epoch, or `None` when the clock is not usable (set before the epoch).
+pub(super) fn unix_now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+/// The spends whose outcome is not settled yet — every relayed attempt, every operator attempt and
+/// the ambiguous allocation — as their inputs and the change they journal. Only a journal written
+/// by an earlier version can still carry an ambiguous set: nothing writes one now, and the
+/// reconciliation only clears it, but such a journal must still be read as it was meant. Their inputs stay in
+/// `funding` at full value until the outcome is observed.
+fn in_flight_spends(state: &SdkState) -> Vec<(&[StoredNote], &StoredNote)> {
+    state
+        .relay_aggregations
+        .iter()
+        .map(|attempt| (attempt.inputs.as_slice(), &attempt.change))
+        .chain(
+            state
+                .operator_aggregations
+                .iter()
+                .map(|attempt| (attempt.inputs.as_slice(), &attempt.change)),
+        )
+        .chain(
+            state
+                .ambiguous_change
+                .as_ref()
+                .filter(|_| state.ambiguous_allocation && !state.ambiguous_inputs.is_empty())
+                .map(|change| (state.ambiguous_inputs.as_slice(), change)),
+        )
+        .collect()
+}
+
+/// Which in-flight shield a journal write is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShieldJournal {
+    /// The direct shield, through the shield router.
+    Direct,
+    /// The portal shield, whose Safe transaction funds the portal.
+    Portal,
+}
+
+/// Records how far the Safe's transaction for the in-flight shield got. Never the stage: a
+/// confirmation can be of a transaction whose inner transfer failed, when Blokli omits the Safe's
+/// execution result, so only a balance read decides that a portal is funded.
+fn journal_submission(
+    state: &parking_lot::Mutex<SdkState>,
+    store: &RedbCurvySdkStore,
+    journal: ShieldJournal,
+    submission: ShieldSubmission,
+) -> Result<(), RsSdkCurvyAdapterError> {
+    let mut state = state.lock();
+    match journal {
+        ShieldJournal::Direct => {
+            if let Some(in_flight) = state.direct_shield_in_flight.as_mut() {
+                in_flight.submission = submission;
+            }
+        }
+        ShieldJournal::Portal => {
+            if let Some(in_flight) = state.shield_in_flight.as_mut() {
+                in_flight.submission = submission;
+            }
+        }
+    }
+    store.save(&state)
+}
+
+/// Runs the Safe's transaction between the journal writes that bracket it: `Unknown` from `since`
+/// before, so that a crash or a dropped caller inside reads as "handed to the chain at `since`",
+/// and what the outcome shows after. Run in a task of its own, so that nothing can stop it between
+/// the two.
+async fn shield_journalled(
+    state: &parking_lot::Mutex<SdkState>,
+    store: &RedbCurvySdkStore,
+    journal: ShieldJournal,
+    shield: BoxFuture<'static, Result<Confirmed, ShieldFailure>>,
+) -> Result<(Result<Confirmed, ShieldFailure>, Option<u64>), RsSdkCurvyAdapterError> {
+    journal_submission(state, store, journal, ShieldSubmission::Unknown { since: unix_now() })?;
+    let outcome = shield.await;
+    // When the outcome arrived, not when the call began: the sequencer's queue and the connector's
+    // tracking window come before it, and a grace measured from the call would have spent them.
+    let at = unix_now();
+    match &outcome {
+        Ok(confirmed) => journal_submission(
+            state,
+            store,
+            journal,
+            ShieldSubmission::Submitted {
+                tx: confirmed.tx.clone(),
+                at,
+            },
+        )?,
+        // The float did not move: the next funding sends.
+        Err(ShieldFailure::NotSubmitted(_) | ShieldFailure::Reverted { .. }) => {
+            journal_submission(state, store, journal, ShieldSubmission::NotSubmitted)?
+        }
+        // It may have been broadcast: unknown from now, which is what the grace runs from.
+        Err(ShieldFailure::Unconfirmed(_)) => {
+            journal_submission(state, store, journal, ShieldSubmission::Unknown { since: at })?
+        }
+    }
+    Ok((outcome, at))
+}
+
+/// The one stage transition of a portal shield: the portal is funded. Called only once a balance
+/// read has shown the portal holding the shield's amount.
+fn journal_portal_funded(
+    state: &parking_lot::Mutex<SdkState>,
+    store: &RedbCurvySdkStore,
+) -> Result<(), RsSdkCurvyAdapterError> {
+    let mut state = state.lock();
+    if let Some(in_flight) = state.shield_in_flight.as_mut() {
+        in_flight.stage = StoredShieldStage::Funded;
+    }
+    store.save(&state)
+}
+
+/// Records that the portal deployment `tx` confirmed.
+fn journal_portal_deployed(
+    state: &parking_lot::Mutex<SdkState>,
+    store: &RedbCurvySdkStore,
+    tx: &str,
+) -> Result<(), RsSdkCurvyAdapterError> {
+    let mut state = state.lock();
+    if let Some(in_flight) = state.shield_in_flight.as_mut() {
+        in_flight.deployed = Some(tx.to_owned());
+    }
+    store.save(&state)
+}
+
+/// The shield router's ERC-777 payload for a direct shield: `abi.encode(aggregator, note)`, with
+/// the note as the aggregator's `directShield` takes it, carrying the gross amount.
+fn direct_shield_payload(aggregator: Address, note: &OnchainNote) -> Result<Erc777Payload, RsSdkCurvyAdapterError> {
+    let word = |name: &str, value: &str| {
+        U256::from_dec_str(value).map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("note {name}: {error}")))
+    };
+    Ok(Erc777Payload::Curvy(CurvyErc777Payload::DirectShield {
+        aggregator,
+        note: CurvyNote {
+            owner_hash: word("owner hash", &note.owner_hash)?,
+            token: word("token", &note.token)?,
+            amount: word("amount", &note.amount)?,
+            ephemeral_key: [
+                word("ephemeral key[0]", &note.ephemeral_key[0])?,
+                word("ephemeral key[1]", &note.ephemeral_key[1])?,
+            ],
+            view_tag: u16::try_from(note.view_tag)
+                .map_err(|_| RsSdkCurvyAdapterError::InvalidValue(format!("note view tag: {}", note.view_tag)))?,
+        },
+    }))
+}
 
 /// Curvy chain operations that require SDK knowledge.
 ///
@@ -140,9 +415,79 @@ pub type ShieldLanded = Arc<dyn Fn() -> BoxFuture<'static, Result<bool, String>>
 pub trait CurvySdkAdapter: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Shields `gross` into the private pool if no durable funding exists yet, with
-    /// `recovery_address` as the portal's recovery address. Idempotent and crash-resumable.
-    async fn ensure_funded(&self, gross: HoprBalance, recovery_address: Address) -> Result<(), Self::Error>;
+    /// Shields `gross` wxHOPR from the Safe into the pool's funding, adding to whatever is there;
+    /// `recovery_address` is the portal's recovery address where a portal is used.
+    ///
+    /// Crash-resumable, not idempotent: an interrupted shield is resumed rather than started
+    /// again, with the amount (and recovery address) it was journalled with — the arguments only
+    /// size a new shield, so a changed amount cannot wedge funding — but once a shield has landed
+    /// and been journalled, the next call shields again. A direct shield whose Safe
+    /// transaction was handed to the chain without an answer is looked for on every call and sent
+    /// again only after a grace, failing as settling until then, and only when `resend` is
+    /// [`ShieldResend::AfterGrace`]. An error after
+    /// the note is journalled — committing it did not go through — is not one, so that a retry
+    /// cannot shield twice for one failure.
+    ///
+    /// # Example
+    ///
+    /// One funding, as the pool runs it: the first call may send again a shield whose grace is
+    /// over, and every retry while a shield settles only looks for it. Once this funding has
+    /// booked its note, the next one shields `gross` again and adds a second note; a shield that
+    /// was interrupted is resumed instead, with the amount and recovery address it was journalled
+    /// with, whatever the next call asks for.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use hopr_api::types::primitive::prelude::{Address, HoprBalance};
+    /// use hopr_strategy::pix::pools::curvy::{CurvySdkAdapter, RsSdkCurvyAdapterError, ShieldResend};
+    ///
+    /// async fn top_up<A>(adapter: &A, gross: HoprBalance, recovery: Address) -> Result<(), RsSdkCurvyAdapterError>
+    /// where
+    ///     A: CurvySdkAdapter<Error = RsSdkCurvyAdapterError>,
+    /// {
+    ///     let mut outcome = adapter.fund(gross, recovery, ShieldResend::AfterGrace).await;
+    ///     for _ in 0..10 {
+    ///         match outcome {
+    ///             Err(RsSdkCurvyAdapterError::ShieldSettling { .. })
+    ///             | Err(RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { .. }) => {
+    ///                 tokio::time::sleep(Duration::from_secs(5)).await;
+    ///                 // However long that took, a retry never sends the shield again.
+    ///                 outcome = adapter.fund(gross, recovery, ShieldResend::ObserveOnly).await;
+    ///             }
+    ///             _ => break,
+    ///         }
+    ///     }
+    ///     outcome
+    /// }
+    /// ```
+    async fn fund(
+        &self,
+        gross: HoprBalance,
+        recovery_address: Address,
+        resend: ShieldResend,
+    ) -> Result<(), Self::Error>;
+
+    /// Whether a shield is journalled as in flight, so that the next [`fund`](Self::fund) resumes it
+    /// with its own amount instead of sending a new one. The Safe may already have paid for it.
+    async fn shield_in_flight(&self) -> bool {
+        false
+    }
+
+    /// What one allocation can draw on from the pool's funding notes, as the pool's own ledger
+    /// has them, net of allocations.
+    ///
+    /// An allocation spends at most two committed notes, so this is the sum of the largest ones,
+    /// not of every note: funding left in many small notes cannot pay one deposit, and reporting
+    /// its total would stop a top-up that is needed.
+    ///
+    /// A note counts from the moment its shield is journalled, before it is committed and
+    /// spendable, so what is reported can run ahead of what an allocation can draw on right now.
+    /// A spend still in flight — an aggregation whose outcome is not observed yet, under either
+    /// submission mode — counts for what the next allocation will find once it settles: its inputs
+    /// are out and its journalled change is in. With several attempts at the same spend that is
+    /// the smallest change, which every one of them leaves at least.
+    async fn available_balance(&self) -> Result<HoprBalance, Self::Error>;
 
     /// Allocates the given amounts to the given Baby JubJub owners, each discoverable by its scan
     /// identity. Succeeds or fails as a whole per proof.
@@ -202,6 +547,9 @@ pub struct RsSdkCurvyAdapterConfig {
     pub note_source: CurvyNoteSource,
     /// Curvy's shared indexer, required under [`CurvyNoteSource::CurvyIndexer`].
     pub curvy_indexer_url: Option<Url>,
+    /// How long a direct shield whose outcome is unknown is waited for before it is sent again.
+    /// See `CurvyDepositPoolConfig::direct_shield_settle_grace`.
+    pub direct_shield_settle_grace: std::time::Duration,
 }
 
 impl RsSdkCurvyAdapterConfig {
@@ -220,10 +568,31 @@ impl RsSdkCurvyAdapterConfig {
             relay_timeout: std::time::Duration::from_secs(120),
             note_source: CurvyNoteSource::Blokli,
             curvy_indexer_url: None,
+            direct_shield_settle_grace: DEFAULT_SHIELD_SETTLE_GRACE,
         }
     }
 
-    /// Applies the pool's configured modes.
+    /// Sets how long a direct shield of unknown outcome is waited for before it is sent again.
+    ///
+    /// Past the grace, the next funding sends the shield again; a retry within one funding never
+    /// does (see [`ShieldResend`]). A portal funding is never sent again, and is reported as
+    /// unresolved past the grace instead.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hopr_strategy::pix::pools::curvy::RsSdkCurvyAdapterConfig;
+    ///
+    /// let operator_key = String::new();
+    /// let config =
+    ///     RsSdkCurvyAdapterConfig::new(operator_key, 4).with_direct_shield_settle_grace(Duration::from_secs(300));
+    /// assert_eq!(config.direct_shield_settle_grace, Duration::from_secs(300));
+    /// ```
+    pub fn with_direct_shield_settle_grace(mut self, grace: std::time::Duration) -> Self {
+        self.direct_shield_settle_grace = grace;
+        self
+    }
+
     /// Selects where the SDK reads notes from; `curvy_indexer_url` is required for
     /// [`CurvyNoteSource::CurvyIndexer`] and validated by the pool before this is reached.
     pub fn with_note_source(mut self, note_source: CurvyNoteSource, curvy_indexer_url: Option<Url>) -> Self {
@@ -232,6 +601,7 @@ impl RsSdkCurvyAdapterConfig {
         self
     }
 
+    /// Applies the pool's configured modes.
     pub fn with_modes(
         mut self,
         shielding: CurvyShielding,
@@ -264,6 +634,22 @@ impl RsSdkCurvyAdapterConfig {
     }
 }
 
+/// Polls `fut` to completion without holding a runtime worker.
+///
+/// The SDK rebuilds the whole committed-notes tree inside its async calls (`sync`), which is
+/// serial hashing that would otherwise stall the worker polling it, and with it packet traffic.
+/// On a multi-thread runtime the future runs under [`tokio::task::block_in_place`], which hands
+/// the worker's core to another thread. On any other runtime flavor (the current-thread runtimes
+/// of the tests, where `block_in_place` panics) it is simply awaited.
+pub(super) async fn off_runtime_workers<F: std::future::Future>(fut: F) -> F::Output {
+    let handle = tokio::runtime::Handle::current();
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        fut.await
+    }
+}
+
 /// Errors raised by the rs-sdk bridge.
 #[derive(Debug, thiserror::Error)]
 pub enum RsSdkCurvyAdapterError {
@@ -278,8 +664,36 @@ pub enum RsSdkCurvyAdapterError {
     IncompleteRelayRecovery,
     #[error("invalid Curvy adapter value: {0}")]
     InvalidValue(String),
+    /// No committed note can fund the request.
+    ///
+    /// Raised before this item's aggregation is built, so it proves that item moved no funds.
+    /// When an earlier chunk of the same call already submitted one, [`Self::AfterSubmission`] is
+    /// used instead, because then the *call* moved funds even though this item did not.
     #[error("the private pool has no committed note large enough to fund {required} wei")]
     NoFunding { required: u128 },
+    /// A failure raised after an aggregation in the same call was submitted, so it does not prove
+    /// the call moved no funds.
+    ///
+    /// `out_of_funding` keeps the exhaustion meaning of a tagged [`Self::NoFunding`], so a pool
+    /// running dry is still recognisable by [`super::is_out_of_funding`] after an earlier chunk
+    /// submitted.
+    ///
+    /// `settled` and `unsubmitted` split the call's deposits where the journal can tell: the ones
+    /// an earlier chunk completed, and the ones no aggregation ever carried.
+    #[error("Curvy allocation failed after an earlier chunk was submitted: {source}")]
+    AfterSubmission {
+        source: anyhow::Error,
+        out_of_funding: bool,
+        settled: Vec<PixAddressId>,
+        unsubmitted: Vec<PixAddressId>,
+    },
+    /// A failure raised before this call submitted anything, such as a fee lookup the relayer
+    /// could not answer, so it proves the call moved no funds.
+    #[error("Curvy allocation failed before anything was submitted: {source}")]
+    BeforeSubmission {
+        source: anyhow::Error,
+        out_of_funding: bool,
+    },
     #[error("the requested withdrawal is {requested}, but only {available} is stored")]
     InsufficientNotes { requested: u128, available: u128 },
     #[error(
@@ -291,6 +705,9 @@ pub enum RsSdkCurvyAdapterError {
     ConflictingAllocation,
     #[error("an earlier Curvy allocation has an ambiguous outcome and must be reconciled")]
     AmbiguousAllocation,
+    /// Raised before the aggregation was handed to the relayer or the chain, so it moved no funds.
+    #[error("the Session of a Curvy allocation closed before it was submitted")]
+    AllocationCancelled,
     #[error(
         "Curvy aggregation has {MAX_RELAY_AGGREGATION_ATTEMPTS} unresolved attempts; waiting for an existing attempt \
          to settle"
@@ -300,10 +717,55 @@ pub enum RsSdkCurvyAdapterError {
     RelayFinalityPending,
     #[error("cannot confirm Curvy aggregation finality: {0}; all attempts are retained")]
     RelayFinalityUnavailable(String),
-    #[error("a different Curvy shield deposit is already in progress")]
-    ShieldInProgress,
-    #[error("the Curvy shield portal contains {actual} base units instead of the expected {required}")]
-    UnexpectedShieldFunding { actual: u128, required: u128 },
+    #[error(
+        "the shield of {gross} base units (note {note}) was handed to the chain at {} and has not shown yet (the \
+         Curvy aggregator does not know its note, or the portal holds no funds); it is looked for again on the next \
+         funding, and sent again if it has not shown by {}",
+        unix_time(*since),
+        unix_time(*resend_after)
+    )]
+    ShieldSettling {
+        note: String,
+        gross: u128,
+        since: Option<u64>,
+        resend_after: Option<u64>,
+    },
+    #[error(
+        "the shield of {gross} base units (note {note}) confirmed in transaction {tx}, but it has not shown yet (the \
+         Curvy aggregator has not indexed its note, or the portal's balance is read from behind); it is not sent \
+         again within the grace, which ends at {}, and is looked for again on the next funding",
+        unix_time(*resend_after)
+    )]
+    ShieldConfirmedUnindexed {
+        note: String,
+        gross: u128,
+        tx: String,
+        /// When the grace ends: what a caller that waits for the shield to show must not outlast.
+        resend_after: Option<u64>,
+    },
+    #[error(
+        "the Curvy shield portal {portal} contains {actual} base units instead of the expected {required}; check its \
+         balance and the transactions that funded it: the portal's recovery address can reclaim what it holds"
+    )]
+    UnexpectedShieldFunding {
+        portal: String,
+        actual: u128,
+        required: u128,
+    },
+    #[error(
+        "the Safe's transfer of {gross} base units to the Curvy shield portal {portal} has not shown within the \
+         grace (transaction {}, handed to the chain at {}), and is not sent again, since the first copy may still \
+         land and a portal holding twice the amount cannot be shielded: check the portal's balance and the \
+         transaction; the portal's recovery address can reclaim a portal's funds",
+        tx.as_deref().unwrap_or("unknown"),
+        unix_time(*since)
+    )]
+    PortalFundingUnresolved {
+        portal: String,
+        gross: u128,
+        tx: Option<String>,
+        since: Option<u64>,
+    },
     #[error("funding the Curvy shield portal from the Safe failed: {0}")]
     Funding(String),
     #[error("Blokli does not expose the Curvy deployment: {0}")]
@@ -382,6 +844,8 @@ struct StoredRelayAggregation {
     aggregator: String,
     max_inputs: usize,
     proof: curvy_abi::curvy_types::Groth16Proof,
+    /// The calldata words the proof is bound to, sent as the relayer's `publicSignals`. The
+    /// relayer recomputes the proof's commitment from them, so it is not journalled.
     public_signals: Vec<String>,
     request_key: String,
     spend_key: String,
@@ -402,6 +866,10 @@ struct StoredRelayAggregation {
     last_status: Option<relayer::RelayStatus>,
     #[serde(default)]
     timeouts_without_progress: u8,
+    /// The circuit family version the proof was made for. Records written before circuit versions
+    /// load as `None`; the aggregator refuses their proofs.
+    #[serde(default)]
+    circuit: Option<CircuitRef>,
 }
 
 impl StoredRelayAggregation {
@@ -462,12 +930,53 @@ struct RelayAggregationOutcome {
 ///
 /// Fewer stages than [`StoredShield`]: nothing is funded ahead of time, so there is no
 /// funded-but-not-shielded window to resume from. The record exists so that a crash between
-/// submitting and observing the note does not shield twice — the note id is checked against the
-/// chain before a resubmission.
+/// submitting and observing the note does not shield twice — the chain is searched for the note,
+/// at any amount the vault's fees gave it, before a resubmission.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredDirectShield {
     note: StoredNote,
     gross: String,
+    /// How far the Safe's transaction got; see [`ShieldSubmission`].
+    #[serde(default)]
+    submission: ShieldSubmission,
+    /// The note index's head when the shield was journalled: no earlier block can hold its note.
+    /// `None`, also for a journal without the field, searches the whole index.
+    #[serde(default)]
+    from_block: Option<u64>,
+}
+
+/// What the journal knows of the Safe's transaction for a direct shield in flight.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum ShieldSubmission {
+    /// Not known: handed to the chain at `since` (Unix seconds) with no outcome recorded, or from a
+    /// journal that predates this record, where `since` is unknown. Resumed by looking at the chain
+    /// first; if the note is not there, the transaction is given `direct_shield_settle_grace` from
+    /// `since` to land before it is sent again.
+    Unknown {
+        #[serde(default)]
+        since: Option<u64>,
+    },
+    /// Refused before it was broadcast, or rejected by the chain: the float did not move, and
+    /// sending is safe.
+    NotSubmitted,
+    /// Confirmed on chain at `at` (Unix seconds), which means the Safe's inner call succeeded: the
+    /// shield took effect, and it is not sent again while the aggregator may still be indexing its
+    /// note — for `direct_shield_settle_grace` from `at`. That bound exists because the connector
+    /// reports a failed inner call only when Blokli fills in the Safe's execution result; without
+    /// it, a failed shield looks confirmed and its note never appears. Past the grace, or with no
+    /// `at` (a journal from before it was recorded), the shield is treated as a failed inner call
+    /// and sent again.
+    Submitted {
+        tx: String,
+        #[serde(default)]
+        at: Option<u64>,
+    },
+}
+
+impl Default for ShieldSubmission {
+    fn default() -> Self {
+        Self::Unknown { since: None }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -477,6 +986,18 @@ struct StoredShield {
     recovery: String,
     portal_address: String,
     stage: StoredShieldStage,
+    /// How far the Safe's transfer to the portal got, which a pre-upgrade journal reads as
+    /// unknown; see [`ShieldSubmission`], whose rules apply with "the portal holds `gross`" in
+    /// place of "the aggregator knows the note".
+    #[serde(default)]
+    submission: ShieldSubmission,
+    /// As [`StoredDirectShield::from_block`].
+    #[serde(default)]
+    from_block: Option<u64>,
+    /// The portal deployment's transaction once it confirmed. From then on the note is only looked
+    /// for: deploying the same portal again reverts.
+    #[serde(default)]
+    deployed: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -573,8 +1094,14 @@ struct StoredSpender {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SdkState {
+    /// The spender identity, sealed under the PIX recovery password: hex of what
+    /// [`RedbCurvySdkStore::set_spender`] produced. Read through [`RedbCurvySdkStore::spender`].
     #[serde(default)]
-    spender: Option<StoredSpender>,
+    sealed_spender: Option<String>,
+    /// Read only for the atomic migration of databases written while the identity was stored in
+    /// the clear; [`RedbCurvySdkStore::load`] seals it and the clear copy is never written again.
+    #[serde(default, rename = "spender", skip_serializing)]
+    legacy_spender: Option<StoredSpender>,
     funding: Vec<StoredNote>,
     /// Emitted notes that must be committed before their change can fund another allocation.
     pending: Vec<StoredNote>,
@@ -615,8 +1142,14 @@ struct SdkState {
     operator_aggregations: Vec<StoredOperatorAggregation>,
 }
 
+#[derive(Clone)]
 struct RedbCurvySdkStore {
     db: Arc<redb::Database>,
+    sealer: Sealer,
+    /// How many of the next saves fail, as a full disk would: the only way a test reaches a
+    /// journal write that did not go through. Shared by the store's clones.
+    #[cfg(test)]
+    failing_saves: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RedbCurvySdkStore {
@@ -626,7 +1159,41 @@ impl RedbCurvySdkStore {
         write.open_table(SDK_STATE_TABLE).map_err(db_error)?;
         write.open_table(SDK_ALLOCATIONS_TABLE).map_err(db_error)?;
         write.commit().map_err(db_error)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            sealer: state.sealer(),
+            #[cfg(test)]
+            failing_saves: Default::default(),
+        })
+    }
+
+    /// The spender identity `state` carries, opened; `None` until one was generated.
+    fn spender(&self, state: &SdkState) -> Result<Option<StoredSpender>, RsSdkCurvyAdapterError> {
+        state
+            .sealed_spender
+            .as_deref()
+            .map(|sealed| {
+                let sealed = const_hex::decode(sealed).map_err(|error| {
+                    RsSdkCurvyAdapterError::InvalidValue(format!("sealed spender identity: {error}"))
+                })?;
+                let opened = self.sealer.open(SPENDER_AAD, &sealed).map_err(|error| {
+                    RsSdkCurvyAdapterError::InvalidValue(format!("sealed spender identity: {error}"))
+                })?;
+                serde_json::from_slice(&opened)
+                    .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("sealed spender identity: {error}")))
+            })
+            .transpose()
+    }
+
+    /// Seals `spender` into `state`; durable once `state` is saved.
+    fn set_spender(&self, state: &mut SdkState, spender: &StoredSpender) -> Result<(), RsSdkCurvyAdapterError> {
+        let encoded = serde_json::to_vec(spender).map_err(anyhow::Error::new)?;
+        let sealed = self
+            .sealer
+            .seal(SPENDER_AAD, &encoded)
+            .map_err(|error| RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("sealing the spender identity: {error}")))?;
+        state.sealed_spender = Some(const_hex::encode(sealed));
+        Ok(())
     }
 
     fn load(&self) -> Result<SdkState, RsSdkCurvyAdapterError> {
@@ -641,9 +1208,20 @@ impl RedbCurvySdkStore {
                 .unwrap_or_default()
         };
         let legacy = std::mem::take(&mut state.legacy_allocations);
-        if !legacy.is_empty() {
-            // The records and removal of the old JSON history become durable together.
+        let legacy_spender = std::mem::take(&mut state.legacy_spender);
+        if let Some(spender) = &legacy_spender
+            && state.sealed_spender.is_none()
+        {
+            self.set_spender(&mut state, spender)?;
+        }
+        if !legacy.is_empty() || legacy_spender.is_some() {
+            // The records, the sealed identity and the removal of the clear copies become
+            // durable together. "Removal" from the live state only: the pages the clear
+            // identity sat in are freed, not overwritten (see the `state` module docs).
             self.save_update(&state, &legacy, &[])?;
+            if legacy_spender.is_some() {
+                tracing::info!("sealed the Curvy spender identity of a pre-sealing state database");
+            }
         }
         Ok(state)
     }
@@ -683,6 +1261,18 @@ impl RedbCurvySdkStore {
         allocations: &[StoredAllocation],
         remove: &[[u8; PixAddressId::SIZE]],
     ) -> Result<(), RsSdkCurvyAdapterError> {
+        #[cfg(test)]
+        if self
+            .failing_saves
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(db_error("the test failed this save"));
+        }
         let encoded = serde_json::to_vec(state).map_err(anyhow::Error::new)?;
         let write = self.db.begin_write().map_err(db_error)?;
         {
@@ -733,6 +1323,37 @@ fn stealth_identity(keys: &relayer::CurvyPublicKeys, who: &str) -> Result<Identi
         big_v: keys.view_public_key.clone(),
         bjj_pub: (coordinate(x, "x")?, coordinate(y, "y")?),
     })
+}
+
+/// Marks an otherwise fund-free-looking error as following a submission in the same call.
+///
+/// An error that is already unambiguously not fund-free is left alone, so its own variant still
+/// tells the caller what happened.
+pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
+    let (fund_free_looking, out_of_funding) = match &error {
+        RsSdkCurvyAdapterError::NoFunding { .. } => (true, true),
+        RsSdkCurvyAdapterError::AllocationCancelled => (true, false),
+        RsSdkCurvyAdapterError::BeforeSubmission { out_of_funding, .. } => (true, *out_of_funding),
+        RsSdkCurvyAdapterError::Sdk(inner) => (super::is_pre_submission_refusal(&inner.to_string()), false),
+        _ => (false, false),
+    };
+    if fund_free_looking {
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source: anyhow::anyhow!("{error}"),
+            out_of_funding,
+            settled: Vec::new(),
+            unsubmitted: Vec::new(),
+        }
+    } else {
+        error
+    }
+}
+
+fn before_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::BeforeSubmission {
+        source: error.into(),
+        out_of_funding: false,
+    }
 }
 
 fn relay_error(error: relayer::RelayError) -> RsSdkCurvyAdapterError {
@@ -848,16 +1469,27 @@ impl CurvyChainEndpoints {
     }
 }
 
-/// Constructs a Curvy client whose reads and submissions go through Blokli — except, when
-/// `notes` is given, the note index the SDK rebuilds its tree from (see
-/// [`CurvyNoteSource::CurvyIndexer`]).
+/// The HTTP client for the SDK's [`curvy_chain_blokli::BlokliChain`] under a DNS override:
+/// `BlokliChain::new`'s 30 s timeout, with the URL's host pinned to `addr`.
+pub(super) fn blokli_http_client(url: &Url, addr: std::net::SocketAddr) -> anyhow::Result<reqwest::Client> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("the Blokli DNS override needs a host in the Blokli URL"))?;
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .resolve(host, addr)
+        .build()
+        .map_err(|error| anyhow::anyhow!("could not build the Curvy pool's Blokli HTTP client: {error}"))
+}
+
+/// Constructs a Curvy client whose reads and submissions go through `blokli`, except the note
+/// index the SDK rebuilds its tree from, which `notes` serves (the adapter passes
+/// `CachedBlokliNotes` or [`CurvyNoteSource::CurvyIndexer`]'s client).
 pub fn blokli_curvy_client(
-    blokli_url: impl Into<String>,
+    blokli: Arc<curvy_chain_blokli::BlokliChain>,
     endpoints: &CurvyChainEndpoints,
-    notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>>,
+    notes: Arc<dyn curvy_chain_api::NoteIndexSource>,
 ) -> Arc<CurvyClient> {
-    let blokli = Arc::new(curvy_chain_blokli::BlokliChain::new(blokli_url));
-    let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = notes.unwrap_or_else(|| blokli.clone());
     Arc::new(CurvyClient::new(
         blokli.clone(),
         blokli.clone(),
@@ -892,13 +1524,19 @@ pub struct RsSdkCurvyAdapter<C> {
     /// Present only for [`CurvySubmission::Relayer`].
     relay: Option<Arc<RelayClient>>,
     store: RedbCurvySdkStore,
-    state: parking_lot::Mutex<SdkState>,
+    state: Arc<parking_lot::Mutex<SdkState>>,
     spender: Account,
     client: tokio::sync::OnceCell<(Arc<CurvyClient>, CurvyChainEndpoints)>,
     /// Serialises everything that submits a transaction or spends a note.
-    chain: tokio::sync::Mutex<()>,
+    chain: Arc<tokio::sync::Mutex<()>>,
     /// Prevent repeated funding calls from downloading the notes tree in a tight loop.
     next_relay_finality_check: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// A caller-built client for the Curvy indexer; `None` builds the default one.
+    indexer_http: Option<reqwest::Client>,
+    /// A client for the SDK's Blokli chain; `None` lets `BlokliChain::new` build its own.
+    pub(super) blokli_http: Option<reqwest::Client>,
+    /// Set once by the embedder; unset, every allocation runs to its end.
+    deposit_cancel: std::sync::OnceLock<crate::pix::strategy::PixDepositCancel>,
 }
 
 impl<C> RsSdkCurvyAdapter<C>
@@ -918,14 +1556,14 @@ where
         config.validate_signer()?;
         let store = RedbCurvySdkStore::new(state)?;
         let mut persisted = store.load()?;
-        let spender = match &persisted.spender {
-            Some(spender) => Account::from_meta_keys(&full_width_spend_key(&spender.k), &spender.v)?,
+        let spender = match store.spender(&persisted)? {
+            Some(spender) => Account::from_meta_keys(&full_width_key(&spender.k), &full_width_key(&spender.v))?,
             None => {
                 let (k, v, ..) =
                     stealth::new_meta().map_err(|error| RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("{error}")))?;
-                let k = full_width_spend_key(&k);
+                let (k, v) = (full_width_key(&k), full_width_key(&v));
                 let spender = Account::from_meta_keys(&k, &v)?;
-                persisted.spender = Some(StoredSpender { k, v });
+                store.set_spender(&mut persisted, &StoredSpender { k, v })?;
                 store.save(&persisted)?;
                 tracing::info!("generated this node's Curvy spender identity");
                 spender
@@ -942,12 +1580,43 @@ where
             shielder,
             relay,
             store,
-            state: parking_lot::Mutex::new(persisted),
+            state: Arc::new(parking_lot::Mutex::new(persisted)),
             spender,
             client: tokio::sync::OnceCell::new(),
-            chain: tokio::sync::Mutex::new(()),
+            chain: Arc::new(tokio::sync::Mutex::new(())),
             next_relay_finality_check: parking_lot::Mutex::new(None),
+            indexer_http: None,
+            blokli_http: None,
+            deposit_cancel: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Routes the Curvy indexer's requests through `http` instead of a default client.
+    pub(super) fn with_indexer_http_client(mut self, http: Option<reqwest::Client>) -> Self {
+        self.indexer_http = http;
+        self
+    }
+
+    /// Routes the SDK's Blokli chain through `http`, for the Blokli DNS override.
+    pub(super) fn with_blokli_http_client(mut self, http: reqwest::Client) -> Self {
+        self.blokli_http = Some(http);
+        self
+    }
+
+    /// Stops a closed Session's allocations at the safe points before submission.
+    pub(crate) fn attach_deposit_cancel(&self, cancel: crate::pix::strategy::PixDepositCancel) {
+        if self.deposit_cancel.set(cancel).is_err() {
+            tracing::warn!("a second pix deposit cancel attached to the Curvy adapter; it keeps the first");
+        }
+    }
+
+    /// Whether any of `ids` belongs to a closed Session.
+    fn allocations_cancelled(&self, ids: &[[u8; PixAddressId::SIZE]]) -> bool {
+        let Some(cancel) = self.deposit_cancel.get() else {
+            return false;
+        };
+        ids.iter()
+            .any(|id| PixAddressId::try_from(&id[..]).is_ok_and(|id| cancel.is_session_cancelled(&id.session_id())))
     }
 
     async fn client(&self) -> Result<&(Arc<CurvyClient>, CurvyChainEndpoints), RsSdkCurvyAdapterError> {
@@ -963,27 +1632,40 @@ where
                     chain_id = endpoints.chain_id,
                     "discovered the Curvy deployment through Blokli"
                 );
-                let notes: Option<Arc<dyn curvy_chain_api::NoteIndexSource>> = match self.config.note_source {
-                    CurvyNoteSource::Blokli => None,
+                let chain = Arc::new(match &self.blokli_http {
+                    Some(http) => curvy_chain_blokli::BlokliChain::with_client(self.blokli_url.clone(), http.clone()),
+                    None => curvy_chain_blokli::BlokliChain::new(self.blokli_url.clone()),
+                });
+                let notes: Arc<dyn curvy_chain_api::NoteIndexSource> = match self.config.note_source {
+                    CurvyNoteSource::Blokli => {
+                        notes_cache::CachedBlokliNotes::new_prefetched(chain.clone(), Arc::clone(&self.blokli))
+                    }
                     CurvyNoteSource::CurvyIndexer => {
                         let url = self.config.curvy_indexer_url.clone().ok_or_else(|| {
                             RsSdkCurvyAdapterError::InvalidValue(
                                 "`note_source: curvy_indexer` needs `curvy_indexer_url`".to_owned(),
                             )
                         })?;
-                        let api = indexer::HttpSyncApi::new(url, super::INDEXER_REQUEST_TIMEOUT)
-                            .map_err(RsSdkCurvyAdapterError::InvalidValue)?;
+                        let api = match &self.indexer_http {
+                            Some(http) => indexer::HttpSyncApi::with_http_client(
+                                url,
+                                http.clone(),
+                                super::INDEXER_REQUEST_TIMEOUT,
+                            ),
+                            None => indexer::HttpSyncApi::new(url, super::INDEXER_REQUEST_TIMEOUT)
+                                .map_err(RsSdkCurvyAdapterError::InvalidValue)?,
+                        };
                         tracing::info!(
                             chain_id = endpoints.chain_id,
                             "reading Curvy notes from Curvy's indexer"
                         );
-                        Some(Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
+                        Arc::new(indexer::CurvyIndexerNotes(indexer::CurvyIndexerClient::new(
                             api,
                             Arc::new(endpoints.chain_id),
-                        ))))
+                        )))
                     }
                 };
-                let client = blokli_curvy_client(self.blokli_url.clone(), &endpoints, notes);
+                let client = blokli_curvy_client(chain, &endpoints, notes);
                 Ok((client, endpoints))
             })
             .await
@@ -1007,14 +1689,20 @@ where
     /// Shields without an entry portal, paid by whatever account the [`DirectShielder`] drives —
     /// the node's Safe.
     ///
-    /// Must be called with the chain lock held.
+    /// Takes the chain lock, held by the caller, so that the submission can keep it past this
+    /// future being dropped.
     ///
-    /// The note is journalled **before** submission, and a journalled note is checked against the
-    /// chain before it would be shielded again: the shielder cannot report an ambiguous outcome
-    /// the way the SDK's own submission path can, so a crash between submitting and recording
-    /// success is indistinguishable from a crash before submitting, and only the chain can say
-    /// which happened.
-    async fn direct_shield(&self, gross: u128) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
+    /// The note is journalled **before** submission, and so is how far the Safe's transaction got
+    /// ([`ShieldSubmission`]): a journalled note is looked for on chain before it would be shielded
+    /// again, a transaction that was submitted is never sent again, and one that was refused or
+    /// reverted is. The submission itself runs to the end of its journalling in a task of its own,
+    /// so that dropping this future cannot leave a submitted transaction journalled as unknown.
+    async fn direct_shield(
+        &self,
+        requested: u128,
+        chain: tokio::sync::OwnedMutexGuard<()>,
+        resend: ShieldResend,
+    ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let Some(shielder) = self.shielder.clone() else {
             return Err(RsSdkCurvyAdapterError::InvalidValue(
                 "direct shielding was selected but the pool was built without a shielder".to_owned(),
@@ -1029,92 +1717,280 @@ where
         // once a journalled note has been checked against the chain: a shield that landed under
         // an earlier version, or against a Blokli that predates the router, needs no router to be
         // recorded, and refusing it here would leave it journalled for good.
-        let in_flight = self.state.lock().direct_shield_in_flight.clone();
+        //
+        // The journalled amount is authoritative for a shield in flight: the requested one only
+        // sizes a new shield. Holding the two to each other would wedge funding for good after a
+        // crash followed by a change of the configured top-up.
         let mut router: Option<Address> = None;
-        let prepared = match in_flight {
-            Some(stored) if stored.gross == gross.to_string() => {
+        let in_flight = self.state.lock().direct_shield_in_flight.clone();
+        let (gross, prepared, submission, from_block) = match in_flight {
+            Some(stored) => {
+                let journalled = stored.gross.parse::<u128>().map_err(|error| {
+                    RsSdkCurvyAdapterError::InvalidValue(format!("journalled direct shield amount: {error}"))
+                })?;
+                if journalled != requested {
+                    tracing::warn!(
+                        %requested,
+                        %journalled,
+                        "resuming the journalled direct shield with its own amount; the requested amount applies to the next funding"
+                    );
+                }
                 let note = OwnedNote::try_from(&stored.note)?;
-                PreparedDirectShield::from_recovery_parts(note, gross)
+                (
+                    journalled,
+                    PreparedDirectShield::from_recovery_parts(note, journalled),
+                    stored.submission,
+                    stored.from_block,
+                )
             }
-            Some(_) => return Err(RsSdkCurvyAdapterError::ShieldInProgress),
             None => {
                 router = Some(self.shield_router_checked(endpoints).await?);
+                let from_block = Self::shield_search_start(client).await;
                 let prepared = client
-                    .prepare_direct_shield(&self.spender, gross, self.token().await?)
+                    .prepare_direct_shield(&self.spender, requested, self.token().await?)
                     .await?;
                 let mut state = self.state.lock();
                 state.direct_shield_in_flight = Some(StoredDirectShield {
                     note: StoredNote::from(&prepared.note),
-                    gross: gross.to_string(),
+                    gross: requested.to_string(),
+                    submission: ShieldSubmission::NotSubmitted,
+                    from_block,
                 });
                 self.store.save(&state)?;
-                prepared
+                (requested, prepared, ShieldSubmission::NotSubmitted, from_block)
             }
         };
 
-        // A note the aggregator already knows was shielded by an earlier attempt whose outcome we
-        // lost. Shielding again would spend the float twice.
-        let observed = client.note_status(&prepared.note.note_id()).await?;
-        if !matches!(observed, 1 | 2) {
-            let router = match router {
-                Some(router) => router,
-                None => self.shield_router_checked(endpoints).await?,
-            };
-            let token: Address = endpoints
-                .token_address
-                .parse()
-                .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("token address: {error}")))?;
-            let aggregator: Address = endpoints
-                .aggregator
-                .parse()
-                .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("aggregator address: {error}")))?;
-            let calldata = prepared.calldata()?;
-            let landed: ShieldLanded = {
-                let client = Arc::clone(client);
-                let note_id = prepared.note.note_id();
-                Arc::new(move || {
-                    let client = Arc::clone(&client);
-                    Box::pin(async move {
-                        client
-                            .note_status(&note_id)
-                            .await
-                            .map(|status| matches!(status, 1 | 2))
-                            .map_err(|error| error.to_string())
-                    })
+        // The chain lock, from here to the end: the submission task hands it back, and what
+        // follows — recording the funding note and committing it — needs it held, or a concurrent
+        // allocation could select a note that is not committed yet.
+        let mut held = Some(chain);
+
+        // A note the aggregator already holds was shielded by an earlier attempt whose outcome was
+        // not recorded. Shielding again would spend the float twice. It may hold it at another
+        // amount: see `landed_shield`.
+        let first = Self::landed_shield(client, &prepared.note, gross, ShieldKind::Direct, from_block).await?;
+        let mut observed = Some(first).filter(|landed| !landed.is_empty());
+        if observed.is_none() {
+            match &submission {
+                ShieldSubmission::NotSubmitted => {}
+                // Confirmed on chain, so the shield took effect and is never sent again; the
+                // aggregator indexes it when it does, and the next funding reads again.
+                ShieldSubmission::Submitted { tx, at } => {
+                    let grace = self.config.direct_shield_settle_grace.as_secs();
+                    // A clock that cannot be read cannot say the grace is over, and a retry within
+                    // a funding never decides that it is.
+                    if resend == ShieldResend::ObserveOnly
+                        || at.is_some_and(|at| unix_now().is_none_or(|now| now < at.saturating_add(grace)))
+                    {
+                        return Err(RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                            note: note_id(&prepared.note),
+                            gross,
+                            tx: tx.clone(),
+                            resend_after: at.map(|at| at.saturating_add(grace)),
+                        });
+                    }
+                    tracing::warn!(
+                        %tx,
+                        note = %note_id(&prepared.note),
+                        %gross,
+                        "a confirmed direct shield's note never appeared within the grace; treating it as a failed \
+                         inner call of the Safe, and sending it again"
+                    );
+                    journal_submission(
+                        &self.state,
+                        &self.store,
+                        ShieldJournal::Direct,
+                        ShieldSubmission::NotSubmitted,
+                    )?;
+                }
+                // Handed to the chain with no outcome recorded. Within the grace it is only looked
+                // for, once per funding, which the read above was; the full observation is for
+                // deciding what to do once the grace is over.
+                ShieldSubmission::Unknown { since } => {
+                    let grace = self.config.direct_shield_settle_grace.as_secs();
+                    // A clock that cannot be read cannot say the grace is over.
+                    if let Some(since) =
+                        since.filter(|since| unix_now().is_none_or(|now| now < since.saturating_add(grace)))
+                    {
+                        return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                            note: note_id(&prepared.note),
+                            gross,
+                            since: Some(since),
+                            resend_after: Some(since.saturating_add(grace)),
+                        });
+                    }
+                    // Past the grace, but a retry within a funding only looks: the read above was
+                    // its look, and the next funding observes in full and decides.
+                    if resend == ShieldResend::ObserveOnly {
+                        return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                            note: note_id(&prepared.note),
+                            gross,
+                            since: *since,
+                            resend_after: since.map(|since| since.saturating_add(grace)),
+                        });
+                    }
+                    observed = self
+                        .observe_landed_shield(client, &prepared.note, gross, ShieldKind::Direct, from_block, true)
+                        .await?;
+                    if observed.is_none() {
+                        match since {
+                            Some(since) => tracing::warn!(
+                                note = %note_id(&prepared.note),
+                                %gross,
+                                since,
+                                grace = ?self.config.direct_shield_settle_grace,
+                                "the journalled direct shield's grace has elapsed and its note is unknown; sending it again"
+                            ),
+                            None => tracing::warn!(
+                                note = %note_id(&prepared.note),
+                                %gross,
+                                "the journalled direct shield has no record of a submission and its note is unknown; \
+                                 sending it again"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        let observed = match observed {
+            Some(observed) => observed,
+            None => {
+                let router = match router {
+                    Some(router) => router,
+                    None => self.shield_router_checked(endpoints).await?,
+                };
+                let aggregator: Address = endpoints
+                    .aggregator
+                    .parse()
+                    .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("aggregator address: {error}")))?;
+                let payload = direct_shield_payload(aggregator, &prepared.onchain_note)?;
+                tracing::info!(%gross, %router, "shielding the Curvy funding note from the Safe through the shield router");
+                let shield = shielder(payload, router, gross);
+                let (state, store) = (Arc::clone(&self.state), self.store.clone());
+                let guard = held.take().expect("held above");
+                let (outcome, guard) = tokio::spawn(async move {
+                    let outcome = shield_journalled(&state, &store, ShieldJournal::Direct, shield).await;
+                    (outcome, guard)
                 })
-            };
-            tracing::info!(%gross, %router, "shielding the Curvy funding note from the Safe through the shield router");
-            shielder(calldata, token, router, aggregator, gross, landed)
                 .await
-                .map_err(RsSdkCurvyAdapterError::Funding)?;
-        }
-        let observed = if matches!(observed, 1 | 2) {
-            observed
-        } else {
-            self.observe_direct_shield(client, &prepared.note).await?
+                .map_err(|error| {
+                    RsSdkCurvyAdapterError::InvalidValue(format!("the direct shield submission: {error}"))
+                })?;
+                held = Some(guard);
+                let (outcome, at) = outcome?;
+                match outcome {
+                    Ok(confirmed) => {
+                        tracing::info!(tx = %confirmed.tx, "the direct shield confirmed on chain");
+                        match self
+                            .observe_landed_shield(client, &prepared.note, gross, ShieldKind::Direct, from_block, false)
+                            .await?
+                        {
+                            Some(observed) => observed,
+                            // Confirmed is journalled `Submitted` and stays so: the aggregator is
+                            // behind, and the next funding reads again.
+                            None => {
+                                return Err(RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                                    note: note_id(&prepared.note),
+                                    gross,
+                                    tx: confirmed.tx,
+                                    resend_after: at
+                                        .map(|at| at.saturating_add(self.config.direct_shield_settle_grace.as_secs())),
+                                });
+                            }
+                        }
+                    }
+                    Err(ShieldFailure::NotSubmitted(reason) | ShieldFailure::Reverted { reason }) => {
+                        return Err(RsSdkCurvyAdapterError::Funding(reason));
+                    }
+                    Err(ShieldFailure::Unconfirmed(reason)) => {
+                        tracing::warn!(%reason, "the direct shield's outcome is unknown; not sent again until its grace is over");
+                        return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                            note: note_id(&prepared.note),
+                            gross,
+                            since: at,
+                            resend_after: at
+                                .map(|since| since.saturating_add(self.config.direct_shield_settle_grace.as_secs())),
+                        });
+                    }
+                }
+            }
         };
 
-        {
-            let mut state = self.state.lock();
-            let stored = StoredNote::from(&prepared.note);
-            let prepared_id = note_id(&prepared.note);
-            let already_funding = state
-                .funding
-                .iter()
-                .map(OwnedNote::try_from)
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|note| note_id(note) == prepared_id);
-            if !already_funding {
-                state.funding.push(stored.clone());
+        let _chain = held;
+        self.book_shield(&prepared.note, &observed, ShieldJournal::Direct)?;
+        // As in `shield`: journalled is funded, and committing is retried by every reconciliation.
+        match self.recover_pending().await {
+            Ok(ledger) => Ok(ledger),
+            Err(error) => {
+                tracing::warn!(%error, "the funding note is journalled but could not be committed yet; the next reconciliation retries");
+                Ok(Vec::new())
             }
-            if observed != 2 && !state.pending.iter().any(|note| note == &stored) {
-                state.pending.push(stored);
-            }
-            state.direct_shield_in_flight = None;
-            self.store.save(&state)?;
         }
-        self.recover_pending().await
+    }
+
+    /// Books the notes a shield of `prepared` landed as funding, and as pending while they are not
+    /// committed, and clears the shield in flight, in one durable write.
+    ///
+    /// Built on a copy and made live only once that copy is saved. A save that fails leaves the
+    /// shield in flight, in memory as on disk, so that a retry resumes it, finds its note and books
+    /// it. Booked in memory first, the retry would find nothing in flight and, since `fund` adds
+    /// funding, shield a second time for the one failure.
+    fn book_shield(
+        &self,
+        prepared: &OwnedNote,
+        landed: &[LandedShield],
+        journal: ShieldJournal,
+    ) -> Result<(), RsSdkCurvyAdapterError> {
+        let mut state = self.state.lock();
+        let mut booked = SdkState::clone(&state);
+        let funding_nullifiers = booked
+            .funding
+            .iter()
+            .map(OwnedNote::try_from)
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(OwnedNote::nullifier)
+            .collect::<Vec<_>>();
+        // Every fee variant of one note has the same nullifier, so only one of them can be spent:
+        // a committed one first, then the largest, is booked.
+        if let Some(shield) = landed
+            .iter()
+            .max_by_key(|shield| (shield.status == 2, shield.note.amount))
+        {
+            for other in landed
+                .iter()
+                .filter(|other| note_id(&other.note) != note_id(&shield.note))
+            {
+                tracing::warn!(
+                    booked = %note_id(&shield.note),
+                    unspendable = %note_id(&other.note),
+                    amount = %fr_to_dec(&other.note.amount),
+                    "the Curvy funding note landed more than once under different fees; the variants share one nullifier, so only the booked one can be spent"
+                );
+            }
+            if shield.note.amount != prepared.amount {
+                tracing::info!(
+                    prepared = %fr_to_dec(&prepared.amount),
+                    landed = %fr_to_dec(&shield.note.amount),
+                    "the Curvy funding note landed with the net amount the vault's fees gave when the shield executed"
+                );
+            }
+            let stored = StoredNote::from(&shield.note);
+            if !funding_nullifiers.contains(&shield.note.nullifier()) {
+                booked.funding.push(stored.clone());
+            }
+            if shield.status != 2 && !booked.pending.iter().any(|pending| pending == &stored) {
+                booked.pending.push(stored);
+            }
+        }
+        match journal {
+            ShieldJournal::Direct => booked.direct_shield_in_flight = None,
+            ShieldJournal::Portal => booked.shield_in_flight = None,
+        }
+        self.store.save(&booked)?;
+        *state = booked;
+        Ok(())
     }
 
     /// The router a direct shield sends through, once the deployment is known to have one and the
@@ -1154,60 +2030,95 @@ where
         Ok(())
     }
 
-    /// The note's status once a submitted direct shield has confirmed.
+    /// What a shield of `note` landed once its transaction has confirmed, or `None` if no version
+    /// of the note has shown after a few reads. `first_read_missed` carries a read the caller
+    /// already made and missed with, so that it is not made twice.
     ///
-    /// A confirmed module call is not a shield: the Safe reports a failed inner call — an
-    /// allowance it lacks, a balance too small, the gate closed — through `safeExecution` rather
-    /// than by reverting, and Blokli's confirming submission returns only the hash. The aggregator
-    /// is asked instead, a few times, since the read may be served by a node a block behind.
-    ///
-    /// On failure the shield stays journalled as in flight and nothing is recorded as funding, so
-    /// the next attempt re-checks the chain before shielding again rather than trusting a phantom
-    /// note.
-    async fn observe_direct_shield(
+    /// The chain is read a few times, so that nothing is recorded as funding on the strength of a
+    /// receipt alone, and since the aggregator's index may be a block behind the chain.
+    async fn observe_landed_shield(
         &self,
         client: &CurvyClient,
         note: &OwnedNote,
-    ) -> Result<u8, RsSdkCurvyAdapterError> {
-        for attempt in 0..DIRECT_SHIELD_OBSERVATIONS {
-            let status = client.note_status(&note.note_id()).await?;
-            if matches!(status, 1 | 2) {
-                return Ok(status);
+        gross: u128,
+        kind: ShieldKind,
+        from_block: Option<u64>,
+        first_read_missed: bool,
+    ) -> Result<Option<Vec<LandedShield>>, RsSdkCurvyAdapterError> {
+        for attempt in usize::from(first_read_missed)..SHIELD_OBSERVATIONS {
+            if attempt > 0 {
+                tokio::time::sleep(SHIELD_OBSERVATION_INTERVAL).await;
             }
-            if attempt + 1 < DIRECT_SHIELD_OBSERVATIONS {
-                tokio::time::sleep(DIRECT_SHIELD_OBSERVATION_INTERVAL).await;
+            let landed = Self::landed_shield(client, note, gross, kind, from_block).await?;
+            if !landed.is_empty() {
+                return Ok(Some(landed));
             }
         }
-        Err(RsSdkCurvyAdapterError::Funding(
-            "the direct shield transaction confirmed, but the Curvy aggregator does not know its note: the Safe's \
-             inner call failed, and the router reverted it, so the float is still in the Safe. Check the Safe's \
-             wxHOPR balance and that the deployment has `directShieldEnabled` set."
-                .to_owned(),
-        ))
+        Ok(None)
     }
 
-    /// Shields initial private-pool funding if no durable funding already exists.
-    async fn shield(&self, gross: u128, recovery_address: &str) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
-        let _chain = self.chain.lock().await;
+    /// Every note a shield of `note` landed. The vault charges the fees in force when the shield
+    /// executes, so a fee update after `note` was prepared lands it at another amount, under
+    /// another id. See [`CurvyClient::landed_shield_notes`].
+    ///
+    /// A journal without a starting block searches the whole index.
+    async fn landed_shield(
+        client: &CurvyClient,
+        note: &OwnedNote,
+        gross: u128,
+        kind: ShieldKind,
+        from_block: Option<u64>,
+    ) -> Result<Vec<LandedShield>, RsSdkCurvyAdapterError> {
+        client
+            .landed_shield_notes(note, gross, kind, from_block.unwrap_or(0))
+            .await
+            .map_err(RsSdkCurvyAdapterError::from)
+    }
+
+    /// The note index's head, as the earliest block a shield about to be journalled could land in.
+    /// An index that cannot say leaves the whole history to search.
+    async fn shield_search_start(client: &CurvyClient) -> Option<u64> {
+        match client.notes.head_block().await {
+            Ok(head) => Some(head),
+            Err(error) => {
+                tracing::warn!(%error, "no Curvy index head to journal; the shield's note will be searched for from genesis");
+                None
+            }
+        }
+    }
+
+    /// Shields `gross` into the pool as one more funding note. A journalled shield is resumed
+    /// first, with its own amount (and recovery address) rather than the requested ones, and is
+    /// sent again only as `resend` allows.
+    async fn shield(
+        &self,
+        gross: u128,
+        recovery_address: &str,
+        resend: ShieldResend,
+    ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
+        let chain = Arc::clone(&self.chain).lock_owned().await;
         let (client, endpoints) = self.client().await?;
         self.reconcile_relay_aggregation().await?;
         self.recover_pending().await?;
-        let already_funded = {
-            let state = self.state.lock();
-            !state.funding.is_empty() && state.shield_in_flight.is_none() && state.direct_shield_in_flight.is_none()
-        };
-        if already_funded {
-            return Ok(Vec::new());
-        }
         if self.config.shielding == CurvyShielding::Direct {
-            return self.direct_shield(gross).await;
+            return self.direct_shield(gross, chain, resend).await;
         }
-        let mut shield = if let Some(shield) = self.state.lock().shield_in_flight.clone() {
+        // Held to the end, and handed to the task that funds the portal.
+        let mut held = Some(chain);
+        // As for a direct shield, the journalled amount and recovery address are authoritative for
+        // a shield in flight; the caller's only size a new one.
+        let shield = if let Some(shield) = self.state.lock().shield_in_flight.clone() {
             if shield.gross != gross.to_string() || shield.recovery != recovery_address {
-                return Err(RsSdkCurvyAdapterError::ShieldInProgress);
+                tracing::warn!(
+                    requested = %gross,
+                    journalled = %shield.gross,
+                    journalled_recovery = %shield.recovery,
+                    "resuming the journalled shield with its own amount and recovery address; the requested ones apply to the next funding"
+                );
             }
             shield
         } else {
+            let from_block = Self::shield_search_start(client).await;
             let prepared = client
                 .prepare_deposit(&self.spender, gross, self.token().await?, recovery_address)
                 .await?;
@@ -1217,6 +2128,9 @@ where
                 recovery: prepared.recovery,
                 portal_address: prepared.portal_address,
                 stage: StoredShieldStage::Prepared,
+                submission: ShieldSubmission::NotSubmitted,
+                from_block,
+                deployed: None,
             };
             let mut state = self.state.lock();
             state.shield_in_flight = Some(shield.clone());
@@ -1224,63 +2138,216 @@ where
             shield
         };
         let prepared = shield.prepared()?;
-        let observed_status = client.note_status(&prepared.note.note_id()).await?;
+        // From here on the journalled amount, which is `gross` unless the shield was resumed.
+        let gross = prepared.gross;
+        let mut landed =
+            Self::landed_shield(client, &prepared.note, gross, ShieldKind::Portal, shield.from_block).await?;
         let mut ledger = Vec::new();
-        if !matches!(observed_status, 1 | 2) {
+        if let Some(tx) = shield.deployed.clone().filter(|_| landed.is_empty()) {
+            let unindexed = || RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                note: note_id(&prepared.note),
+                gross,
+                tx: tx.clone(),
+                resend_after: None,
+            };
+            // A retry within a funding only looks, and the read above was its look.
+            if resend == ShieldResend::ObserveOnly {
+                return Err(unindexed());
+            }
+            landed = self
+                .observe_landed_shield(
+                    client,
+                    &prepared.note,
+                    gross,
+                    ShieldKind::Portal,
+                    shield.from_block,
+                    true,
+                )
+                .await?
+                .ok_or_else(unindexed)?;
+        }
+        if landed.is_empty() {
             if shield.stage == StoredShieldStage::Prepared {
-                let mut portal_balance = client
+                let portal_balance = client
                     .erc20_balance(&endpoints.token_address, &prepared.portal_address)
                     .await?;
-                if portal_balance == 0 {
-                    let portal = Address::from_str(&prepared.portal_address).map_err(|error| {
-                        RsSdkCurvyAdapterError::InvalidValue(format!("shield portal address: {error}"))
-                    })?;
+                let grace = self.config.direct_shield_settle_grace.as_secs();
+                let within = |since: u64| unix_now().is_none_or(|now| now < since.saturating_add(grace));
+                // As for a direct shield, with "the portal holds the funds" for "the aggregator
+                // knows the note": whether the Safe sends again follows from how far its last
+                // transfer got.
+                let portal = Address::from_str(&prepared.portal_address)
+                    .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("shield portal address: {error}")))?;
+                // Unlike a direct shield, a portal funding is never sent again on a guess: the
+                // first copy may land after the grace, and a portal holding twice `gross` can
+                // never be shielded, so past the grace the operator is asked instead.
+                let unresolved = |tx: Option<String>, since: Option<u64>| {
+                    tracing::warn!(
+                        note = %note_id(&prepared.note),
+                        %gross,
+                        ?tx,
+                        ?since,
+                        grace = ?self.config.direct_shield_settle_grace,
+                        "the portal funding has not shown within the grace; it is not sent again"
+                    );
+                    RsSdkCurvyAdapterError::PortalFundingUnresolved {
+                        portal: portal.to_string(),
+                        gross,
+                        tx,
+                        since,
+                    }
+                };
+                let send = match &shield.submission {
+                    ShieldSubmission::NotSubmitted => portal_balance == 0,
+                    // Confirmed, so it took effect; a portal that reads empty is the read being
+                    // behind, until the grace says it is not.
+                    ShieldSubmission::Submitted { tx, at } => {
+                        if portal_balance != 0 {
+                            false
+                        } else if at.is_some_and(within) {
+                            return Err(RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                                note: note_id(&prepared.note),
+                                gross,
+                                tx: tx.clone(),
+                                resend_after: at.map(|at| at.saturating_add(grace)),
+                            });
+                        } else {
+                            return Err(unresolved(Some(tx.clone()), *at));
+                        }
+                    }
+                    // Handed to the chain with no outcome recorded: looked for once per funding,
+                    // which the read above was. A journal that never recorded when has nothing to
+                    // wait for, and nothing was ever sent that the balance does not show.
+                    ShieldSubmission::Unknown { since } => {
+                        if portal_balance != 0 {
+                            false
+                        } else if let Some(since) = *since {
+                            if within(since) {
+                                return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                                    note: note_id(&prepared.note),
+                                    gross,
+                                    since: Some(since),
+                                    resend_after: Some(since.saturating_add(grace)),
+                                });
+                            }
+                            return Err(unresolved(None, Some(since)));
+                        } else if resend == ShieldResend::ObserveOnly {
+                            // Sent again on the next funding, never on a retry within this one.
+                            return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                                note: note_id(&prepared.note),
+                                gross,
+                                since: None,
+                                resend_after: None,
+                            });
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if send {
                     tracing::info!(%portal, gross, "funding the Curvy shield portal from the Safe");
-                    (self.funder)(portal, HoprBalance::from(U256::from(gross)))
-                        .await
-                        .map_err(RsSdkCurvyAdapterError::Funding)?;
-                    portal_balance = client
-                        .erc20_balance(&endpoints.token_address, &prepared.portal_address)
-                        .await?;
+                    // In a task of its own, holding the chain lock: a Safe transaction cannot be
+                    // un-sent, and a caller that is dropped while it is in flight (an API request
+                    // whose client went away) would otherwise lose it with the journal still at
+                    // `Prepared`, and a retry would fund the portal a second time. The task runs it
+                    // to the end of its journalling — how far the transfer got — because a balance
+                    // read by a parent that may be gone by then is no record of what the Safe sent.
+                    // The stage is not part of it: only a balance read says the portal is funded.
+                    let funding = (self.funder)(portal, HoprBalance::from(U256::from(gross)));
+                    let (state, store) = (Arc::clone(&self.state), self.store.clone());
+                    let guard = held.take().expect("held above");
+                    let (outcome, guard) = tokio::spawn(async move {
+                        let outcome = shield_journalled(&state, &store, ShieldJournal::Portal, funding).await;
+                        (outcome, guard)
+                    })
+                    .await
+                    .map_err(|error| RsSdkCurvyAdapterError::InvalidValue(format!("the portal funding: {error}")))?;
+                    held = Some(guard);
+                    let (outcome, at) = outcome?;
+                    match outcome {
+                        Ok(confirmed) => {
+                            // A portal that reads empty is the read being behind, or a Safe call that
+                            // failed inside a confirmed transaction: the journal stays `Prepared`
+                            // with the confirmation, and the grace decides on a later call. One
+                            // holding anything but `gross` is not the shield this journal describes.
+                            let actual = client
+                                .erc20_balance(&endpoints.token_address, &prepared.portal_address)
+                                .await?;
+                            if actual == 0 {
+                                return Err(RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                                    note: note_id(&prepared.note),
+                                    gross,
+                                    tx: confirmed.tx,
+                                    resend_after: at.map(|at| at.saturating_add(grace)),
+                                });
+                            }
+                            if actual != gross {
+                                return Err(RsSdkCurvyAdapterError::UnexpectedShieldFunding {
+                                    portal: portal.to_string(),
+                                    actual,
+                                    required: gross,
+                                });
+                            }
+                        }
+                        Err(ShieldFailure::NotSubmitted(reason) | ShieldFailure::Reverted { reason }) => {
+                            return Err(RsSdkCurvyAdapterError::Funding(reason));
+                        }
+                        Err(ShieldFailure::Unconfirmed(reason)) => {
+                            tracing::warn!(%reason, "the portal funding's outcome is unknown; not sent again until its grace is over");
+                            return Err(RsSdkCurvyAdapterError::ShieldSettling {
+                                note: note_id(&prepared.note),
+                                gross,
+                                since: at,
+                                resend_after: at.map(|since| since.saturating_add(grace)),
+                            });
+                        }
+                    }
+                } else {
+                    if portal_balance != gross {
+                        return Err(RsSdkCurvyAdapterError::UnexpectedShieldFunding {
+                            portal: portal.to_string(),
+                            actual: portal_balance,
+                            required: gross,
+                        });
+                    }
                 }
-                if portal_balance != gross {
-                    return Err(RsSdkCurvyAdapterError::UnexpectedShieldFunding {
-                        actual: portal_balance,
-                        required: gross,
-                    });
-                }
-                shield.stage = StoredShieldStage::Funded;
-                let mut state = self.state.lock();
-                state.shield_in_flight = Some(shield.clone());
-                self.store.save(&state)?;
+                journal_portal_funded(&self.state, &self.store)?;
             }
             let entry = client
                 .shield_prepared_deposit(&prepared, &self.config.operator_private_key, self.config.route)
                 .await?;
             tracing::info!(tx = %entry.tx_hash, backend = %entry.backend, "shielded the Curvy funding note");
+            let tx = entry.tx_hash.clone();
             ledger.push(entry);
+            journal_portal_deployed(&self.state, &self.store, &tx)?;
+            landed = self
+                .observe_landed_shield(
+                    client,
+                    &prepared.note,
+                    gross,
+                    ShieldKind::Portal,
+                    shield.from_block,
+                    false,
+                )
+                .await?
+                .ok_or_else(|| RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+                    note: note_id(&prepared.note),
+                    gross,
+                    tx,
+                    resend_after: None,
+                })?;
         }
-        {
-            let mut state = self.state.lock();
-            let stored = StoredNote::from(&prepared.note);
-            let prepared_id = note_id(&prepared.note);
-            let already_funding = state
-                .funding
-                .iter()
-                .map(OwnedNote::try_from)
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|note| note_id(note) == prepared_id);
-            if !already_funding {
-                state.funding.push(stored.clone());
+        let _chain = held;
+        self.book_shield(&prepared.note, &landed, ShieldJournal::Portal)?;
+        // The note is journalled: the shield is done whatever happens to committing it, and a
+        // retry of `fund` on this error would shield a second time. Every reconciliation retries
+        // the commitment instead.
+        match self.recover_pending().await {
+            Ok(entries) => ledger.extend(entries),
+            Err(error) => {
+                tracing::warn!(%error, "the funding note is journalled but could not be committed yet; the next reconciliation retries")
             }
-            if observed_status != 2 && !state.pending.iter().any(|note| note == &stored) {
-                state.pending.push(stored);
-            }
-            state.shield_in_flight = None;
-            self.store.save(&state)?;
         }
-        ledger.extend(self.recover_pending().await?);
         Ok(ledger)
     }
 
@@ -1371,9 +2438,13 @@ where
                 }
             }
             if !ids.is_empty() {
-                let entries = client
-                    .commit(&ids, &self.config.operator_private_key, self.config.route)
-                    .await?;
+                let entries = off_runtime_workers(client.commit(
+                    &ids,
+                    CircuitFamily::Pix,
+                    &self.config.operator_private_key,
+                    self.config.route,
+                ))
+                .await?;
                 for entry in &entries {
                     tracing::info!(tx = %entry.tx_hash, notes = ids.len(), "committed pending Curvy notes");
                 }
@@ -1396,7 +2467,12 @@ where
         chain_id: u64,
         token: u64,
     ) -> Result<Option<(Identity, u128)>, RsSdkCurvyAdapterError> {
-        let Some(info) = relay.paymaster(chain_id).await.map_err(relay_error)? else {
+        // Drawn several times and priced from the highest: the quote is one random draw from a
+        // gas-price view that flips between two modes about seven times apart, so a single draw
+        // is the low one half the time. The headroom carries a low draw over the spread measured
+        // so far; the highest of several draws guards against a wider one. See
+        // [`RelayClient::paymaster_quote`].
+        let Some(info) = relay.paymaster_quote(chain_id).await.map_err(relay_error)? else {
             return Ok(None);
         };
         // A fee note in a token the operator does not take is refused after we have paid to prove
@@ -1449,6 +2525,12 @@ where
         let mut current = self.state.lock();
         let inputs = inputs.iter().map(StoredNote::from).collect::<Vec<_>>();
         let allocation_ids = allocations.iter().map(|row| row.id).collect::<Vec<_>>();
+        // The last safe point after the proof; a replacement reuses its nullifiers, so it pays no more than the
+        // original.
+        let is_replacement = !current.relay_aggregations.is_empty();
+        if !is_replacement && self.allocations_cancelled(&allocation_ids) {
+            return Err(RsSdkCurvyAdapterError::AllocationCancelled);
+        }
         if let Some(previous) = current.relay_aggregations.last() {
             if !previous.rebuild {
                 return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
@@ -1498,6 +2580,7 @@ where
             rebuild: false,
             last_status: None,
             timeouts_without_progress: 0,
+            circuit: Some(request.circuit),
         });
         self.store.save_update(&next, allocations, &[])?;
         *current = next;
@@ -1537,15 +2620,14 @@ where
         })?;
         let relay_fee = Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?).await?;
         let fee_recipient = self.fee_recipient().await?;
-        let request = client
-            .build_pix_aggregation(
-                &self.spender,
-                &inputs,
-                &allocations,
-                relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
-                fee_recipient.as_ref(),
-            )
-            .await?;
+        let request = off_runtime_workers(client.build_pix_aggregation(
+            &self.spender,
+            &inputs,
+            &allocations,
+            relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
+            fee_recipient.as_ref(),
+        ))
+        .await?;
         self.prepare_relay_aggregation(&request, endpoints, &inputs, &records)
     }
 
@@ -1562,6 +2644,35 @@ where
         for stored in notes {
             let note = OwnedNote::try_from(stored)?;
             if !matches!(client.note_status(&note.note_id()).await?, 1 | 2) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every note's status satisfies `accept`, asking Blokli about up to
+    /// [`NOTE_CHECK_CONCURRENCY`] notes at once. Used by the reconciliation check only.
+    ///
+    /// Each lookup is a Blokli round trip of a few hundred milliseconds, so asking one note at a
+    /// time makes a journal with a dozen notes cost seconds, past the Exit's deposit-data
+    /// deadline. The answer does not depend on the order, and the check stops at the first
+    /// rejected status or the first error, dropping the lookups still in flight. Notes that
+    /// cannot be converted fail before any request is made. The relay retry loops do not use it:
+    /// their usual answer is "not yet", which a sequential check gives after one lookup.
+    async fn all_notes_have_status<'a>(
+        client: &CurvyClient,
+        notes: impl IntoIterator<Item = &'a StoredNote>,
+        accept: impl Fn(u8) -> bool,
+    ) -> Result<bool, RsSdkCurvyAdapterError> {
+        let ids = notes
+            .into_iter()
+            .map(|stored| Ok(OwnedNote::try_from(stored)?.note_id()))
+            .collect::<Result<Vec<_>, RsSdkCurvyAdapterError>>()?;
+        let mut statuses = futures::stream::iter(ids)
+            .map(|id| async move { client.note_status(&id).await })
+            .buffer_unordered(NOTE_CHECK_CONCURRENCY);
+        while let Some(status) = statuses.next().await {
+            if !accept(status?) {
                 return Ok(false);
             }
         }
@@ -1664,6 +2775,13 @@ where
         Ok(outcome)
     }
 
+    /// Forgets a closed Session's only aggregation, which the relayer does not hold, so nothing pays it.
+    fn discard_cancelled_relay_aggregation(&self) -> Result<Option<RelayAggregationOutcome>, RsSdkCurvyAdapterError> {
+        tracing::info!("discarding a closed session's Curvy aggregation the relayer does not hold");
+        self.finish_relay_aggregation(None)?;
+        Ok(None)
+    }
+
     async fn relay_winner(&self, attempts: &[StoredRelayAggregation]) -> Result<Option<usize>, RsSdkCurvyAdapterError> {
         for (index, attempt) in attempts.iter().enumerate() {
             if attempt.attempted && self.relay_outputs_known(attempt).await? {
@@ -1671,6 +2789,58 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// The winner of an aggregation the relayer has just reported as on chain.
+    ///
+    /// The note source indexes the transaction a moment after the relayer reports it. A single
+    /// look that comes in between finds no outputs, and the landed aggregation would be reported
+    /// as ambiguous: its deposit is made, but the caller is told it is not. So the outputs are
+    /// looked for again, with a growing wait in between, before giving up.
+    async fn observe_relay_winner(
+        &self,
+        attempts: &[StoredRelayAggregation],
+    ) -> Result<Option<usize>, RsSdkCurvyAdapterError> {
+        use backon::Retryable;
+
+        /// Why a look found no winner: only outputs that are not indexed yet are worth another look.
+        enum Look {
+            NotIndexed,
+            Failed(RsSdkCurvyAdapterError),
+        }
+        // No jitter: one caller looks, with the chain lock held, so the wait should stay bounded.
+        let backoff = backon::ExponentialBuilder::default()
+            .with_min_delay(RELAY_OUTPUT_FIRST_DELAY)
+            .with_max_delay(RELAY_OUTPUT_MAX_DELAY)
+            .with_factor(2.0)
+            .with_max_times(RELAY_OUTPUT_RETRIES);
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let winner = (|| async {
+            looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.relay_winner(attempts).await {
+                Ok(Some(winner)) => Ok(winner),
+                Ok(None) => Err(Look::NotIndexed),
+                Err(error) => Err(Look::Failed(error)),
+            }
+        })
+        .retry(backoff)
+        .sleep(backon::FuturesTimerSleeper)
+        .when(|look| matches!(look, Look::NotIndexed))
+        .await;
+        match winner {
+            Ok(winner) => {
+                let looks = looks.into_inner();
+                if looks > 1 {
+                    tracing::info!(
+                        observations = looks,
+                        "the note source indexed a relayed Curvy aggregation after the relayer reported it"
+                    );
+                }
+                Ok(Some(winner))
+            }
+            Err(Look::NotIndexed) => Ok(None),
+            Err(Look::Failed(error)) => Err(error),
+        }
     }
 
     /// Called with the chain lock held before funding operations, never by the read-only
@@ -1719,6 +2889,18 @@ where
                 }
                 return self.finish_relay_aggregation(Some(winner));
             }
+            // A proof made before circuit versions is refused by the aggregator. One never posted is
+            // proved again rather than replayed; one already posted is left to the relayer's verdict,
+            // since it may have landed before the upgrade.
+            // Only a lone never-posted attempt is provably unpaid; a posted one may still pay its whole batch, once.
+            let never_posted = attempts.len() == 1 && !pending.attempted;
+            if never_posted && self.allocations_cancelled(&pending.allocation_ids) {
+                return self.discard_cancelled_relay_aggregation();
+            }
+            if pending.circuit.is_none() && !pending.attempted && !pending.rebuild {
+                pending.rebuild = true;
+                self.save_relay_attempt(attempts.len() - 1, pending.clone())?;
+            }
             if pending.rebuild {
                 if attempts.len() >= MAX_RELAY_AGGREGATION_ATTEMPTS {
                     return Err(RsSdkCurvyAdapterError::RelayAttemptLimit);
@@ -1747,8 +2929,13 @@ where
             } else {
                 Ok(None)
             };
+            // The Session can close while the lookup is in flight.
+            let discardable = never_posted && self.allocations_cancelled(&pending.allocation_ids);
             let known = match lookup {
                 Ok(known) => known,
+                Err(relayer::RelayError::MissingRequest(_)) if discardable => {
+                    return self.discard_cancelled_relay_aggregation();
+                }
                 Err(error) => {
                     if error.permits_replacement() {
                         pending.rebuild = true;
@@ -1762,7 +2949,16 @@ where
             };
             let submission = if let Some(known) = known {
                 known
+            } else if discardable {
+                return self.discard_cancelled_relay_aggregation();
             } else {
+                // The relayer does not hold it, and a proof without a circuit version cannot be
+                // posted again: prove it again.
+                let Some(circuit) = pending.circuit else {
+                    pending.rebuild = true;
+                    self.save_relay_attempt(index, pending)?;
+                    continue;
+                };
                 let was_attempted = pending.attempted;
                 pending.attempted = true;
                 self.save_relay_attempt(index, pending.clone())?;
@@ -1771,6 +2967,7 @@ where
                         curvy_abi::RelayAction::Aggregation,
                         pending.chain_id,
                         pending.max_inputs,
+                        circuit,
                         &pending.proof,
                         &pending.public_signals,
                         &pending.request_key,
@@ -1850,7 +3047,7 @@ where
             self.save_relay_attempt(index, pending)?;
             // A 409 can refer to an older candidate. Identify the winner by its outputs.
             let attempts = self.state.lock().relay_aggregations.clone();
-            let Some(winner) = self.relay_winner(&attempts).await? else {
+            let Some(winner) = self.observe_relay_winner(&attempts).await? else {
                 return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
             };
             // Persist metadata before waiting for finality, including a conflict that
@@ -1896,6 +3093,11 @@ where
                     .collect(),
                 allocation_ids: records.iter().map(|record| record.id).collect(),
             };
+            // A replacement is exempt: see `reconcile_operator_aggregation_with`.
+            let is_replacement = !current.operator_aggregations.is_empty();
+            if !is_replacement && self.allocations_cancelled(&attempt.allocation_ids) {
+                return Err(RsSdkCurvyAdapterError::AllocationCancelled);
+            }
             if let Some(previous) = current.operator_aggregations.last()
                 && (previous.inputs != attempt.inputs
                     || previous.allocation_ids != attempt.allocation_ids
@@ -1995,6 +3197,9 @@ where
             .await
     }
 
+    /// A crash between journal and broadcast leaves an attempt whose outputs never show. A closed
+    /// Session's attempt is retried anyway: holding it back would block every later allocation, and
+    /// the shared nullifiers cap the cost at the uncertain attempt's batch, paid once.
     async fn reconcile_operator_aggregation_with<F, Fut>(&self, retry: F) -> Result<(), RsSdkCurvyAdapterError>
     where
         F: FnOnce() -> Fut,
@@ -2025,6 +3230,7 @@ where
                 return self.recover_pending().await.map(|_| ());
             }
         }
+        // Its call stops before the journal, so only a crash leaves one: whether it was broadcast is unknown.
         if attempts.len() >= MAX_RELAY_AGGREGATION_ATTEMPTS {
             return Err(RsSdkCurvyAdapterError::RelayAttemptLimit);
         }
@@ -2064,9 +3270,14 @@ where
             attempts = self.state.lock().operator_aggregations.len(),
             "no journalled Curvy PIX aggregation landed; proving a replacement over the same inputs"
         );
-        let request = client
-            .build_pix_aggregation(&self.spender, &inputs, &allocations, None, fee_recipient.as_ref())
-            .await?;
+        let request = off_runtime_workers(client.build_pix_aggregation(
+            &self.spender,
+            &inputs,
+            &allocations,
+            None,
+            fee_recipient.as_ref(),
+        ))
+        .await?;
         let mut ledger = self
             .submit_operator_aggregation(client, endpoints, request, &inputs, &records)
             .await?;
@@ -2102,6 +3313,7 @@ where
         chain_id: u64,
         action: curvy_abi::RelayAction,
         max_inputs: usize,
+        circuit: CircuitRef,
         proof: &curvy_abi::curvy_types::Groth16Proof,
         public_signals: &[String],
         request_key: &str,
@@ -2114,6 +3326,7 @@ where
                 action,
                 chain_id,
                 max_inputs,
+                circuit,
                 proof,
                 public_signals,
                 request_key,
@@ -2162,14 +3375,20 @@ where
         deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
     ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
         let _chain = self.chain.lock().await;
+        let call_ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
         let (client, endpoints) = self.client().await?;
-        self.reconcile_relay_aggregation().await?;
+        // Reconciliation resumes an aggregation an earlier run may have broadcast, and a rebuild
+        // re-proves one it may still land. Whatever the error, it is not a pre-submission
+        // refusal, so it is tagged as such rather than read as fund-free.
+        self.reconcile_relay_aggregation().await.map_err(tag_after_submission)?;
         let ambiguous = self.state.lock().ambiguous_allocation;
         if ambiguous && !self.reconcile_ambiguous_allocation().await? {
             return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
         }
-        self.reconcile_operator_aggregation().await?;
-        let deposits = {
+        self.reconcile_operator_aggregation()
+            .await
+            .map_err(tag_after_submission)?;
+        let (deposits, completed_earlier) = {
             // Every journal has been reconciled above, so a prepared record none of them names
             // was never submitted: its preparation was interrupted before the attempt was
             // journalled. It is prepared again rather than blocking the allocation for good.
@@ -2190,13 +3409,17 @@ where
                     .collect::<std::collections::HashSet<_>>()
             };
             let mut pending = Vec::new();
+            let mut completed_earlier = false;
             for (id, address, scan_key, amount) in deposits {
                 if let Some(existing) = self.store.allocation(&id_bytes(id))? {
                     if !existing.matches(address, *scan_key, *amount) {
                         return Err(RsSdkCurvyAdapterError::ConflictingAllocation);
                     }
                     match existing.stage {
-                        StoredAllocationStage::Completed => continue,
+                        StoredAllocationStage::Completed => {
+                            completed_earlier = true;
+                            continue;
+                        }
                         StoredAllocationStage::Prepared if journalled.contains(&existing.id) => {
                             return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
                         }
@@ -2207,16 +3430,86 @@ where
                 }
                 pending.push((*id, *address, *scan_key, *amount));
             }
-            pending
+            (pending, completed_earlier)
         };
         let mut receipts = self.recover_pending().await?;
+        // Whether any aggregation has been submitted (or reconciled) ahead of the current chunk.
+        // Once true, no later error proves the call moved no funds: a chunk it follows may land.
+        //
+        // A deposit that is already `Completed` counts as well. `allocate` re-runs the whole batch
+        // after tree lag, so this can be the retry of a call whose first chunk landed; its
+        // deposits are skipped here, but the caller fans a failure out to every deposit it handed
+        // in, and would refund theirs.
+        let mut submitted = !receipts.is_empty() || completed_earlier;
         for chunk in deposits.chunks(MAX_ALLOCATIONS_PER_PROOF) {
+            let chunk_result = self.allocate_chunk(client, endpoints, chunk).await;
+            // A failure here may follow an aggregation a previous chunk (or this one, before the
+            // failure) already submitted, so it does not prove the call moved no funds.
+            let chunk_result = chunk_result.map_err(|error| {
+                if submitted {
+                    self.with_batch_progress(tag_after_submission(error), &call_ids)
+                } else {
+                    error
+                }
+            });
+            submitted = true;
+            receipts.extend(chunk_result?);
+        }
+        Ok(receipts)
+    }
+
+    /// Fills in which of `ids` an `AfterSubmission` failure settled and which no aggregation
+    /// carried. Every allocation record is saved before its aggregation is submitted, so an id with
+    /// no record moved nothing. A store that cannot be read leaves both lists empty: ambiguous.
+    fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            source, out_of_funding, ..
+        } = error
+        else {
+            return error;
+        };
+        let progress = ids
+            .iter()
+            .try_fold((Vec::new(), Vec::new()), |(mut settled, mut unsubmitted), id| {
+                match self.store.allocation(&id_bytes(id))? {
+                    Some(record) if record.stage == StoredAllocationStage::Completed => settled.push(*id),
+                    Some(_) => {}
+                    None => unsubmitted.push(*id),
+                }
+                Ok::<_, RsSdkCurvyAdapterError>((settled, unsubmitted))
+            });
+        let (settled, unsubmitted) = progress.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the allocation journal; the batch stays ambiguous");
+            Default::default()
+        });
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source,
+            out_of_funding,
+            settled,
+            unsubmitted,
+        }
+    }
+
+    /// Allocates one chunk, the body of [`Self::allocate_all`]'s loop.
+    async fn allocate_chunk(
+        &self,
+        client: &CurvyClient,
+        endpoints: &CurvyChainEndpoints,
+        chunk: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
+    ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
+        let chunk_ids = chunk.iter().map(|(id, ..)| id_bytes(id)).collect::<Vec<_>>();
+        if self.allocations_cancelled(&chunk_ids) {
+            return Err(RsSdkCurvyAdapterError::AllocationCancelled);
+        }
+        let mut receipts = Vec::new();
+        {
+            let token = self.token().await.map_err(before_submission)?;
             // A relayed aggregation carries a gas-reimbursement note for the relayer's operator;
             // a self-submitted one pays its own gas and carries none.
             let relay_fee = match (self.config.submission, self.relay.as_ref()) {
-                (CurvySubmission::Relayer, Some(relay)) => {
-                    Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?).await?
-                }
+                (CurvySubmission::Relayer, Some(relay)) => Self::relay_fee_recipient(relay, endpoints.chain_id, token)
+                    .await
+                    .map_err(before_submission)?,
                 (CurvySubmission::Relayer, None) => {
                     return Err(RsSdkCurvyAdapterError::InvalidValue(
                         "relayed submission was selected but the pool was built without a relayer".to_owned(),
@@ -2224,7 +3517,7 @@ where
                 }
                 (CurvySubmission::Operator, _) => None,
             };
-            let fee_recipient = self.fee_recipient().await?;
+            let fee_recipient = self.fee_recipient().await.map_err(before_submission)?;
 
             let allocations = chunk
                 .iter()
@@ -2238,56 +3531,88 @@ where
                     .checked_add(*amount)
                     .ok_or_else(|| RsSdkCurvyAdapterError::InvalidValue("allocation total overflows u128".to_owned()))
             })?;
+            // The relayer's note is paid out of the same inputs as the allocations, so the funding
+            // has to cover it too. Leaving it out would pick a note that covers the allocations
+            // alone, and the build would then fail on it with an SDK error rather than
+            // `NoFunding` — so an exhausted pool would not be recognised as one.
+            let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
             let minimum = client
-                .pix_minimum_input(&Fr::from(self.token().await?), total, 0)
-                .await?;
-            let funding = {
-                let state = self.state.lock();
-                let mut candidates = state
-                    .funding
-                    .iter()
-                    .map(|stored| {
-                        let note = OwnedNote::try_from(stored)?;
-                        let amount = fr_to_biguint(&note.amount).try_into().map_err(|_| {
-                            RsSdkCurvyAdapterError::InvalidValue("funding amount does not fit u128".to_owned())
-                        })?;
-                        Ok((stored.clone(), note, amount))
-                    })
-                    .collect::<Result<Vec<(_, _, u128)>, RsSdkCurvyAdapterError>>()?;
-                candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.2));
-                if let Some(single) = candidates.iter().find(|candidate| candidate.2 >= minimum) {
-                    vec![single.clone()]
-                } else {
-                    let selected = candidates.into_iter().take(MAX_ALLOCATION_INPUTS).collect::<Vec<_>>();
-                    let available = selected.iter().try_fold(0_u128, |total, candidate| {
-                        total.checked_add(candidate.2).ok_or_else(|| {
-                            RsSdkCurvyAdapterError::InvalidValue("funding total overflows u128".to_owned())
-                        })
+                .pix_minimum_input(&Fr::from(token), total, relayer_amount)
+                .await
+                .map_err(|error| before_submission(error.into()))?;
+            let mut candidates = self
+                .state
+                .lock()
+                .funding
+                .iter()
+                .map(|stored| {
+                    let note = OwnedNote::try_from(stored)?;
+                    let amount = fr_to_biguint(&note.amount).try_into().map_err(|_| {
+                        RsSdkCurvyAdapterError::InvalidValue("funding amount does not fit u128".to_owned())
                     })?;
-                    if available < minimum {
-                        return Err(RsSdkCurvyAdapterError::NoFunding { required: minimum });
-                    }
-                    selected
+                    Ok((stored.clone(), note, amount))
+                })
+                .collect::<Result<Vec<(_, _, u128)>, RsSdkCurvyAdapterError>>()?;
+            candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.2));
+            // Only a choice between notes that each pay is worth the extra snapshot read.
+            let finalized = if candidates.iter().filter(|candidate| candidate.2 >= minimum).count() >= 2 {
+                Self::finalized_leaves(client).await
+            } else {
+                None
+            };
+            let largest = candidates.iter().find(|candidate| candidate.2 >= minimum);
+            // The build looks every input up in the finalized tree and refuses one it cannot find yet.
+            let committed = finalized.as_ref().and_then(|leaves| {
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.2 >= minimum && leaves.contains(&fr_to_dec(&candidate.1.note_id())))
+            });
+            if let (Some(committed), Some(largest)) = (committed, largest)
+                && committed.0 != largest.0
+            {
+                tracing::info!(
+                    spent = %HoprBalance::from(U256::from(committed.2)),
+                    largest = %HoprBalance::from(U256::from(largest.2)),
+                    "spending a funding note the finalized tree holds, not a larger one it does not hold yet"
+                );
+            }
+            let funding = if let Some(single) = committed.or(largest) {
+                vec![single.clone()]
+            } else {
+                let selected = candidates.into_iter().take(MAX_ALLOCATION_INPUTS).collect::<Vec<_>>();
+                let available = spendable_total(selected.iter().map(|candidate| candidate.2))?;
+                if available < minimum {
+                    return Err(RsSdkCurvyAdapterError::NoFunding { required: minimum });
                 }
+                selected
             };
             let allocation_records = chunk
                 .iter()
                 .map(|(id, address, scan_key, amount)| StoredAllocation::new(*id, address, *scan_key, *amount))
                 .collect::<Result<Vec<_>, _>>()?;
             let funding_notes = funding.iter().map(|(_, note, _)| note.clone()).collect::<Vec<_>>();
-            let request = client
-                .build_pix_aggregation(
-                    &self.spender,
-                    &funding_notes,
-                    &allocations,
-                    relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
-                    fee_recipient.as_ref(),
-                )
-                .await?;
+            let request = off_runtime_workers(client.build_pix_aggregation(
+                &self.spender,
+                &funding_notes,
+                &allocations,
+                relay_fee.as_ref().map(|(identity, amount)| (identity, *amount)),
+                fee_recipient.as_ref(),
+            ))
+            .await
+            // The build only reads and proves: nothing is journalled or sent before it returns.
+            .map_err(|error| before_submission(error.into()))?;
             if self.config.submission == CurvySubmission::Relayer {
                 self.prepare_relay_aggregation(&request, endpoints, &funding_notes, &allocation_records)?;
-                // Errors retain the exact request and its outputs.
-                self.reconcile_relay_aggregation().await?;
+                // Past this point the aggregation may have been POSTed: a rebuild inside the
+                // reconcile re-proves it and can refuse on a rotated fee key or a re-quoted fee,
+                // which looks fund-free but is not. Tagged here because the caller's per-chunk
+                // rule only applies from the *second* chunk on. Errors retain the request and
+                // its outputs.
+                let settled = self.reconcile_relay_aggregation().await.map_err(tag_after_submission)?;
+                // Only a closed Session discards a fresh journal unsettled, and only before its POST.
+                if settled.is_none() {
+                    return Err(RsSdkCurvyAdapterError::AllocationCancelled);
+                }
             } else {
                 receipts.extend(
                     self.submit_operator_aggregation(client, endpoints, request, &funding_notes, &allocation_records)
@@ -2297,6 +3622,31 @@ where
             receipts.extend(self.recover_pending().await?);
         }
         Ok(receipts)
+    }
+
+    /// The finalized tree's leaves, as the decimal note ids the SDK's build looks its inputs up by.
+    /// It is read only to choose between funding notes, so a failure is never an allocation
+    /// failure: the choice is then made as before and the build finds out for itself. Every
+    /// failure warns, since losing the preference costs the allocation the tree lag.
+    async fn finalized_leaves(client: &CurvyClient) -> Option<std::collections::HashSet<String>> {
+        match tokio::time::timeout(FUNDING_SNAPSHOT_TIMEOUT, client.notes.notes_tree_snapshot()).await {
+            Ok(Ok(Some(snapshot))) => Some(snapshot.leaves.into_iter().collect()),
+            Ok(Ok(None)) => {
+                tracing::warn!("no finalized notes tree is available yet; choosing funding without it");
+                None
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not read the finalized notes tree; choosing funding without it");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout = ?FUNDING_SNAPSHOT_TIMEOUT,
+                    "timed out reading the finalized notes tree; choosing funding without it"
+                );
+                None
+            }
+        }
     }
 
     fn owned_note(note: &CommittedCurvyNote) -> Result<OwnedNote, RsSdkCurvyAdapterError> {
@@ -2321,11 +3671,15 @@ where
     /// [`MAX_NOTE_SELECTION_STEPS`], because a deposit address holds a handful of notes and an
     /// unbounded subset-sum over a pathological one is not worth stalling a sweep for. When
     /// nothing exact is found, the greedy prefix is still what the error reports.
+    ///
+    /// Zero-amount notes are left out: the withdrawal refuses them as inputs, and the scan stores
+    /// none, but a store written before it may hold some.
     fn select_notes(
         notes: Vec<CommittedCurvyNote>,
         amount: Option<HoprBalance>,
     ) -> Result<Vec<OwnedNote>, RsSdkCurvyAdapterError> {
         let mut notes = notes.iter().map(Self::owned_note).collect::<Result<Vec<_>, _>>()?;
+        notes.retain(|note| note.amount != Fr::from(0u8));
         let Some(target) = amount else {
             return Ok(notes);
         };
@@ -2378,7 +3732,7 @@ where
         let mut withdrawn = 0_u128;
         for chunk in notes.chunks(MAX_WITHDRAWAL_INPUTS) {
             let spends = chunk.iter().map(|note| (secret, note)).collect::<Vec<_>>();
-            let request = client.build_pix_withdrawal(&spends, &destination.to_string()).await?;
+            let request = off_runtime_workers(client.build_pix_withdrawal(&spends, &destination.to_string())).await?;
             // No fee note here, unlike an aggregation: the vault reimburses the submitter's gas
             // on chain, which is why the relayer does not price withdrawals at all.
             let amount = match (self.config.submission, self.relay.as_ref()) {
@@ -2388,6 +3742,7 @@ where
                         endpoints.chain_id,
                         curvy_abi::RelayAction::Withdrawal,
                         request.max_inputs,
+                        request.circuit,
                         &request.proof,
                         &request.public_signals,
                         &request.request_key,
@@ -2433,10 +3788,68 @@ where
 {
     type Error = RsSdkCurvyAdapterError;
 
-    async fn ensure_funded(&self, gross: HoprBalance, recovery_address: Address) -> Result<(), Self::Error> {
-        self.shield(balance_u128(gross)?, &recovery_address.to_string())
+    async fn fund(
+        &self,
+        gross: HoprBalance,
+        recovery_address: Address,
+        resend: ShieldResend,
+    ) -> Result<(), Self::Error> {
+        self.shield(balance_u128(gross)?, &recovery_address.to_string(), resend)
             .await
             .map(|_| ())
+    }
+
+    async fn shield_in_flight(&self) -> bool {
+        let state = self.state.lock();
+        state.direct_shield_in_flight.is_some() || state.shield_in_flight.is_some()
+    }
+
+    async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {
+        // `state.funding` keeps the inputs of an aggregation at full value until its outcome
+        // settles, and only then swaps them for the change. What the next allocation will find is
+        // the funding without those inputs, and with the journalled change in their place. Not
+        // filtered by note status — a note shielded a moment ago is listed before it is committed
+        // — which is what the trait documents.
+        let mut amounts = {
+            let state = self.state.lock();
+            let spends = in_flight_spends(&state);
+            // The amount alone, as the decimal it is stored in: rebuilding the whole note would
+            // convert five field elements per note on every flush, and a note whose other fields
+            // do not parse would fail a balance that only needs its amount.
+            let amount = |note: &StoredNote| {
+                note.amount.parse::<u128>().map_err(|error| {
+                    RsSdkCurvyAdapterError::InvalidValue(format!("funding amount does not fit u128: {error}"))
+                })
+            };
+            let mut amounts = state
+                .funding
+                .iter()
+                .filter(|note| !spends.iter().any(|(inputs, _)| inputs.contains(note)))
+                .map(amount)
+                .collect::<Result<Vec<u128>, _>>()?;
+            // Attempts that share their inputs are rivals for one spend: whichever wins leaves at
+            // least the smallest change. A zero counts towards that smallest — a rival leaving
+            // nothing means the spend may leave nothing — and only then is dropped, since a change
+            // of zero is no note at all.
+            let mut changes: Vec<(&[StoredNote], u128)> = Vec::new();
+            for (inputs, change) in &spends {
+                let change = amount(change)?;
+                match changes.iter_mut().find(|(rival, _)| rival == inputs) {
+                    Some((_, smallest)) => *smallest = (*smallest).min(change),
+                    None => changes.push((inputs, change)),
+                }
+            }
+            amounts.extend(
+                changes
+                    .into_iter()
+                    .map(|(_, change)| change)
+                    .filter(|change| *change != 0),
+            );
+            amounts
+        };
+        // The largest notes are what `allocate_all` picks when no single note suffices.
+        amounts.sort_unstable_by_key(|amount| std::cmp::Reverse(*amount));
+        Ok(HoprBalance::from(U256::from(spendable_total(amounts)?)))
     }
 
     async fn allocate(
@@ -2461,6 +3874,12 @@ where
         // Take one immutable snapshot without waiting behind proof generation/submission.
         // A pending spend is still from this deployment if its inputs or any candidate's
         // outputs are known. Resolving which candidate won belongs to the funding path.
+        //
+        // Only a relayed attempt's inputs are left out of the per-note check below, because only
+        // relayed attempts are checked on their own just after. An operator attempt's or an
+        // ambiguous allocation's inputs stay in, so they are still checked against this chain;
+        // `in_flight_spends` lists those too, and leaving them out here would let a journal whose
+        // funding is all in flight pass without a single read.
         let (funding, pending, attempts) = {
             let state = self.state.lock();
             (
@@ -2504,19 +3923,13 @@ where
             return Ok(true);
         }
         let (client, _) = self.client().await?;
-        for stored in funding.iter().chain(pending.iter()) {
-            let note = OwnedNote::try_from(stored)?;
-            if client.note_status(&note.note_id()).await? == 0 {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Self::all_notes_have_status(client, funding.iter().chain(pending.iter()), |status| status != 0).await
     }
 
     fn reset_chain_state(&self) -> Result<(), Self::Error> {
         let mut state = self.state.lock();
         *state = SdkState {
-            spender: state.spender.clone(),
+            sealed_spender: state.sealed_spender.clone(),
             ..Default::default()
         };
         self.store.reset(&state)
@@ -2572,14 +3985,15 @@ fn exact_note_subset(values: &[u128], target: u128, budget: usize) -> Option<Vec
     search(values, &suffix, 0, target, &mut steps, &mut picked).then_some(picked)
 }
 
-/// Left-pads a spend private key to the 64 hex digits the SDK requires.
+/// Left-pads a stealth private key to the 64 hex digits the SDK requires.
 ///
-/// `stealth::new_meta` prints the scalar without leading zero bytes, so roughly one key in 256
-/// comes out shorter than 32 bytes, and `Account::from_meta_keys` parses the spend key as exactly
-/// 32 — a fresh node then failed to start depending on its random draw. The padding changes the
+/// `stealth::new_meta` used to print a scalar without its leading zero bytes, so roughly one spend key
+/// in 256 and one view key in 48 came out shorter than 32 bytes, and nodes have persisted such keys.
+/// `Account::from_meta_keys` parses the spend key as exactly 32 bytes, and from `curvy-core` 0.1.1 on the
+/// view key as well — a node then fails to start depending on its random draw. The padding changes the
 /// encoding only: the scalar, and so every key derived from it, is the same.
-fn full_width_spend_key(k: &str) -> String {
-    format!("{k:0>64}")
+fn full_width_key(key: &str) -> String {
+    format!("{key:0>64}")
 }
 
 fn note_id(note: &OwnedNote) -> String {
@@ -2593,17 +4007,157 @@ fn note_id(note: &OwnedNote) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A shield whose transaction has confirmed.
+    fn confirmed_shield() -> Confirmed {
+        Confirmed {
+            tx: format!("0x{}", "ab".repeat(32)),
+        }
+    }
+
+    /// The payload the chain API encodes is the note as the SDK prepared it, word for word, and
+    /// the same note is what `directShield(note)` would take.
+    #[test]
+    fn the_direct_shield_payload_is_the_sdk_note() -> anyhow::Result<()> {
+        let note = OnchainNote {
+            owner_hash: "1".to_owned(),
+            token: "2".to_owned(),
+            amount: "1000".to_owned(),
+            ephemeral_key: ["4".to_owned(), "5".to_owned()],
+            view_tag: 6,
+        };
+        let aggregator = Address::from([0xcc; 20]);
+        assert_eq!(
+            direct_shield_payload(aggregator, &note)?,
+            Erc777Payload::Curvy(CurvyErc777Payload::DirectShield {
+                aggregator,
+                note: CurvyNote {
+                    owner_hash: 1.into(),
+                    token: 2.into(),
+                    amount: 1000.into(),
+                    ephemeral_key: [4.into(), 5.into()],
+                    view_tag: 6,
+                },
+            })
+        );
+        let mut wide = note.clone();
+        wide.view_tag = u64::from(u16::MAX) + 1;
+        assert!(
+            direct_shield_payload(aggregator, &wide).is_err(),
+            "a view tag wider than uint16 is refused"
+        );
+        Ok(())
+    }
+
+    /// A CPU-bound tree rebuild must not stall the runtime's only worker: a ticker sharing it
+    /// stays on time while the build runs through `off_runtime_workers`. The multi-thread runtime
+    /// exercises its `block_in_place` branch.
+    #[test]
+    fn off_runtime_workers_keeps_the_worker_free() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, Instant},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // The build is driven from a spawned task: the root future of `block_on` would run on
+        // this thread, leaving the single worker to the ticker regardless.
+        let (build_time, worst) = runtime
+            .block_on(runtime.spawn(async {
+                assert_eq!(
+                    tokio::runtime::Handle::current().runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let ticker = tokio::spawn({
+                    let stop = Arc::clone(&stop);
+                    async move {
+                        let mut interval = tokio::time::interval(Duration::from_millis(1));
+                        let mut worst = Duration::ZERO;
+                        let mut last = Instant::now();
+                        while !stop.load(Ordering::Relaxed) {
+                            interval.tick().await;
+                            let now = Instant::now();
+                            worst = worst.max(now.duration_since(last));
+                            last = now;
+                        }
+                        worst
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let leaves = (0..20_000u64).map(Fr::from).collect::<Vec<_>>();
+                let started = Instant::now();
+                off_runtime_workers(async {
+                    curvy_core::imt::Imt::from_leaves(30, &leaves);
+                })
+                .await;
+                let build_time = started.elapsed();
+                stop.store(true, Ordering::Relaxed);
+                (build_time, ticker.await.expect("ticker"))
+            }))
+            .expect("test task");
+        assert!(
+            build_time > Duration::from_millis(100),
+            "the build must be heavy enough to matter: {build_time:?}"
+        );
+        assert!(
+            worst * 4 < build_time,
+            "the ticker stalled for {worst:?} during a {build_time:?} build"
+        );
+    }
+
     use curvy_core::{field::Fr, witness::Note};
-    use hopr_api::types::{
-        crypto::prelude::{BjjKeypair, Keypair},
-        crypto_random::Randomizable,
-        internal::prelude::HoprPseudonym,
+    use hopr_api::{
+        ChainKeypair,
+        types::{
+            crypto::prelude::{BjjKeypair, Bn254Keypair, Keypair},
+            crypto_random::Randomizable,
+            internal::prelude::HoprPseudonym,
+        },
     };
 
-    use super::*;
-    use crate::pix::pools::curvy::{OwnedCurvyDeposit, detect::public_key_from_dec};
+    use super::{super::state::TEST_PASSWORD, *};
+    use crate::pix::pools::curvy::{
+        OwnedCurvyDeposit,
+        detect::{public_key_from_dec, spend_meta_key_dec, view_key_dec},
+    };
 
     type Adapter = RsSdkCurvyAdapter<blokli_client::BlokliClient>;
+
+    /// Funding scattered over more notes than one allocation can spend is not available to it:
+    /// three notes of 40 report 80, what the two largest pay, not 120.
+    #[tokio::test]
+    async fn the_available_balance_is_what_one_allocation_can_draw_on() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let server = relayer::http_tests::Server::new(|_, _| panic!("no chain access needed")).await;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let note = |amount: u128| StoredNote {
+            owner_pub: ["1".to_owned(), "2".to_owned()],
+            shared_secret: "3".to_owned(),
+            ephemeral_key: ["4".to_owned(), "5".to_owned()],
+            view_tag: 6,
+            amount: amount.to_string(),
+            token: "7".to_owned(),
+        };
+        let balance = |amount: u128| HoprBalance::from(U256::from(amount));
+
+        adapter.state.lock().funding = vec![note(40), note(40), note(40)];
+        assert_eq!(
+            adapter.available_balance().await?,
+            balance(80),
+            "the two largest of three"
+        );
+
+        adapter.state.lock().funding = vec![note(40), note(100)];
+        assert_eq!(adapter.available_balance().await?, balance(140), "two notes: both");
+
+        adapter.state.lock().funding.clear();
+        assert_eq!(adapter.available_balance().await?, balance(0), "no notes: nothing");
+        Ok(())
+    }
 
     fn test_adapter(state: &RedbCurvyDepositState, url: Url) -> anyhow::Result<Adapter> {
         test_adapter_with_shielder(state, url, None)
@@ -2632,11 +4186,14 @@ mod tests {
         // encodings that can omit leading zero bytes on a subsequent reload.
         let store = RedbCurvySdkStore::new(state)?;
         let mut persisted = store.load()?;
-        if persisted.spender.is_none() {
-            persisted.spender = Some(StoredSpender {
-                k: "01".repeat(32),
-                v: "02".repeat(32),
-            });
+        if store.spender(&persisted)?.is_none() {
+            store.set_spender(
+                &mut persisted,
+                &StoredSpender {
+                    k: "01".repeat(32),
+                    v: "02".repeat(32),
+                },
+            )?;
             store.save(&persisted)?;
         }
         let blokli = Arc::new(blokli_client::BlokliClient::new(url.clone(), Default::default()));
@@ -2672,23 +4229,17 @@ mod tests {
             token_address: format!("0x{}", "03".repeat(20)),
             chain_id: 100,
         };
-        assert!(
-            adapter
-                .client
-                .set((
-                    blokli_curvy_client(url.as_str().trim_end_matches('/'), &endpoints, None),
-                    endpoints
-                ))
-                .is_ok()
-        );
+        let chain = Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/')));
+        let client = blokli_curvy_client(chain.clone(), &endpoints, chain);
+        assert!(adapter.client.set((client, endpoints)).is_ok());
         Ok(adapter)
     }
 
-    /// A Safe reports a failed inner call without reverting, so a confirmed direct shield proves
-    /// nothing by itself. Only the aggregator knowing the note does.
+    /// A confirmed direct shield is recorded as funding once the aggregator knows its note, and
+    /// until then it is waited for, never sent again.
     #[tokio::test]
     async fn a_confirmed_direct_shield_counts_only_once_its_note_is_on_chain() -> anyhow::Result<()> {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         for inner_call_succeeds in [false, true] {
             let state = RedbCurvyDepositState::in_memory()?;
             // Resume a journalled shield, so the test needs no fee quote to prepare one.
@@ -2698,65 +4249,512 @@ mod tests {
             persisted.direct_shield_in_flight = Some(StoredDirectShield {
                 note: StoredNote::from(&note),
                 gross: "7".to_owned(),
+                submission: ShieldSubmission::NotSubmitted,
+                from_block: None,
             });
             store.save(&persisted)?;
 
             let landed = Arc::new(AtomicBool::new(false));
             let submissions = Arc::new(AtomicUsize::new(0));
+            let last_gross = Arc::new(AtomicU64::new(0));
+            // Only the journalled notes land: a lookup also asks for the note at today's fees.
+            let journalled = [note_id(&note), note_id(&Adapter::owned_note(&fixture(8))?)];
             let server = relayer::http_tests::Server::new({
                 let landed = landed.clone();
                 move |path, body| {
                     assert_eq!(path, "/graphql");
                     let query = body["query"].as_str().unwrap();
+                    if let Some(response) = feeless_empty_index_response(query) {
+                        return Some(response);
+                    }
                     if query.contains("curvyVaultToken") {
                         return Some(vault_token_response(&"03".repeat(20)));
                     }
                     assert!(query.contains("curvyNoteStatus"));
-                    Some(note_status_response(landed.load(Ordering::SeqCst)))
+                    let id = body["variables"]["noteId"].as_str().unwrap().to_ascii_lowercase();
+                    Some(note_status_response(
+                        landed.load(Ordering::SeqCst) && journalled.contains(&id),
+                    ))
                 }
             })
             .await;
             let shielder: DirectShielder = {
                 let landed = landed.clone();
                 let submissions = submissions.clone();
-                Arc::new(move |_, _, _, _, _, _| {
+                let last_gross = last_gross.clone();
+                Arc::new(move |_, _, gross| {
                     submissions.fetch_add(1, Ordering::SeqCst);
+                    last_gross.store(gross as u64, Ordering::SeqCst);
                     // The transaction confirms either way; only the inner call differs.
                     landed.store(inner_call_succeeds, Ordering::SeqCst);
-                    Box::pin(async { Ok(()) })
+                    Box::pin(async { Ok(confirmed_shield()) })
                 })
             };
-            let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+            let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder.clone()))?;
             let safe = Address::from([9_u8; 20]);
 
             if inner_call_succeeds {
-                adapter.ensure_funded(HoprBalance::from(U256::from(7_u8)), safe).await?;
-                adapter.ensure_funded(HoprBalance::from(U256::from(7_u8)), safe).await?;
+                adapter
+                    .fund(HoprBalance::from(U256::from(7_u8)), safe, ShieldResend::AfterGrace)
+                    .await?;
                 let stored = store.load()?;
                 assert_eq!(stored.funding, vec![StoredNote::from(&note)]);
-                assert!(stored.direct_shield_in_flight.is_none());
-                assert_eq!(submissions.load(Ordering::SeqCst), 1, "funded once, then left alone");
+                assert!(stored.direct_shield_in_flight.is_none(), "the journal is settled");
+                assert_eq!(submissions.load(Ordering::SeqCst), 1);
+
+                // Funding adds: a second shield — journalled here in place of preparing one, which
+                // would need a fee quote, and picked up by a fresh adapter as after a restart —
+                // lands as a second note beside the first, and while it is in flight it is resumed
+                // with its journalled amount whatever amount is requested.
+                let second = Adapter::owned_note(&fixture(8))?;
+                let mut persisted = store.load()?;
+                persisted.direct_shield_in_flight = Some(StoredDirectShield {
+                    note: StoredNote::from(&second),
+                    gross: "7".to_owned(),
+                    submission: ShieldSubmission::NotSubmitted,
+                    from_block: None,
+                });
+                store.save(&persisted)?;
+                landed.store(false, Ordering::SeqCst);
+                let restarted = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+                restarted
+                    .fund(HoprBalance::from(U256::from(8_u8)), safe, ShieldResend::AfterGrace)
+                    .await?;
+                assert_eq!(
+                    last_gross.load(Ordering::SeqCst),
+                    7,
+                    "the journalled amount is resumed, not the requested one"
+                );
+                let stored = store.load()?;
+                assert_eq!(
+                    stored.funding,
+                    vec![StoredNote::from(&note), StoredNote::from(&second)],
+                    "the second funding is added, not substituted"
+                );
+                assert_eq!(submissions.load(Ordering::SeqCst), 2);
             } else {
-                for attempt in 1..=2 {
+                // Confirmed, and the aggregator does not know the note: never sent again.
+                for _ in 0..2 {
                     let error = adapter
-                        .ensure_funded(HoprBalance::from(U256::from(7_u8)), safe)
+                        .fund(HoprBalance::from(U256::from(7_u8)), safe, ShieldResend::AfterGrace)
                         .await
                         .unwrap_err();
-                    assert!(matches!(error, RsSdkCurvyAdapterError::Funding(_)), "{error}");
+                    assert!(
+                        matches!(error, RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { gross: 7, .. }),
+                        "{error}"
+                    );
                     assert_eq!(
                         submissions.load(Ordering::SeqCst),
-                        attempt,
-                        "a failed shield is retried"
+                        1,
+                        "a confirmed shield is not resent"
                     );
                 }
                 let stored = store.load()?;
                 assert!(stored.funding.is_empty(), "no phantom funding note");
                 assert!(
-                    stored.direct_shield_in_flight.is_some(),
-                    "still journalled for the next attempt"
+                    matches!(
+                        stored.direct_shield_in_flight.map(|shield| shield.submission),
+                        Some(ShieldSubmission::Submitted { .. })
+                    ),
+                    "journalled as confirmed"
                 );
+                // The aggregator catches up, and the shield settles without a second send.
+                landed.store(true, Ordering::SeqCst);
+                adapter
+                    .fund(HoprBalance::from(U256::from(7_u8)), safe, ShieldResend::AfterGrace)
+                    .await?;
+                assert_eq!(submissions.load(Ordering::SeqCst), 1);
+                assert_eq!(store.load()?.funding, vec![StoredNote::from(&note)]);
             }
         }
+        Ok(())
+    }
+
+    /// The note the adapter bakes into an aggregation is priced from the highest paymaster draw,
+    /// not from whichever one the first GET happened to return: the gate re-prices at submit time
+    /// from a two-mode gas view, so a note sized to a low draw has only the headroom's margin over
+    /// the high mode, and is refused before it is queued if the spread is ever wider than that.
+    #[tokio::test]
+    async fn the_relayer_fee_note_is_priced_from_the_highest_quote_draw() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let draws = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let draws = draws.clone();
+            move |path, _| {
+                if path.starts_with("/relay/paymaster") {
+                    // Low for every draw but the last, as the prod gateway alternates.
+                    let draw = draws.fetch_add(1, Ordering::SeqCst);
+                    let price = if draw + 1 < relayer::FEE_QUOTE_SAMPLES {
+                        "16"
+                    } else {
+                        "118"
+                    };
+                    return Some((200, relayer::http_tests::paymaster_body(price)));
+                }
+                assert_eq!(path, "/networks/100");
+                Some((
+                    200,
+                    serde_json::json!({"data":{
+                        "slug":"gnosis","chainId":"100","currencies":[
+                            {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
+                            {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
+                             "vaultTokenId":"2","nativeCurrency":false}
+                        ]},"error":null}),
+                ))
+            }
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let relay = adapter.relay.as_ref().expect("relayed submission");
+        let (_, amount) = Adapter::relay_fee_recipient(relay, 100, 2)
+            .await?
+            .expect("the paymaster prices a note");
+
+        // The same arithmetic, on the quote the gate would read: 675 000 gas at 118 wei of a $1
+        // native, in a $0.01069834 wxHOPR, buffered and with the headroom on top.
+        let network = relayer::RelayClient::network(relay, 100)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let (native, token) = relayer::fee_note_valuations(&network, 2)?;
+        let high = relayer::PaymasterInfo {
+            operator: relayer::CurvyPublicKeys {
+                spend_public_key: "1.2".into(),
+                view_public_key: "3.4".into(),
+                bjj_public_key: "5.6".into(),
+            },
+            accepted_vault_token_ids: None,
+            submit_aggregation_gas_units: "675000".into(),
+            gas_price_wei: "118".into(),
+            client_buffer_bps: 1_500,
+            relayer_tolerance_bps: 500,
+        };
+        let low = relayer::PaymasterInfo {
+            gas_price_wei: "16".into(),
+            ..high.clone()
+        };
+        assert_eq!(amount, high.required_fee_in_token(&native, &token)?);
+        assert!(amount > low.required_fee_in_token(&native, &token)?);
+        // And the headroom covers the miss on its own: had every draw come back low, the note
+        // would still clear a gate that reads the chain's median tip.
+        assert!(low.required_fee_in_token(&native, &token)? >= high.gate_floor_in_token(118, &native, &token)?);
+        assert_eq!(draws.load(Ordering::SeqCst), relayer::FEE_QUOTE_SAMPLES);
+        Ok(())
+    }
+
+    /// The relayer's fee note is paid out of the funding, so the funding is chosen against the
+    /// minimum *with* the note in it. A note that covers the allocation alone is not enough: the
+    /// build would refuse it with an SDK error, which does not read as an exhausted pool, so the
+    /// shortfall has to surface as `NoFunding` before anything is built.
+    #[tokio::test]
+    async fn funding_selection_counts_the_relayer_fee_note() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, body| {
+            Some(if path.starts_with("/relay/paymaster") {
+                (200, relayer::http_tests::paymaster_body("118"))
+            } else if path == "/networks/100" {
+                (
+                    200,
+                    serde_json::json!({"data":{
+                        "slug":"gnosis","chainId":"100","currencies":[
+                            {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
+                            {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
+                             "vaultTokenId":"4","nativeCurrency":false}
+                        ]},"error":null}),
+                )
+            } else if path == "/protocol" {
+                (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if path == "/graphql" && body["query"].as_str().unwrap_or_default().contains("curvyVaultFees") {
+                // No protocol or gas fee, so the minimum is the allocation plus the relayer's note.
+                (
+                    200,
+                    serde_json::json!({ "data": {
+                        "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                        "curvyAggregatorFees": {
+                            "__typename": "CurvyAggregatorFees",
+                            "protocolFeePerThousand": "0",
+                            "commitmentFeeRoot": "0x01",
+                            "feeNotePublicKey": ["1", "2"],
+                        },
+                        "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": "0" },
+                    }}),
+                )
+            } else {
+                (
+                    500,
+                    serde_json::json!({ "error": format!("unexpected request to {path}") }),
+                )
+            })
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        {
+            // Covers the 7-unit allocation many times over, and the relayer's note not at all.
+            let store = RedbCurvySdkStore::new(&state)?;
+            let mut persisted = store.load()?;
+            persisted.funding = vec![StoredNote::from(&Adapter::owned_note(&fixture(1_000))?)];
+            store.save(&persisted)?;
+        }
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let relay = adapter.relay.as_ref().expect("relayed submission");
+        let network = relayer::RelayClient::network(relay, 100)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let (native, token) = relayer::fee_note_valuations(&network, 4)?;
+        let relay_fee = serde_json::from_value::<relayer::PaymasterInfo>(relayer::http_tests::paymaster_body("118"))?
+            .required_fee_in_token(&native, &token)?;
+        assert!(relay_fee > 1_000, "the funding note cannot cover the relayer's note");
+
+        let note = fixture(7);
+        let deposits = [(
+            note.deposit.id,
+            note.deposit.address,
+            scan_key("07", "0b")?,
+            note.deposit.amount,
+        )];
+        let error = adapter.allocate_all(&deposits).await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == 7 + relay_fee),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        Ok(())
+    }
+
+    /// A Blokli whose finalized tree holds exactly `leaves`, consistent with the aggregator's
+    /// state, with no fees, no paymaster and no fee collector: the minimum is the allocation
+    /// alone. The fee root is deliberately not the one the SDK rebuilds, so a build whose inputs
+    /// are all in the tree stops right after looking them up, before anything is proved. Also
+    /// returns how many `curvySyncCheckpoint` queries were made; the first `failing` of them
+    /// answer with an error instead of the checkpoint. Fee reads after the first
+    /// `fee_reads_before_failure` answer HTTP 500.
+    async fn finalized_tree_server(
+        leaves: Arc<parking_lot::Mutex<Vec<Fr>>>,
+        failing: usize,
+        fee_reads_before_failure: usize,
+    ) -> (relayer::http_tests::Server, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let fee_reads = std::sync::atomic::AtomicUsize::new(0);
+        let hex = |value: &Fr| format!("0x{}", const_hex::encode(fr_to_be_32(value)));
+        let server = relayer::http_tests::Server::new(move |path, body| {
+            let query = body["query"].as_str().unwrap_or_default().to_owned();
+            let leaves = leaves.lock().clone();
+            let root = hex(&curvy_core::imt::Imt::from_leaves(30, &leaves).root());
+            Some(if path.starts_with("/relay/paymaster") {
+                (404, serde_json::Value::Null)
+            } else if path == "/protocol" {
+                (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if query.contains("curvyVaultFees")
+                && fee_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= fee_reads_before_failure
+            {
+                (500, serde_json::json!({"error":"the fee read failed"}))
+            } else if query.contains("curvyVaultFees") {
+                (
+                    200,
+                    serde_json::json!({"data":{
+                        "curvyVaultFees":{"__typename":"CurvyVaultFees","depositFee":"0","withdrawalFee":"0"},
+                        "curvyAggregatorFees":{
+                            "__typename":"CurvyAggregatorFees","protocolFeePerThousand":"0",
+                            "commitmentFeeRoot":"0x01","feeNotePublicKey":["1","2"]
+                        },
+                        "curvyVaultTokenCount":{"__typename":"CurvyVaultTokenCount","count":"0"}
+                    }}),
+                )
+            } else if query.contains("curvySyncCheckpoint") {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < failing {
+                    return Some((
+                        200,
+                        serde_json::json!({"data":{"curvySyncCheckpoint":{
+                            "__typename":"QueryFailedError","code":"INTERNAL","message":"the checkpoint is unavailable"
+                        }}}),
+                    ));
+                }
+                (
+                    200,
+                    serde_json::json!({"data":{"curvySyncCheckpoint":{
+                        "__typename":"CurvySyncCheckpoint","blockHash":"0x1234","blockNumber":"1",
+                        "noteCount":leaves.len(),"notesRoot":root,"treeDepth":30
+                    }}}),
+                )
+            } else if query.contains("curvySyncNotes") {
+                let notes = leaves
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| serde_json::json!({"leafIndex":index,"noteId":hex(id)}))
+                    .collect::<Vec<_>>();
+                (
+                    200,
+                    serde_json::json!({"data":{"curvySyncNotes":{
+                        "__typename":"CurvySyncNotePage","checkpoint":"0x1234",
+                        "total":notes.len(),"nextIndex":notes.len(),"notes":notes
+                    }}}),
+                )
+            } else if query.contains("curvyAggregatorState") {
+                (
+                    200,
+                    serde_json::json!({"data":{"curvyAggregatorState":{
+                        "__typename":"CurvyAggregatorState","notesTreeRoot":root,
+                        "noteIndex":leaves.len().to_string(),"notesBatchIndex":"0","nullifiersBatchIndex":"0"
+                    }}}),
+                )
+            } else {
+                (
+                    500,
+                    serde_json::json!({"error":format!("unexpected request to {path}: {query}")}),
+                )
+            })
+        })
+        .await;
+        (server, reads)
+    }
+
+    /// Funds a new adapter with a note of `committed` units that the finalized tree holds and a
+    /// fresh one of `fresh` units it does not hold yet, then allocates 7 units and returns the error the
+    /// build stops with and how many times the finalized tree's checkpoint was read by then. The
+    /// first `failing` reads fail.
+    async fn allocate_over_committed_and_fresh(
+        committed: u64,
+        fresh: u64,
+        failing: usize,
+        fee_reads_before_failure: usize,
+    ) -> anyhow::Result<(RsSdkCurvyAdapterError, usize)> {
+        let leaves = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (server, reads) = finalized_tree_server(leaves.clone(), failing, fee_reads_before_failure).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        // Owned by the spender, so the SDK's ownership check passes and the build reaches the tree.
+        let note = |amount: u64| OwnedNote {
+            owner_pub: adapter.spender.bjj_pub,
+            shared_secret: Fr::from(amount),
+            ephemeral_key: (Fr::from(4u8), Fr::from(5u8)),
+            view_tag: 6,
+            amount: Fr::from(amount),
+            token: Fr::from(4u8),
+        };
+        let (committed, fresh) = (note(committed), note(fresh));
+        *leaves.lock() = vec![committed.note_id()];
+        {
+            let mut current = adapter.state.lock();
+            current.funding = vec![StoredNote::from(&committed), StoredNote::from(&fresh)];
+            adapter.store.save(&current)?;
+        }
+        let allocation = fixture(7);
+        let deposits = [(
+            allocation.deposit.id,
+            allocation.deposit.address,
+            scan_key("07", "0b")?,
+            allocation.deposit.amount,
+        )];
+        let error = adapter.allocate_all(&deposits).await.unwrap_err();
+        Ok((error, reads.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    /// gnosis/gnosis_vpn#897: a top-up shielded a moment ago is the largest note, but not
+    /// spendable until the finalized tree holds it. An older note in that tree covers the
+    /// allocation, so the allocation must spend it rather than wait out the lag.
+    #[tokio::test]
+    async fn funding_selection_prefers_a_note_in_the_finalized_tree() -> anyhow::Result<()> {
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
+        assert!(
+            !error.contains("not found in committed tree"),
+            "the note not yet in the tree was selected: {error}"
+        );
+        assert!(error.contains("rebuilt gas-fee root"), "{error}");
+        assert_eq!(reads, 2, "the selection's read and the build's own: {error}");
+        Ok(())
+    }
+
+    /// With no note in the finalized tree that covers the allocation on its own, the selection is
+    /// what it always was, and the caller waits out the tree lag on the fresh note. There is no
+    /// choice to make, so the tree is not read for one.
+    #[tokio::test]
+    async fn funding_selection_falls_back_without_a_committed_note_that_covers() -> anyhow::Result<()> {
+        let (error, reads) = allocate_over_committed_and_fresh(5, 1_000, 0, usize::MAX).await?;
+        let error = error.to_string();
+        assert!(
+            error.contains("PIX aggregation input not found in committed tree"),
+            "{error}"
+        );
+        assert_eq!(reads, 1, "only the build reads the tree: {error}");
+        Ok(())
+    }
+
+    /// The read only sharpens the choice: when the finalized tree cannot be read, the selection
+    /// is what it always was rather than a failed allocation.
+    #[tokio::test]
+    async fn funding_selection_falls_back_when_the_finalized_tree_cannot_be_read() -> anyhow::Result<()> {
+        let (error, reads) = allocate_over_committed_and_fresh(100, 1_000, 1, usize::MAX).await?;
+        let error = error.to_string();
+        assert!(
+            error.contains("PIX aggregation input not found in committed tree"),
+            "{error}"
+        );
+        assert_eq!(reads, 2, "the failed selection read and the build's own: {error}");
+        Ok(())
+    }
+
+    /// The build reads the fees again after the funding is chosen. That read fails before anything
+    /// is journalled or sent, so the allocation is fund-free and retried.
+    #[tokio::test]
+    async fn a_fee_read_failing_inside_the_build_is_fund_free() -> anyhow::Result<()> {
+        let (error, _) = allocate_over_committed_and_fresh(100, 1_000, 0, 1).await?;
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        Ok(())
+    }
+
+    /// hoprnet/hoprnet#8766: under a DNS override the SDK's chain reads Blokli through the pinned
+    /// client. Its URL names a host nothing resolves, so only the pin can reach the tree server.
+    #[tokio::test]
+    async fn the_sdk_reads_blokli_through_the_pinned_client() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let discovery = relayer::http_tests::Server::concurrent(|_| async {
+            Some((
+                200,
+                serde_json::json!({"data":{"chainInfo":{
+                    "__typename":"ChainInfo","channelClosureGracePeriod":"100","channelDst":null,
+                    "blockNumber":1,"chainId":100,"gasPrice":"1","ledgerDst":null,"maxFeePerGas":null,
+                    "maxPriorityFeePerGas":null,"minTicketWinningProbability":0.5,
+                    "keyBindingFee":"0.01 wxHOPR","safeRegistryDst":null,"ticketPrice":"0.01 wxHOPR",
+                    "network":"gnosis","expectedBlockTime":"5","finality":"2",
+                    "contractAddresses":serde_json::json!({
+                        "curvy_aggregator":format!("0x{}", "01".repeat(20)),
+                        "curvy_vault":format!("0x{}", "02".repeat(20)),
+                        "token":format!("0x{}", "03".repeat(20)),
+                    }).to_string()
+                }}}),
+            ))
+        })
+        .await;
+        let (tree, reads) = finalized_tree_server(Arc::new(parking_lot::Mutex::new(Vec::new())), 0, usize::MAX).await;
+        let url: Url = "http://blokli.invalid".parse()?;
+        let addr = std::net::SocketAddr::new("127.0.0.1".parse()?, tree.url.port().expect("a test server port"));
+        // Same adapter as the other tests, but with discovery left to run for real.
+        let mut adapter =
+            test_adapter(&state, discovery.url.clone())?.with_blokli_http_client(blokli_http_client(&url, addr)?);
+        adapter.client = tokio::sync::OnceCell::new();
+        adapter.blokli_url = url.as_str().trim_end_matches('/').to_owned();
+        let (client, _) = adapter.client().await?;
+        let snapshot = client
+            .notes
+            .notes_tree_snapshot()
+            .await?
+            .expect("the pinned server serves the tree");
+        assert!(snapshot.leaves.is_empty(), "{:?}", snapshot.leaves);
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the tree never reached the pinned server"
+        );
         Ok(())
     }
 
@@ -2794,7 +4792,11 @@ mod tests {
                 scan_key("07", "0b")?,
                 note.deposit.amount,
             )];
-            assert!(adapter.allocate_all(&deposits).await.is_err());
+            let error = adapter.allocate_all(&deposits).await.unwrap_err();
+            assert!(
+                crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds(),
+                "a fee lookup that failed before anything was submitted can be retried"
+            );
             assert!(adapter.store.allocation(&id_bytes(&note.deposit.id))?.is_none());
             assert!(!queried_chain.load(Ordering::SeqCst));
             fail.store(false, Ordering::SeqCst);
@@ -2825,7 +4827,7 @@ mod tests {
         let path = dir.path().join("state.redb");
         let mut expected = Vec::new();
         {
-            let state = RedbCurvyDepositState::open(&path)?;
+            let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             let store = RedbCurvySdkStore::new(&state)?;
             let mut records = Vec::new();
             for (id, spend, view, amount) in [
@@ -2851,7 +4853,7 @@ mod tests {
             }
             store.save_update(&SdkState::default(), &records, &[])?;
         }
-        let state = RedbCurvyDepositState::open(&path)?;
+        let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
         let store = RedbCurvySdkStore::new(&state)?;
         for (id, original, amount) in expected {
             let record = store.allocation(&id)?.unwrap();
@@ -2874,6 +4876,45 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_spender_identity_is_sealed_on_load_and_survives_reopening() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.redb");
+        let (k, v) = ("01".repeat(32), "02".repeat(32));
+        {
+            let db = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+            let store = RedbCurvySdkStore::new(&db)?;
+            // What a node wrote before the identity was sealed: the keys in the clear.
+            let mut legacy = serde_json::to_value(SdkState::default())?;
+            legacy["spender"] = serde_json::json!({ "k": k, "v": v });
+            let write = store.db.begin_write()?;
+            write
+                .open_table(SDK_STATE_TABLE)?
+                .insert(SDK_STATE_KEY, serde_json::to_vec(&legacy)?)?;
+            write.commit()?;
+
+            let loaded = store.load()?;
+            assert!(loaded.legacy_spender.is_none());
+            let spender = store.spender(&loaded)?.expect("the identity survived sealing");
+            assert_eq!((spender.k, spender.v), (k.clone(), v.clone()));
+            let read = store.db.begin_read()?;
+            let bytes = read.open_table(SDK_STATE_TABLE)?.get(SDK_STATE_KEY)?.unwrap().value();
+            let json = serde_json::from_slice::<serde_json::Value>(&bytes)?;
+            assert!(json.get("spender").is_none(), "the clear copy is gone");
+            assert!(json.get("sealed_spender").is_some());
+            let text = String::from_utf8(bytes)?;
+            assert!(
+                !text.contains(&k) && !text.contains(&v),
+                "the keys are not on disk in the clear"
+            );
+        }
+        let db = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+        let store = RedbCurvySdkStore::new(&db)?;
+        let spender = store.spender(&store.load()?)?.expect("sealed identity reopens");
+        assert_eq!((spender.k, spender.v), (k, v));
+        Ok(())
+    }
+
+    #[test]
     fn allocation_history_migrates_atomically_and_survives_reopening() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("state.redb");
@@ -2881,7 +4922,7 @@ mod tests {
         completed.stage = StoredAllocationStage::Completed;
         let prepared = stored_fixture(8)?;
         {
-            let db = RedbCurvyDepositState::open(&path)?;
+            let db = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             let store = RedbCurvySdkStore::new(&db)?;
             let mut legacy = serde_json::to_value(SdkState::default())?;
             legacy["allocations"] = serde_json::json!([completed, prepared]);
@@ -2902,7 +4943,7 @@ mod tests {
                     .is_none()
             );
         }
-        let db = RedbCurvyDepositState::open(&path)?;
+        let db = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
         let store = RedbCurvySdkStore::new(&db)?;
         store.load()?;
         assert_eq!(store.allocation(&completed.id)?, Some(completed));
@@ -2953,6 +4994,208 @@ mod tests {
             emitted: emitted.iter().map(|amount| stored(*amount)).collect::<Result<_, _>>()?,
             allocation_ids,
         })
+    }
+
+    /// A relayed attempt journalled with the given inputs and change.
+    fn relay_attempt(inputs: &[u64], change: u64) -> anyhow::Result<StoredRelayAggregation> {
+        let stored = |amount: u64| -> anyhow::Result<StoredNote> {
+            Ok(StoredNote::from(&Adapter::owned_note(&fixture(amount))?))
+        };
+        Ok(StoredRelayAggregation {
+            intent: "intent".to_owned(),
+            chain_id: 100,
+            aggregator: format!("0x{}", "01".repeat(20)),
+            max_inputs: 2,
+            proof: relayer::http_tests::proof(),
+            public_signals: vec!["1".to_owned()],
+            request_key: "relay".to_owned(),
+            spend_key: "0x1".to_owned(),
+            inputs: inputs.iter().map(|amount| stored(*amount)).collect::<Result<_, _>>()?,
+            change: stored(change)?,
+            emitted: Vec::new(),
+            allocation_ids: Vec::new(),
+            attempted: true,
+            request_id: None,
+            transaction_hash: None,
+            rebuild: false,
+            last_status: None,
+            timeouts_without_progress: 0,
+            circuit: Some(relayer::http_tests::PIX_1),
+        })
+    }
+
+    /// An adapter whose funding is `amounts`, as notes that are in no way alike.
+    async fn adapter_funded_with(
+        state: &RedbCurvyDepositState,
+        amounts: &[u64],
+    ) -> anyhow::Result<(Adapter, relayer::http_tests::Server)> {
+        let server = relayer::http_tests::Server::new(|_, _| panic!("no chain access needed")).await;
+        let adapter = test_adapter(state, server.url.clone())?;
+        adapter.state.lock().funding = amounts
+            .iter()
+            .map(|amount| Ok(StoredNote::from(&Adapter::owned_note(&fixture(*amount))?)))
+            .collect::<anyhow::Result<_>>()?;
+        Ok((adapter, server))
+    }
+
+    fn base_units(amount: u128) -> HoprBalance {
+        HoprBalance::from(U256::from(amount))
+    }
+
+    /// The inputs of a relayed spend are still in the funding until it settles, but the next
+    /// allocation will not find them: it finds the change, which the policy must see or it skips
+    /// the top-up that allocation needs.
+    #[tokio::test]
+    async fn a_relayed_spend_in_flight_counts_for_its_change() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, _server) = adapter_funded_with(&state, &[100]).await?;
+        assert_eq!(adapter.available_balance().await?, base_units(100));
+
+        adapter.state.lock().relay_aggregations = vec![relay_attempt(&[100], 10)?];
+        assert_eq!(adapter.available_balance().await?, base_units(10));
+
+        adapter.state.lock().relay_aggregations.clear();
+        assert_eq!(
+            adapter.available_balance().await?,
+            base_units(100),
+            "settled: the list again"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_operator_spend_in_flight_counts_for_its_change() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, _server) = adapter_funded_with(&state, &[100]).await?;
+
+        adapter.state.lock().operator_aggregations = vec![operator_attempt(&[100], 10, &[], Vec::new())?];
+        assert_eq!(adapter.available_balance().await?, base_units(10));
+
+        adapter.state.lock().operator_aggregations.clear();
+        assert_eq!(
+            adapter.available_balance().await?,
+            base_units(100),
+            "settled: the list again"
+        );
+        Ok(())
+    }
+
+    /// Nothing writes an ambiguous set any more, so this is a journal from an earlier version.
+    #[tokio::test]
+    async fn an_ambiguous_set_from_an_earlier_version_counts_for_its_change() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, _server) = adapter_funded_with(&state, &[100]).await?;
+        let attempt = operator_attempt(&[100], 10, &[], Vec::new())?;
+
+        {
+            let mut state = adapter.state.lock();
+            state.ambiguous_allocation = true;
+            state.ambiguous_inputs = attempt.inputs;
+            state.ambiguous_change = Some(attempt.change);
+        }
+        assert_eq!(adapter.available_balance().await?, base_units(10));
+
+        // A cleared flag with stale fields counts nothing: the inputs are at full value.
+        adapter.state.lock().ambiguous_allocation = false;
+        assert_eq!(
+            adapter.available_balance().await?,
+            base_units(100),
+            "flag clear: ignored"
+        );
+
+        {
+            let mut state = adapter.state.lock();
+            state.ambiguous_allocation = false;
+            state.ambiguous_inputs.clear();
+            state.ambiguous_change = None;
+        }
+        assert_eq!(
+            adapter.available_balance().await?,
+            base_units(100),
+            "settled: the list again"
+        );
+        Ok(())
+    }
+
+    /// Replacement attempts spend the same inputs, and whichever wins leaves at least the smallest
+    /// of their changes. Notes the spend does not touch are counted as they are.
+    #[tokio::test]
+    async fn rival_attempts_at_one_spend_count_for_the_smallest_change() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, _server) = adapter_funded_with(&state, &[100, 50]).await?;
+
+        adapter.state.lock().relay_aggregations = vec![relay_attempt(&[100], 10)?, relay_attempt(&[100], 8)?];
+
+        assert_eq!(
+            adapter.available_balance().await?,
+            base_units(58),
+            "8 for the spend, 50 untouched"
+        );
+        Ok(())
+    }
+
+    /// A rival that leaves no change is the smallest change there is: the spend may leave nothing,
+    /// so it counts for nothing, in whichever order the attempts were journalled. Counting the
+    /// other rival's change instead would report funding a top-up is needed for.
+    #[tokio::test]
+    async fn a_rival_attempt_with_no_change_counts_for_nothing() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, _server) = adapter_funded_with(&state, &[100, 50]).await?;
+
+        for rivals in [[10, 0], [0, 10]] {
+            adapter.state.lock().relay_aggregations = rivals
+                .iter()
+                .map(|change| relay_attempt(&[100], *change))
+                .collect::<anyhow::Result<_>>()?;
+            assert_eq!(
+                adapter.available_balance().await?,
+                base_units(50),
+                "nothing for the spend, 50 untouched: {rivals:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Only a relayed attempt is checked on its own, so an operator attempt's inputs, and an
+    /// ambiguous set's from an earlier version, are still checked note by note. Leaving them out
+    /// would let a journal whose funding is all in flight pass without a single read.
+    #[tokio::test]
+    async fn a_spend_in_flight_that_is_not_relayed_is_still_checked_against_the_chain() -> anyhow::Result<()> {
+        let known = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server = relayer::http_tests::Server::new({
+            let known = known.clone();
+            move |_, body| Some(recovery_chain_response(&body, &known.lock(), false))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let attempt = operator_attempt(&[100], 10, &[], Vec::new())?;
+        adapter.state.lock().funding = attempt.inputs.clone();
+
+        for ambiguous in [false, true] {
+            {
+                let mut state = adapter.state.lock();
+                if ambiguous {
+                    state.operator_aggregations.clear();
+                    state.ambiguous_allocation = true;
+                    state.ambiguous_inputs = attempt.inputs.clone();
+                    state.ambiguous_change = Some(attempt.change.clone());
+                } else {
+                    state.operator_aggregations = vec![attempt.clone()];
+                }
+            }
+            *known.lock() = Vec::new();
+            assert!(
+                !adapter.chain_state_is_consistent().await?,
+                "inputs this chain does not know (ambiguous: {ambiguous})"
+            );
+            *known.lock() = attempt.inputs.clone();
+            assert!(
+                adapter.chain_state_is_consistent().await?,
+                "inputs this chain knows (ambiguous: {ambiguous})"
+            );
+        }
+        Ok(())
     }
 
     fn prepared_record(
@@ -3029,6 +5272,8 @@ mod tests {
         let request = curvy_sdk::PixAggregationRequest {
             proof: relayer::http_tests::proof(),
             public_signals: vec!["1".to_owned()],
+            commitment: "0".to_owned(),
+            circuit: relayer::http_tests::PIX_1,
             max_inputs: 2,
             allocations: vec![Adapter::owned_note(&fixture(7))?],
             change: Adapter::owned_note(&fixture(13))?,
@@ -3178,8 +5423,265 @@ mod tests {
         Ok(())
     }
 
+    /// The state `allocate` retries into after tree lag: an earlier attempt's first chunk landed,
+    /// so its deposits are `Completed`, and the rest of the batch then fails a fund-free check.
+    ///
+    /// The caller fans that one error out to every deposit it handed in, the landed ones
+    /// included, so it must not read as fund-free.
+    #[tokio::test]
+    async fn a_failure_after_a_landed_chunk_is_not_fund_free() -> anyhow::Result<()> {
+        // Prices an allocation at exactly its total, with no fees and no per-token gas, so an
+        // empty funding store fails with `NoFunding`.
+        let server = relayer::http_tests::Server::new(|path, body| {
+            if path != "/graphql" || !body["query"].as_str().unwrap_or_default().contains("curvyVaultFees") {
+                return Some((
+                    500,
+                    serde_json::json!({ "error": format!("unexpected request to {path}") }),
+                ));
+            }
+            Some((
+                200,
+                serde_json::json!({ "data": {
+                    "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                    "curvyAggregatorFees": {
+                        "__typename": "CurvyAggregatorFees",
+                        "protocolFeePerThousand": "0",
+                        "commitmentFeeRoot": "0x01",
+                        "feeNotePublicKey": ["1", "2"],
+                    },
+                    "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": "0" },
+                }}),
+            ))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        // With nothing completed, the drain is a plain `NoFunding`, which is fund-free.
+        let error = adapter.allocate_all(&[deposit(&rest)]).await.unwrap_err();
+        assert!(matches!(error, RsSdkCurvyAdapterError::NoFunding { .. }), "{error}");
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::AfterSubmission {
+                    out_of_funding: true,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            unreachable!("matched above")
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        assert!(!error.moved_no_funds());
+
+        // Per item, the batch tells the landed deposit from the one a top-up can still pay.
+        let landed_outcome = crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id);
+        assert!(matches!(landed_outcome, Ok((id, ())) if id == landed.deposit.id));
+        let unpaid = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+        assert!(unpaid.moved_no_funds(), "{unpaid}");
+        assert!(crate::pix::pools::curvy::is_out_of_funding(&unpaid), "{unpaid}");
+        Ok(())
+    }
+
+    /// The chain fee read prices the chunk before anything is journalled or submitted, so its
+    /// failure is fund-free and retried; after a landed chunk it still reports the batch progress.
+    #[tokio::test]
+    async fn a_failed_chain_fee_read_is_fund_free() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some((500, serde_json::json!({ "error": format!("{path} is down") })))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        let error = adapter.allocate_all(&[deposit(&rest)]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::BeforeSubmission {
+                    out_of_funding: false,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::AfterSubmission {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected AfterSubmission, got {error}");
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+        Ok(())
+    }
+
+    /// `is_pre_submission_refusal` recognises the SDK's validation failures by their text, so each
+    /// one is produced here from the SDK in use. A reworded message fails this test rather than
+    /// silently turning a fund-free failure into a counted one.
+    ///
+    /// Every case trips one local check in `build_pix_aggregation`, before it reads the tree; the
+    /// fee-key mismatch comes from `fee_note`, which `build_pix_aggregation` calls once proving.
+    #[tokio::test]
+    async fn the_sdk_pre_submission_refusals_are_still_recognised() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some((
+                500,
+                serde_json::json!({ "error": format!("validation reached {path}") }),
+            ))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let (client, _) = adapter.client().await?;
+        let spender = &adapter.spender;
+        let own = spender.identity();
+
+        // A valid input and allocation; each case below breaks exactly one thing.
+        let mut input = Adapter::owned_note(&fixture(100))?;
+        input.owner_pub = spender.bjj_pub;
+        input.token = Fr::from(4u64);
+        let mut recipient = StoredAllocation::recipient(&fixture(7).deposit.address, scan_key("07", "0b")?)?;
+        recipient.owner_pub = (Fr::from(5u64), Fr::from(6u64));
+        let allocation = (recipient.clone(), 7u128);
+
+        let zero_input = OwnedNote {
+            amount: Fr::from(0u64),
+            ..input.clone()
+        };
+        let other_token = OwnedNote {
+            token: Fr::from(9u64),
+            ..input.clone()
+        };
+        let foreign_input = OwnedNote {
+            owner_pub: (Fr::from(5u64), Fr::from(6u64)),
+            ..input.clone()
+        };
+        let to_self = (
+            curvy_sdk::account::ScanRecipient::new(recipient.viewer.clone(), spender.bjj_pub),
+            7u128,
+        );
+
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(&str, Vec<OwnedNote>, Vec<_>, Option<(&Identity, u128)>)> = vec![
+            (
+                "PIX aggregation requires one or two",
+                vec![],
+                vec![allocation.clone()],
+                None,
+            ),
+            (
+                "PIX aggregation requires between one and",
+                vec![input.clone()],
+                vec![],
+                None,
+            ),
+            (
+                "PIX relayer note must carry a non-zero gas reimbursement",
+                vec![input.clone()],
+                vec![allocation.clone()],
+                Some((&own, 0)),
+            ),
+            (
+                "PIX aggregation inputs must have non-zero amounts",
+                vec![zero_input],
+                vec![allocation.clone()],
+                None,
+            ),
+            (
+                "PIX aggregation inputs must use one token",
+                vec![input.clone(), other_token],
+                vec![allocation.clone()],
+                None,
+            ),
+            (
+                "PIX aggregation input is not owned by the funding account",
+                vec![foreign_input],
+                vec![allocation.clone()],
+                None,
+            ),
+            (
+                "PIX allocation amounts must be non-zero",
+                vec![input.clone()],
+                vec![(recipient.clone(), 0)],
+                None,
+            ),
+            (
+                "PIX allocation owner must differ from the funding account",
+                vec![input.clone()],
+                vec![to_self],
+                None,
+            ),
+            (
+                "PIX relayer owner must differ from the funding account",
+                vec![input.clone()],
+                vec![allocation.clone()],
+                Some((&own, 1)),
+            ),
+        ];
+        for (expected, inputs, allocations, relayer) in cases {
+            let message = client
+                .build_pix_aggregation(spender, &inputs, &allocations, relayer, None)
+                .await
+                .expect_err(expected)
+                .to_string();
+            assert!(message.contains(expected), "expected {expected:?}, got {message:?}");
+            assert!(super::super::is_pre_submission_refusal(&message), "{message:?}");
+        }
+
+        let message = curvy_sdk::send::fee_note(
+            Some(&own),
+            (Fr::from(5u64), Fr::from(6u64)),
+            Fr::from(1u64),
+            input.token,
+            b"seed",
+        )
+        .expect_err("a fee note sealed to the wrong collector")
+        .to_string();
+        assert!(super::super::is_pre_submission_refusal(&message), "{message:?}");
+        Ok(())
+    }
+
     fn prepare_recovery_fixture(adapter: &Adapter) -> anyhow::Result<(StoredAllocation, StoredNote)> {
-        let record = stored_fixture(7)?;
+        prepare_recovery_fixture_for(adapter, stored_fixture(7)?)
+    }
+
+    fn prepare_recovery_fixture_for(
+        adapter: &Adapter,
+        record: StoredAllocation,
+    ) -> anyhow::Result<(StoredAllocation, StoredNote)> {
         let mut input = Adapter::owned_note(&fixture(100))?;
         input.shared_secret = Fr::from(101u64);
         let mut change = input.clone();
@@ -3189,6 +5691,8 @@ mod tests {
         let request = curvy_sdk::PixAggregationRequest {
             proof: relayer::http_tests::proof(),
             public_signals: vec!["1".to_owned()],
+            commitment: "0".to_owned(),
+            circuit: relayer::http_tests::PIX_1,
             max_inputs: 2,
             allocations: vec![allocated.clone()],
             change: change.clone(),
@@ -3258,6 +5762,8 @@ mod tests {
         let request = curvy_sdk::PixAggregationRequest {
             proof: relayer::http_tests::proof(),
             public_signals: vec![attempts.len().to_string()],
+            commitment: "0".to_owned(),
+            circuit: relayer::http_tests::PIX_1,
             max_inputs: previous.max_inputs,
             allocations: vec![emitted[0].clone()],
             change,
@@ -3386,6 +5892,66 @@ mod tests {
                 assert_eq!(completed.stage, StoredAllocationStage::Completed);
                 assert!(notes.lock().contains(&adapter.store.load()?.funding[0]));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_proof_without_a_circuit_version_is_proved_again() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Never posted, and posted but unknown to the relayer: neither is posted again.
+        for attempted in [false, true] {
+            let state = RedbCurvyDepositState::in_memory()?;
+            let store = RedbCurvySdkStore::new(&state)?;
+            let notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let server = relayer::http_tests::Server::new({
+                let notes = notes.clone();
+                let posts = posts.clone();
+                move |path, body| {
+                    if path == "/graphql" {
+                        return Some(recovery_chain_response(&body, &notes.lock(), true));
+                    }
+                    if path.starts_with("/relay/intent/") {
+                        assert!(attempted);
+                        return Some((404, serde_json::json!({"error":"not found"})));
+                    }
+                    assert_eq!(path, "/relay/submit");
+                    assert_eq!(posts.fetch_add(1, Ordering::SeqCst), 0);
+                    let attempts = store.load().unwrap().relay_aggregations;
+                    // Only the replacement is posted.
+                    assert_eq!(attempts.len(), 2);
+                    assert!(attempts[0].attempted == attempted && attempts[0].rebuild);
+                    assert_eq!(attempts[1].circuit, Some(relayer::http_tests::PIX_1));
+                    assert_eq!(body["requestKey"], attempts[1].request_key);
+                    assert_eq!(body["circuitFamily"], "pix");
+                    *notes.lock() = attempts[1].emitted.clone();
+                    Some((
+                        200,
+                        serde_json::json!({"requestId":"versioned", "status":"included", "transactionHash":"0xabc"}),
+                    ))
+                }
+            })
+            .await;
+            let adapter = test_adapter(&state, server.url.clone())?;
+            prepare_recovery_fixture(&adapter)?;
+            {
+                let mut current = adapter.state.lock();
+                current.relay_aggregations[0].circuit = None;
+                current.relay_aggregations[0].attempted = attempted;
+                adapter.store.save(&current)?;
+            }
+            let builds = AtomicUsize::new(0);
+            let outcome = adapter
+                .reconcile_relay_aggregation_with(|| async {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    prepare_replacement_fixture(&adapter)
+                })
+                .await?
+                .unwrap();
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.request_id.as_deref(), Some("versioned"));
         }
         Ok(())
     }
@@ -3527,13 +6093,15 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("state.redb");
-        let mut state = RedbCurvyDepositState::open(&path)?;
+        let mut state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
         let database = Arc::new(parking_lot::Mutex::new(Some(state.shared_database())));
+        let sealer = state.sealer();
         let progress = Arc::new(AtomicUsize::new(0));
         let posts = Arc::new(AtomicUsize::new(0));
         let notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let server = relayer::http_tests::Server::new({
             let database = database.clone();
+            let sealer = sealer.clone();
             let progress = progress.clone();
             let posts = posts.clone();
             let notes = notes.clone();
@@ -3545,6 +6113,8 @@ mod tests {
                     posts.fetch_add(1, Ordering::SeqCst);
                     let store = RedbCurvySdkStore {
                         db: database.lock().as_ref().unwrap().clone(),
+                        sealer: sealer.clone(),
+                        failing_saves: Default::default(),
                     };
                     let attempts = store.load().unwrap().relay_aggregations;
                     assert_eq!(attempts.len(), 2);
@@ -3599,7 +6169,7 @@ mod tests {
             *database.lock() = None;
             drop(adapter);
             drop(state);
-            state = RedbCurvyDepositState::open(&path)?;
+            state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             *database.lock() = Some(state.shared_database());
             adapter = test_adapter(&state, server.url.clone())?;
             adapter.config.relay_timeout = std::time::Duration::ZERO;
@@ -3718,14 +6288,16 @@ mod tests {
         for (winner, lost_replacement_response) in [(0, false), (1, false), (0, true), (1, true)] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("state.redb");
-            let state = RedbCurvyDepositState::open(&path)?;
+            let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             let database = Arc::new(parking_lot::Mutex::new(Some(state.shared_database())));
+            let sealer = state.sealer();
             let chain_notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let finalized = Arc::new(AtomicBool::new(false));
             let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let builds = AtomicUsize::new(0);
             let server = relayer::http_tests::Server::new({
                 let database = database.clone();
+                let sealer = sealer.clone();
                 let chain_notes = chain_notes.clone();
                 let finalized = finalized.clone();
                 let sent = sent.clone();
@@ -3750,6 +6322,8 @@ mod tests {
                             // Every candidate's private outputs are durable before sending its proof.
                             let store = RedbCurvySdkStore {
                                 db: database.lock().as_ref().unwrap().clone(),
+                                sealer: sealer.clone(),
+                                failing_saves: Default::default(),
                             };
                             let durable = store.load().unwrap();
                             assert_eq!(durable.relay_aggregations.len(), 2);
@@ -3818,7 +6392,7 @@ mod tests {
             *database.lock() = None;
             drop(adapter);
             drop(state);
-            let state = RedbCurvyDepositState::open(&path)?;
+            let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             *database.lock() = Some(state.shared_database());
             let adapter = test_adapter(&state, server.url.clone())?;
             finalized.store(true, Ordering::SeqCst);
@@ -4041,6 +6615,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("transaction_hash");
         legacy.as_object_mut().unwrap().remove("last_status");
         legacy.as_object_mut().unwrap().remove("timeouts_without_progress");
+        legacy.as_object_mut().unwrap().remove("circuit");
         encoded["relay_aggregation"] = legacy;
         let write = adapter.store.db.begin_write()?;
         write
@@ -4054,6 +6629,7 @@ mod tests {
             adapter.state.lock().relay_aggregations[0].change
         );
         assert!(!recovered.relay_aggregations[0].rebuild);
+        assert!(recovered.relay_aggregations[0].circuit.is_none());
         assert_eq!(recovered.relay_aggregations[0].timeouts_without_progress, 0);
         assert!(recovered.relay_aggregations[0].last_status.is_none());
         adapter.store.save(&recovered)?;
@@ -4106,7 +6682,7 @@ mod tests {
             .await;
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("state.redb");
-            let state = RedbCurvyDepositState::open(&path)?;
+            let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             let mut adapter = test_adapter(&state, server.url.clone())?;
             if failure == "timeout" {
                 adapter.config.relay_timeout = std::time::Duration::ZERO;
@@ -4133,7 +6709,7 @@ mod tests {
 
             // The restarted process loads every output before checking status or retransmitting.
             recovering.store(true, Ordering::SeqCst);
-            let state = RedbCurvyDepositState::open(&path)?;
+            let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
             let adapter = test_adapter(&state, server.url.clone())?;
             adapter.reconcile_relay_aggregation().await?;
             let recovered = adapter.store.load()?;
@@ -4163,12 +6739,17 @@ mod tests {
         let landed = Arc::new(AtomicBool::new(false));
         let server = relayer::http_tests::Server::new({
             let db = state.shared_database();
+            let sealer = state.sealer();
             let landed = landed.clone();
             move |path, _| {
                 if path == "/graphql" {
                     return Some(note_status_response(landed.load(Ordering::SeqCst)));
                 }
-                let store = RedbCurvySdkStore { db: db.clone() };
+                let store = RedbCurvySdkStore {
+                    db: db.clone(),
+                    sealer: sealer.clone(),
+                    failing_saves: Default::default(),
+                };
                 let pending = store.load().unwrap().relay_aggregations.into_iter().next().unwrap();
                 assert!(pending.attempted);
                 assert!(!pending.inputs.is_empty());
@@ -4190,6 +6771,96 @@ mod tests {
         let adapter = test_adapter(&state, server.url.clone())?;
         adapter.reconcile_relay_aggregation().await?;
         assert_eq!(adapter.store.load()?.funding, vec![change]);
+        Ok(())
+    }
+
+    /// The relayer reports inclusion before the note source has indexed the outputs. The
+    /// aggregation landed, so it must complete rather than be reported as ambiguous.
+    #[tokio::test]
+    async fn relayed_aggregation_completes_when_the_note_source_lags_the_relayer() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let lookups = lookups.clone();
+            let submissions = submissions.clone();
+            move |path, _| {
+                if path == "/graphql" {
+                    // Unknown for the first two looks, indexed from the third.
+                    return Some(note_status_response(lookups.fetch_add(1, Ordering::SeqCst) >= 2));
+                }
+                if path == "/relay/submit" {
+                    submissions.fetch_add(1, Ordering::SeqCst);
+                }
+                Some((200, serde_json::json!({"requestId":"saved","status":"included"})))
+            }
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let (record, change) = prepare_recovery_fixture(&adapter)?;
+        let outcome = adapter.reconcile_relay_aggregation().await?;
+        assert!(outcome.is_some(), "the landed aggregation is reported as done");
+        assert!(lookups.load(Ordering::SeqCst) >= 3, "the outputs were looked for again");
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+        let durable = adapter.store.load()?;
+        assert!(durable.relay_aggregations.is_empty());
+        assert_eq!(durable.funding, vec![change]);
+        assert_eq!(
+            adapter.store.allocation(&record.id)?.unwrap().stage,
+            StoredAllocationStage::Completed
+        );
+        Ok(())
+    }
+
+    /// Outputs that stay unknown for every look still leave the aggregation ambiguous, and it
+    /// completes on a later call without being proved or posted again.
+    #[tokio::test]
+    async fn relayed_aggregation_stays_ambiguous_until_the_note_source_knows_its_outputs() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let indexed = Arc::new(AtomicBool::new(false));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let indexed = indexed.clone();
+            let lookups = lookups.clone();
+            let submissions = submissions.clone();
+            move |path, _| {
+                if path == "/graphql" {
+                    lookups.fetch_add(1, Ordering::SeqCst);
+                    return Some(note_status_response(indexed.load(Ordering::SeqCst)));
+                }
+                if path == "/relay/submit" {
+                    submissions.fetch_add(1, Ordering::SeqCst);
+                }
+                Some((200, serde_json::json!({"requestId":"saved","status":"included"})))
+            }
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let (record, change) = prepare_recovery_fixture(&adapter)?;
+        assert!(matches!(
+            adapter.reconcile_relay_aggregation().await,
+            Err(RsSdkCurvyAdapterError::AmbiguousAllocation)
+        ));
+        assert_eq!(lookups.load(Ordering::SeqCst), RELAY_OUTPUT_RETRIES + 1);
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 1);
+        assert_eq!(
+            adapter.store.allocation(&record.id)?.unwrap().stage,
+            StoredAllocationStage::Prepared
+        );
+
+        indexed.store(true, Ordering::SeqCst);
+        adapter.reconcile_relay_aggregation().await?;
+        let durable = adapter.store.load()?;
+        assert!(durable.relay_aggregations.is_empty());
+        assert_eq!(durable.funding, vec![change]);
+        assert_eq!(
+            adapter.store.allocation(&record.id)?.unwrap().stage,
+            StoredAllocationStage::Completed
+        );
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -4266,6 +6937,206 @@ mod tests {
         assert!(adapter.store.load()?.relay_aggregations.is_empty());
         assert!(adapter.store.allocation(&record.id)?.is_none());
         assert_eq!(adapter.store.load()?.funding, original);
+        Ok(())
+    }
+
+    fn cancellable(adapter: Adapter) -> (Adapter, crate::pix::strategy::PixDepositCancel) {
+        let cancel = crate::pix::strategy::PixDepositCancel::default();
+        adapter.attach_deposit_cancel(cancel.clone());
+        (adapter, cancel)
+    }
+
+    fn session_of(record: &StoredAllocation) -> anyhow::Result<HoprPseudonym> {
+        Ok(PixAddressId::try_from(&record.id[..])?.session_id())
+    }
+
+    /// Answers every lookup with "unknown"; any other request would be a submission.
+    async fn relayer_that_holds_nothing() -> relayer::http_tests::Server {
+        relayer::http_tests::Server::new(|path, _| {
+            if path == "/graphql" {
+                return Some(note_status_response(false));
+            }
+            let lookup = path.starts_with("/relay/intent/") || path.starts_with("/relay/submission/");
+            assert!(lookup, "a closed session's aggregation reached {path}");
+            Some((404, serde_json::Value::Null))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_closed_sessions_allocation_is_refused_before_its_proof() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| panic!("no request expected, got {path}")).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let (closed, closed_deposit) = prepared_record(7)?;
+        let (_, open_deposit) = prepared_record(8)?;
+        cancel.cancel_session(session_of(&closed)?);
+
+        let (client, endpoints) = adapter.client.get().unwrap();
+        let result = adapter
+            .allocate_chunk(client, endpoints, &[closed_deposit, open_deposit])
+            .await;
+
+        assert!(matches!(result, Err(RsSdkCurvyAdapterError::AllocationCancelled)));
+        assert!(
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(
+                RsSdkCurvyAdapterError::AllocationCancelled.into()
+            )
+            .moved_no_funds(),
+            "the open session's deposit is retried on its own"
+        );
+        assert!(matches!(
+            tag_after_submission(RsSdkCurvyAdapterError::AllocationCancelled),
+            RsSdkCurvyAdapterError::AfterSubmission { .. }
+        ));
+        Ok(())
+    }
+
+    /// A cancel made while the proof runs is seen under the journal's lock: nothing is journalled.
+    #[tokio::test]
+    async fn a_closed_sessions_proof_is_never_journalled() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| panic!("no request expected, got {path}")).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let record = stored_fixture(7)?;
+        cancel.cancel_session(session_of(&record)?);
+        let error = prepare_recovery_fixture_for(&adapter, record).unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref::<RsSdkCurvyAdapterError>(),
+            Some(RsSdkCurvyAdapterError::AllocationCancelled)
+        ));
+        let persisted = adapter.store.load()?;
+        assert!(persisted.relay_aggregations.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closed_sessions_aggregation_never_posted_is_discarded() -> anyhow::Result<()> {
+        let server = relayer_that_holds_nothing().await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let (record, _) = prepare_recovery_fixture(&adapter)?;
+        let original = adapter.store.load()?.funding;
+        cancel.cancel_session(session_of(&record)?);
+
+        assert!(adapter.reconcile_relay_aggregation().await?.is_none());
+
+        let persisted = adapter.store.load()?;
+        assert!(persisted.relay_aggregations.is_empty());
+        assert!(adapter.store.allocation(&record.id)?.is_none());
+        assert_eq!(persisted.funding, original, "its inputs stay spendable");
+        Ok(())
+    }
+
+    /// Holding a posted attempt back would block every later allocation; its nullifiers cap the cost.
+    #[tokio::test]
+    async fn a_closed_sessions_posted_aggregation_unknown_to_the_relayer_is_rebuilt() -> anyhow::Result<()> {
+        let server = relayer_that_holds_nothing().await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let (record, _) = prepare_recovery_fixture(&adapter)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[0].attempted = true;
+            current.relay_aggregations[0].request_id = Some("forgotten".to_owned());
+            adapter.store.save(&current)?;
+        }
+        cancel.cancel_session(session_of(&record)?);
+
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let error = adapter
+            .reconcile_relay_aggregation_with(|| async {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                prepare_replacement_fixture(&adapter)?;
+                // Stops before the replacement's POST, which this relayer refuses to see.
+                Err(RsSdkCurvyAdapterError::RelayAttemptLimit)
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, RsSdkCurvyAdapterError::RelayAttemptLimit), "{error}");
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1, "not wedged");
+        let attempts = adapter.store.load()?.relay_aggregations;
+        assert_eq!(attempts.len(), 2, "the replacement is journalled");
+        assert_eq!(attempts[1].allocation_ids, vec![record.id]);
+        Ok(())
+    }
+
+    /// An uncertain POST may still land; replaying the same proof adds nothing to what it already pays.
+    #[tokio::test]
+    async fn a_closed_sessions_uncertain_post_unknown_to_the_relayer_is_replayed() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = RedbCurvyDepositState::in_memory()?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let notes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let notes = notes.clone();
+            let posts = posts.clone();
+            move |path, body| {
+                if path == "/graphql" {
+                    return Some(recovery_chain_response(&body, &notes.lock(), true));
+                }
+                if path.starts_with("/relay/intent/") {
+                    return Some((404, serde_json::json!({"error":"not found"})));
+                }
+                assert_eq!(path, "/relay/submit");
+                posts.fetch_add(1, Ordering::SeqCst);
+                let attempts = store.load().unwrap().relay_aggregations;
+                assert_eq!(attempts.len(), 1, "the original proof, not a replacement");
+                assert_eq!(body["requestKey"], attempts[0].request_key);
+                *notes.lock() = attempts[0].emitted.clone();
+                Some((
+                    200,
+                    serde_json::json!({"requestId":"replayed", "status":"included", "transactionHash":"0xabc"}),
+                ))
+            }
+        })
+        .await;
+        let (adapter, cancel) = cancellable(test_adapter(&state, server.url.clone())?);
+        let (record, _) = prepare_recovery_fixture(&adapter)?;
+        {
+            // The first POST answered 503: attempted, but no request id saved.
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[0].attempted = true;
+            adapter.store.save(&current)?;
+        }
+        cancel.cancel_session(session_of(&record)?);
+
+        let outcome = adapter.reconcile_relay_aggregation().await?;
+
+        assert_eq!(outcome.unwrap().request_id.as_deref(), Some("replayed"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closed_sessions_crash_left_operator_aggregation_is_retried() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let (record, _) = prepared_record(7)?;
+        let attempt = operator_attempt(&[20], 13, &[7], vec![record.id])?;
+        let mut persisted = store.load()?;
+        persisted.funding = attempt.inputs.clone();
+        persisted.operator_aggregations = vec![attempt.clone()];
+        store.save_update(&persisted, std::slice::from_ref(&record), &[])?;
+
+        let server = relayer::http_tests::Server::new(|_, body| Some(recovery_chain_response(&body, &[], true))).await;
+        let (adapter, cancel) = cancellable(operator_adapter(&state, server.url.clone())?);
+        cancel.cancel_session(session_of(&record)?);
+        let retried = std::sync::atomic::AtomicBool::new(false);
+        adapter
+            .reconcile_operator_aggregation_with(|| async {
+                retried.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+
+        assert!(
+            retried.load(std::sync::atomic::Ordering::SeqCst),
+            "a stuck attempt would block every allocation"
+        );
         Ok(())
     }
 
@@ -4483,9 +7354,9 @@ mod tests {
             let submissions = Arc::new(AtomicUsize::new(0));
             let shielder: DirectShielder = {
                 let submissions = submissions.clone();
-                Arc::new(move |_, _, _, _, _, _| {
+                Arc::new(move |_, _, _| {
                     submissions.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async { Ok(()) })
+                    Box::pin(async { Ok(confirmed_shield()) })
                 })
             };
             let mut adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
@@ -4497,7 +7368,11 @@ mod tests {
                 .shield_router = router;
 
             let error = adapter
-                .ensure_funded(HoprBalance::from(U256::from(7_u8)), Address::from([9_u8; 20]))
+                .fund(
+                    HoprBalance::from(U256::from(7_u8)),
+                    Address::from([9_u8; 20]),
+                    ShieldResend::AfterGrace,
+                )
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
@@ -4565,15 +7440,20 @@ mod tests {
         persisted.direct_shield_in_flight = Some(StoredDirectShield {
             note: StoredNote::from(&note),
             gross: "7".to_owned(),
+            submission: ShieldSubmission::NotSubmitted,
+            from_block: None,
         });
         store.save(&persisted)?;
 
         let server = relayer::http_tests::Server::new(move |path, body| {
             assert_eq!(path, "/graphql");
             let query = body["query"].as_str().unwrap();
+            if let Some(response) = feeless_empty_index_response(query) {
+                return Some(response);
+            }
             assert!(
                 query.contains("curvyNoteStatus"),
-                "only the note's status is needed to record a landed shield, not {query}"
+                "only the chain's notes are needed to record a landed shield, not {query}"
             );
             Some(note_status_response(true))
         })
@@ -4581,9 +7461,9 @@ mod tests {
         let submissions = Arc::new(AtomicUsize::new(0));
         let shielder: DirectShielder = {
             let submissions = submissions.clone();
-            Arc::new(move |_, _, _, _, _, _| {
+            Arc::new(move |_, _, _| {
                 submissions.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(()) })
+                Box::pin(async { Ok(confirmed_shield()) })
             })
         };
         let mut adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
@@ -4595,7 +7475,11 @@ mod tests {
             .shield_router = None;
 
         adapter
-            .ensure_funded(HoprBalance::from(U256::from(7_u8)), Address::from([9_u8; 20]))
+            .fund(
+                HoprBalance::from(U256::from(7_u8)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
             .await?;
         let stored = store.load()?;
         assert_eq!(
@@ -4605,6 +7489,1436 @@ mod tests {
         );
         assert!(stored.direct_shield_in_flight.is_none(), "the journal is settled");
         assert_eq!(submissions.load(Ordering::SeqCst), 0, "the Safe sent nothing");
+        Ok(())
+    }
+
+    /// A shield that is not journalled is a new one, and the requested amount sizes it.
+    #[tokio::test]
+    async fn a_fresh_direct_shield_sends_the_requested_amount() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let landed = Arc::new(AtomicBool::new(false));
+        let sent_gross = Arc::new(AtomicU64::new(0));
+        let server = relayer::http_tests::Server::new({
+            let landed = landed.clone();
+            move |path, body| {
+                assert_eq!(path, "/graphql");
+                let query = body["query"].as_str().unwrap();
+                if query.contains("curvyVaultFees") {
+                    return Some((
+                        200,
+                        serde_json::json!({ "data": {
+                            "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                            "curvyAggregatorFees": {
+                                "__typename": "CurvyAggregatorFees",
+                                "protocolFeePerThousand": "0",
+                                "commitmentFeeRoot": "0x01",
+                                "feeNotePublicKey": ["1", "2"],
+                            },
+                            "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": "0" },
+                        }}),
+                    ));
+                }
+                if query.contains("curvyVaultToken") {
+                    return Some(vault_token_response(&"03".repeat(20)));
+                }
+                if let Some(response) = feeless_empty_index_response(query) {
+                    return Some(response);
+                }
+                assert!(query.contains("curvyNoteStatus"), "{query}");
+                Some(note_status_response(landed.load(Ordering::SeqCst)))
+            }
+        })
+        .await;
+        let shielder: DirectShielder = {
+            let landed = landed.clone();
+            let sent_gross = sent_gross.clone();
+            Arc::new(move |_, _, gross| {
+                sent_gross.store(gross as u64, Ordering::SeqCst);
+                landed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(confirmed_shield()) })
+            })
+        };
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(100_u8)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+
+        assert_eq!(sent_gross.load(Ordering::SeqCst), 100);
+        let stored = RedbCurvySdkStore::new(&state)?.load()?;
+        assert_eq!(stored.funding.len(), 1);
+        assert!(stored.direct_shield_in_flight.is_none(), "the journal is settled");
+        Ok(())
+    }
+
+    /// An aggregator that answers note-status reads from `landed` and counts them.
+    async fn note_status_server(
+        landed: &Arc<std::sync::atomic::AtomicBool>,
+        reads: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> relayer::http_tests::Server {
+        use std::sync::atomic::Ordering;
+        let (landed, reads) = (landed.clone(), reads.clone());
+        relayer::http_tests::Server::new(move |path, body| {
+            assert_eq!(path, "/graphql");
+            let query = body["query"].as_str().unwrap();
+            if let Some(response) = feeless_empty_index_response(query) {
+                return Some(response);
+            }
+            if query.contains("curvyVaultToken") {
+                return Some(vault_token_response(&"03".repeat(20)));
+            }
+            assert!(query.contains("curvyNoteStatus"), "{query}");
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some(note_status_response(landed.load(Ordering::SeqCst)))
+        })
+        .await
+    }
+
+    /// What a scripted shielder does with one submission.
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        /// Refused before anything was broadcast.
+        Refuse,
+        /// Mined and failed.
+        Revert,
+        /// No answer: the note does not land, as far as anyone can tell.
+        Unconfirmed,
+        /// No answer, after a wait of real time over a second: the call and the outcome differ.
+        SlowUnconfirmed,
+        /// Confirmed, and the note lands.
+        Confirm,
+    }
+
+    /// A shielder that counts its submissions and answers each from `script`, then confirms.
+    fn scripted_shielder(
+        landed: &Arc<std::sync::atomic::AtomicBool>,
+        submissions: &Arc<std::sync::atomic::AtomicUsize>,
+        script: Vec<Outcome>,
+    ) -> DirectShielder {
+        use std::sync::atomic::Ordering;
+        let (landed, submissions) = (landed.clone(), submissions.clone());
+        Arc::new(move |_, _, _| {
+            let attempt = submissions.fetch_add(1, Ordering::SeqCst);
+            match script.get(attempt).copied().unwrap_or(Outcome::Confirm) {
+                Outcome::Refuse => {
+                    Box::pin(async { Err(ShieldFailure::NotSubmitted("the Safe holds too little".to_owned())) })
+                }
+                Outcome::Revert => Box::pin(async {
+                    Err(ShieldFailure::Reverted {
+                        reason: "reverted".to_owned(),
+                    })
+                }),
+                Outcome::Unconfirmed => {
+                    Box::pin(async { Err(ShieldFailure::Unconfirmed("tracking timed out".to_owned())) })
+                }
+                Outcome::SlowUnconfirmed => Box::pin(async {
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                    Err(ShieldFailure::Unconfirmed("tracking timed out".to_owned()))
+                }),
+                Outcome::Confirm => {
+                    landed.store(true, Ordering::SeqCst);
+                    Box::pin(async { Ok(confirmed_shield()) })
+                }
+            }
+        })
+    }
+
+    fn journal_direct_shield(
+        state: &RedbCurvyDepositState,
+        gross: &str,
+        submission: Option<ShieldSubmission>,
+    ) -> anyhow::Result<(OwnedNote, RedbCurvySdkStore)> {
+        let note = Adapter::owned_note(&fixture(7))?;
+        let store = RedbCurvySdkStore::new(state)?;
+        let mut persisted = store.load()?;
+        let mut journal = serde_json::json!({ "note": StoredNote::from(&note), "gross": gross });
+        if let Some(submission) = submission {
+            journal["submission"] = serde_json::to_value(submission)?;
+        }
+        // Through JSON, so that a journal without the field is exactly what a legacy one is.
+        persisted.direct_shield_in_flight = Some(serde_json::from_value(journal)?);
+        store.save(&persisted)?;
+        Ok((note, store))
+    }
+
+    /// The harness the shield tests share: a journalled shield, an aggregator, a scripted shielder.
+    struct ShieldRig {
+        state: RedbCurvyDepositState,
+        note: OwnedNote,
+        store: RedbCurvySdkStore,
+        landed: Arc<std::sync::atomic::AtomicBool>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        submissions: Arc<std::sync::atomic::AtomicUsize>,
+        adapter: Adapter,
+        _server: relayer::http_tests::Server,
+    }
+
+    async fn shield_rig(
+        gross: &str,
+        submission: Option<ShieldSubmission>,
+        note_is_there: bool,
+        script: Vec<Outcome>,
+    ) -> anyhow::Result<ShieldRig> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let state = RedbCurvyDepositState::in_memory()?;
+        let (note, store) = journal_direct_shield(&state, gross, submission)?;
+        let (landed, reads, submissions) = (
+            Arc::new(AtomicBool::new(note_is_there)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let server = note_status_server(&landed, &reads).await;
+        let shielder = scripted_shielder(&landed, &submissions, script);
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+        Ok(ShieldRig {
+            state,
+            note,
+            store,
+            landed,
+            reads,
+            submissions,
+            adapter,
+            _server: server,
+        })
+    }
+
+    impl ShieldRig {
+        async fn fund(&self) -> Result<(), RsSdkCurvyAdapterError> {
+            self.fund_with(ShieldResend::AfterGrace).await
+        }
+
+        async fn fund_with(&self, resend: ShieldResend) -> Result<(), RsSdkCurvyAdapterError> {
+            self.adapter
+                .fund(HoprBalance::from(U256::from(7_u8)), Address::from([9_u8; 20]), resend)
+                .await
+        }
+
+        fn sent(&self) -> usize {
+            self.submissions.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn journal(&self) -> anyhow::Result<Option<ShieldSubmission>> {
+            Ok(self
+                .store
+                .load()?
+                .direct_shield_in_flight
+                .map(|stored| stored.submission))
+        }
+    }
+
+    /// A refusal before anything was broadcast moves nothing and wedges nothing: the next funding
+    /// sends.
+    #[tokio::test]
+    async fn a_refused_direct_shield_is_sent_again() -> anyhow::Result<()> {
+        let rig = shield_rig("7", Some(ShieldSubmission::NotSubmitted), false, vec![Outcome::Refuse]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(matches!(error, RsSdkCurvyAdapterError::Funding(_)), "{error}");
+        assert_eq!(rig.journal()?, Some(ShieldSubmission::NotSubmitted));
+
+        rig.fund().await?;
+        assert_eq!(rig.sent(), 2);
+        assert_eq!(rig.store.load()?.funding, vec![StoredNote::from(&rig.note)]);
+        Ok(())
+    }
+
+    /// A transaction the chain rejected did not move the float either.
+    #[tokio::test]
+    async fn a_reverted_direct_shield_is_sent_again() -> anyhow::Result<()> {
+        let rig = shield_rig("7", Some(ShieldSubmission::NotSubmitted), false, vec![Outcome::Revert]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(matches!(error, RsSdkCurvyAdapterError::Funding(_)), "{error}");
+        assert_eq!(rig.journal()?, Some(ShieldSubmission::NotSubmitted));
+
+        rig.fund().await?;
+        assert_eq!(rig.sent(), 2);
+        Ok(())
+    }
+
+    /// A transaction with no answer may still land: it is waited for through its grace, looked for
+    /// on every funding, and only sent again after it.
+    #[tokio::test]
+    async fn an_unconfirmed_direct_shield_settles_before_it_is_sent_again() -> anyhow::Result<()> {
+        let rig = shield_rig(
+            "7",
+            Some(ShieldSubmission::NotSubmitted),
+            false,
+            vec![Outcome::Unconfirmed, Outcome::Confirm],
+        )
+        .await?;
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { gross: 7, .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&note_id(&rig.note)), "{error}");
+        assert!(matches!(
+            rig.journal()?,
+            Some(ShieldSubmission::Unknown { since: Some(_) })
+        ));
+
+        // Within the grace: looked for, not sent.
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { .. }),
+            "{error}"
+        );
+        assert_eq!(rig.sent(), 1, "nothing is sent within the grace");
+
+        // Past it, from the journal's own `since`.
+        let mut persisted = rig.store.load()?;
+        persisted.direct_shield_in_flight.as_mut().unwrap().submission = ShieldSubmission::Unknown {
+            since: Some(unix_now().unwrap() - 3600),
+        };
+        rig.store.save(&persisted)?;
+        // The adapter reads its own copy of the state: a restarted one picks the journal up.
+        let restarted = {
+            let server = note_status_server(&rig.landed, &rig.reads).await;
+            let shielder = scripted_shielder(&rig.landed, &rig.submissions, vec![Outcome::Confirm; 3]);
+            (
+                test_adapter_with_shielder(&rig.state, server.url.clone(), Some(shielder))?,
+                server,
+            )
+        };
+        restarted
+            .0
+            .fund(
+                HoprBalance::from(U256::from(7_u8)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        assert_eq!(rig.sent(), 2, "sent again once the grace was over");
+        assert!(
+            rig.store.load()?.direct_shield_in_flight.is_none(),
+            "the journal is settled"
+        );
+        Ok(())
+    }
+
+    /// The grace runs from when the outcome arrived, not from when the call was made: the
+    /// sequencer's queue and the connector's tracking window come in between.
+    #[tokio::test]
+    async fn an_unconfirmed_direct_shield_is_dated_from_its_outcome() -> anyhow::Result<()> {
+        let rig = shield_rig(
+            "7",
+            Some(ShieldSubmission::NotSubmitted),
+            false,
+            vec![Outcome::SlowUnconfirmed],
+        )
+        .await?;
+        let before = unix_now().unwrap();
+
+        let error = rig.fund().await.unwrap_err();
+
+        let Some(ShieldSubmission::Unknown { since: Some(since) }) = rig.journal()? else {
+            panic!("journalled as unknown: {error}");
+        };
+        assert!(
+            since > before,
+            "dated from the outcome ({since}), not the call ({before})"
+        );
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { since: Some(reported), .. } if reported == since),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A transaction confirmed on chain is not sent again while the aggregator may be indexing its
+    /// note: it is read once per funding, and the shield settles when the aggregator catches up.
+    /// Past the grace the note's absence is taken for a failed inner call of the Safe, and it is
+    /// sent again.
+    #[tokio::test]
+    async fn a_confirmed_direct_shield_with_no_note_is_not_resent_within_its_grace() -> anyhow::Result<()> {
+        let tx = confirmed_shield().tx;
+        let at = Some(unix_now().unwrap());
+        let submitted = ShieldSubmission::Submitted { tx: tx.clone(), at };
+        let rig = shield_rig("7", Some(submitted.clone()), false, vec![]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { gross: 7, .. }),
+            "{error}"
+        );
+        let grace = rig.adapter.config.direct_shield_settle_grace.as_secs();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { resend_after, .. }
+                    if resend_after == at.map(|at| at + grace)
+            ),
+            "the error says when the grace ends: {error}"
+        );
+        assert!(error.to_string().contains(&tx), "{error}");
+        assert_eq!(rig.sent(), 0, "nothing is sent within the grace");
+        assert_eq!(
+            rig.reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one read per funding"
+        );
+        assert_eq!(rig.journal()?, Some(submitted));
+
+        rig.landed.store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.fund().await?;
+        assert_eq!(rig.sent(), 0);
+        assert_eq!(rig.store.load()?.funding, vec![StoredNote::from(&rig.note)]);
+        Ok(())
+    }
+
+    /// Past the grace — or with no time recorded — a confirmed shield whose note never appeared is
+    /// treated as a failed inner call, and sent again.
+    #[tokio::test]
+    async fn a_confirmed_direct_shield_with_no_note_is_resent_after_its_grace() -> anyhow::Result<()> {
+        for at in [Some(unix_now().unwrap() - 3600), None] {
+            let rig = shield_rig(
+                "7",
+                Some(ShieldSubmission::Submitted {
+                    tx: confirmed_shield().tx,
+                    at,
+                }),
+                false,
+                vec![],
+            )
+            .await?;
+
+            rig.fund().await?;
+
+            assert_eq!(rig.sent(), 1, "sent again, {at:?}");
+            assert_eq!(rig.store.load()?.funding, vec![StoredNote::from(&rig.note)]);
+        }
+        Ok(())
+    }
+
+    /// A transaction confirmed on chain whose note is there is simply recorded.
+    #[tokio::test]
+    async fn a_confirmed_direct_shield_is_recorded_without_sending() -> anyhow::Result<()> {
+        let rig = shield_rig(
+            "7",
+            Some(ShieldSubmission::Submitted {
+                tx: confirmed_shield().tx,
+                at: None,
+            }),
+            true,
+            vec![],
+        )
+        .await?;
+
+        rig.fund().await?;
+
+        assert_eq!(rig.sent(), 0);
+        assert_eq!(rig.store.load()?.funding, vec![StoredNote::from(&rig.note)]);
+        Ok(())
+    }
+
+    /// A shield whose booking does not reach the disk is still in flight, in memory as on disk: the
+    /// retry resumes it, finds its note and books it, rather than reading a journal with nothing in
+    /// flight and shielding a second time for the one failure.
+    #[tokio::test]
+    async fn a_shield_whose_booking_is_not_saved_stays_in_flight() -> anyhow::Result<()> {
+        let rig = shield_rig("7", Some(ShieldSubmission::NotSubmitted), true, vec![]).await?;
+        rig.adapter
+            .store
+            .failing_saves
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(error.to_string().contains("the test failed this save"), "{error}");
+        {
+            let live = rig.adapter.state.lock();
+            assert!(
+                live.direct_shield_in_flight.is_some(),
+                "still in flight in memory, not booked"
+            );
+            assert!(live.funding.is_empty(), "nothing booked in memory");
+        }
+        assert!(rig.journal()?.is_some(), "still in flight on disk");
+
+        rig.fund().await?;
+        assert_eq!(rig.sent(), 0, "the note was there: nothing was sent, either time");
+        assert_eq!(
+            rig.store.load()?.funding,
+            vec![StoredNote::from(&rig.note)],
+            "the one shield, booked once"
+        );
+        assert!(rig.journal()?.is_none(), "settled");
+        Ok(())
+    }
+
+    /// A journal from before the submission was recorded reads as unknown, with no time: the chain
+    /// is looked at first, and the Safe sends only if the note is not there.
+    #[tokio::test]
+    async fn a_legacy_direct_shield_journal_is_looked_for_before_it_is_sent() -> anyhow::Result<()> {
+        for note_is_there in [true, false] {
+            let rig = shield_rig("7", None, note_is_there, vec![]).await?;
+            assert_eq!(
+                rig.journal()?,
+                Some(ShieldSubmission::Unknown { since: None }),
+                "a missing field is unknown"
+            );
+
+            rig.fund().await?;
+
+            assert_eq!(
+                rig.sent(),
+                usize::from(!note_is_there),
+                "sent only when the note was not there"
+            );
+            assert_eq!(rig.store.load()?.funding, vec![StoredNote::from(&rig.note)]);
+        }
+        Ok(())
+    }
+
+    /// A retry within one funding only looks for a direct shield, however far past its grace it
+    /// is: it never sends again, and leaves the journal as it was for the next funding, whose first
+    /// attempt decides.
+    #[tokio::test]
+    async fn an_observe_only_attempt_never_sends_a_direct_shield_again() -> anyhow::Result<()> {
+        let past = Some(unix_now().unwrap() - 3600);
+        for submission in [
+            ShieldSubmission::Unknown { since: past },
+            ShieldSubmission::Unknown { since: None },
+            ShieldSubmission::Submitted {
+                tx: confirmed_shield().tx,
+                at: past,
+            },
+        ] {
+            let rig = shield_rig("7", Some(submission.clone()), false, vec![Outcome::Confirm]).await?;
+
+            let error = rig.fund_with(ShieldResend::ObserveOnly).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RsSdkCurvyAdapterError::ShieldSettling { gross: 7, .. }
+                        | RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { gross: 7, .. }
+                ),
+                "{submission:?}: {error}"
+            );
+            assert_eq!(rig.sent(), 0, "a retry does not send again: {submission:?}");
+            assert_eq!(rig.journal()?, Some(submission.clone()), "left for the next funding");
+
+            rig.fund().await?;
+            assert_eq!(rig.sent(), 1, "the next funding sends: {submission:?}");
+        }
+        Ok(())
+    }
+
+    /// As for a direct shield, the portal shield's journal is authoritative: a different amount
+    /// or recovery address resumes it rather than refusing it.
+    #[tokio::test]
+    async fn a_journalled_portal_shield_is_resumed_with_its_own_amount() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let note = Adapter::owned_note(&fixture(7))?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let mut persisted = store.load()?;
+        persisted.shield_in_flight = Some(StoredShield {
+            note: StoredNote::from(&note),
+            gross: "7".to_owned(),
+            recovery: format!("0x{}", "aa".repeat(20)),
+            portal_address: format!("0x{}", "bb".repeat(20)),
+            stage: StoredShieldStage::Funded,
+            submission: ShieldSubmission::NotSubmitted,
+            from_block: None,
+            deployed: None,
+        });
+        store.save(&persisted)?;
+        let server = relayer::http_tests::Server::new(|path, body| {
+            assert_eq!(path, "/graphql");
+            let query = body["query"].as_str().unwrap();
+            if let Some(response) = feeless_empty_index_response(query) {
+                return Some(response);
+            }
+            assert!(query.contains("curvyNoteStatus"), "{query}");
+            Some(note_status_response(true))
+        })
+        .await;
+        let mut adapter = test_adapter(&state, server.url.clone())?;
+        adapter.config.shielding = CurvyShielding::Portal;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(8_u8)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+
+        let stored = store.load()?;
+        assert_eq!(
+            stored.funding,
+            vec![StoredNote::from(&note)],
+            "the journalled shield landed"
+        );
+        assert!(stored.shield_in_flight.is_none(), "the journal is settled");
+        Ok(())
+    }
+
+    /// What the portal tests share: a journalled portal shield at `stage`, and an aggregator that
+    /// knows no note and reports `portal_balance` for the portal.
+    struct PortalRig {
+        _state: RedbCurvyDepositState,
+        store: RedbCurvySdkStore,
+        portal_balance: Arc<std::sync::atomic::AtomicU64>,
+        adapter: Adapter,
+        _server: relayer::http_tests::Server,
+    }
+
+    async fn portal_rig(
+        stage: StoredShieldStage,
+        submission: ShieldSubmission,
+        funder: PortalFunder,
+    ) -> anyhow::Result<PortalRig> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let state = RedbCurvyDepositState::in_memory()?;
+        let note = Adapter::owned_note(&fixture(7))?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let mut persisted = store.load()?;
+        persisted.shield_in_flight = Some(StoredShield {
+            note: StoredNote::from(&note),
+            gross: "7".to_owned(),
+            recovery: format!("0x{}", "aa".repeat(20)),
+            portal_address: format!("0x{}", "bb".repeat(20)),
+            stage,
+            submission,
+            from_block: None,
+            deployed: None,
+        });
+        store.save(&persisted)?;
+        let portal_balance = Arc::new(AtomicU64::new(0));
+        let balance = portal_balance.clone();
+        let server = relayer::http_tests::Server::new(move |path, body| {
+            assert_eq!(path, "/graphql");
+            let query = body["query"].as_str().unwrap();
+            if query.contains("hoprBalance") {
+                return Some((
+                    200,
+                    serde_json::json!({"data":{
+                        "hoprBalance":{
+                            "__typename":"HoprBalance",
+                            "address":format!("0x{}", "bb".repeat(20)),
+                            "balance":format!("0.{:018} wxHOPR", balance.load(Ordering::SeqCst)),
+                        },
+                        "chainInfo":{
+                            "__typename":"ChainInfo",
+                            "contractAddresses":serde_json::json!({"token": format!("0x{}", "03".repeat(20))}).to_string(),
+                        },
+                    }}),
+                ));
+            }
+            if let Some(response) = feeless_empty_index_response(query) {
+                return Some(response);
+            }
+            assert!(query.contains("curvyNoteStatus"), "{query}");
+            Some(note_status_response(false))
+        })
+        .await;
+        let mut adapter = test_adapter(&state, server.url.clone())?;
+        adapter.config.shielding = CurvyShielding::Portal;
+        adapter.funder = funder;
+        Ok(PortalRig {
+            _state: state,
+            store,
+            portal_balance,
+            adapter,
+            _server: server,
+        })
+    }
+
+    impl PortalRig {
+        async fn fund(&self) -> Result<(), RsSdkCurvyAdapterError> {
+            self.fund_with(ShieldResend::AfterGrace).await
+        }
+
+        async fn fund_with(&self, resend: ShieldResend) -> Result<(), RsSdkCurvyAdapterError> {
+            self.adapter
+                .fund(HoprBalance::from(U256::from(7_u8)), Address::from([9_u8; 20]), resend)
+                .await
+        }
+
+        fn stage(&self) -> anyhow::Result<Option<StoredShieldStage>> {
+            Ok(self.store.load()?.shield_in_flight.map(|stored| stored.stage))
+        }
+    }
+
+    /// The Safe's transfer to the portal is journalled by the task that makes it, not by the
+    /// caller that awaits it: a caller dropped between the transfer and the write would otherwise
+    /// leave the journal not knowing it happened, and a retry would fund the portal twice. The
+    /// retry reads the portal, finds it funded, and moves on without the Safe.
+    #[tokio::test]
+    async fn a_portal_funding_is_journalled_even_if_the_caller_is_dropped() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let funder: PortalFunder = {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            Arc::new(move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
+                Box::pin(async move {
+                    gate.notified().await;
+                    Ok(confirmed_shield())
+                })
+            })
+        };
+        let rig = portal_rig(StoredShieldStage::Prepared, ShieldSubmission::NotSubmitted, funder).await?;
+
+        // The caller gives up while the transfer is in flight.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), rig.fund())
+                .await
+                .is_err()
+        );
+        assert_eq!(rig.stage()?, Some(StoredShieldStage::Prepared), "still in flight");
+        rig.portal_balance.store(7, Ordering::SeqCst);
+        gate.notify_one();
+        for _ in 0..100 {
+            if matches!(submission_of(&rig)?, Some(ShieldSubmission::Submitted { .. })) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            matches!(submission_of(&rig)?, Some(ShieldSubmission::Submitted { .. })),
+            "the task journalled the confirmation"
+        );
+
+        // Whatever the retry goes on to do, it does not fund the portal again.
+        let _ = rig.fund().await;
+        assert_eq!(
+            rig.stage()?,
+            Some(StoredShieldStage::Funded),
+            "the balance read says funded"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the portal is funded once");
+        Ok(())
+    }
+
+    /// A portal funder that counts its transfers and answers each from `script`, then confirms. A
+    /// confirmed transfer leaves `gross` in the portal when `lands` says so.
+    fn scripted_funder(
+        portal_balance: &Arc<std::sync::atomic::AtomicU64>,
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+        lands: bool,
+        script: Vec<Outcome>,
+    ) -> PortalFunder {
+        use std::sync::atomic::Ordering;
+        let (balance, calls) = (portal_balance.clone(), calls.clone());
+        Arc::new(move |_, _| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            match script.get(attempt).copied().unwrap_or(Outcome::Confirm) {
+                Outcome::Refuse => {
+                    Box::pin(async { Err(ShieldFailure::NotSubmitted("the Safe holds too little".to_owned())) })
+                }
+                Outcome::Revert => Box::pin(async {
+                    Err(ShieldFailure::Reverted {
+                        reason: "reverted".to_owned(),
+                    })
+                }),
+                Outcome::Unconfirmed | Outcome::SlowUnconfirmed => {
+                    Box::pin(async { Err(ShieldFailure::Unconfirmed("tracking timed out".to_owned())) })
+                }
+                Outcome::Confirm => {
+                    if lands {
+                        balance.store(7, Ordering::SeqCst);
+                    }
+                    Box::pin(async { Ok(confirmed_shield()) })
+                }
+            }
+        })
+    }
+
+    /// A portal rig around a scripted funder; `lands` is whether its confirmed transfers show in
+    /// the portal's balance.
+    async fn scripted_portal_rig(
+        submission: ShieldSubmission,
+        lands: bool,
+        script: Vec<Outcome>,
+    ) -> anyhow::Result<(PortalRig, Arc<std::sync::atomic::AtomicUsize>)> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let placeholder: PortalFunder = Arc::new(|_, _| Box::pin(async { panic!("unexpected funding call") }));
+        let mut rig = portal_rig(StoredShieldStage::Prepared, submission, placeholder).await?;
+        // Built after the rig, for the balance its aggregator reports.
+        rig.adapter.funder = scripted_funder(&rig.portal_balance, &calls, lands, script);
+        Ok((rig, calls))
+    }
+
+    fn submission_of(rig: &PortalRig) -> anyhow::Result<Option<ShieldSubmission>> {
+        Ok(rig.store.load()?.shield_in_flight.map(|stored| stored.submission))
+    }
+
+    /// A refusal before anything was broadcast moves nothing and wedges nothing: the next funding
+    /// sends, as for a direct shield.
+    #[tokio::test]
+    async fn a_refused_portal_funding_is_sent_again() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) = scripted_portal_rig(ShieldSubmission::NotSubmitted, true, vec![Outcome::Refuse]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+
+        assert!(matches!(error, RsSdkCurvyAdapterError::Funding(_)), "{error}");
+        assert_eq!(submission_of(&rig)?, Some(ShieldSubmission::NotSubmitted));
+        assert_eq!(rig.stage()?, Some(StoredShieldStage::Prepared));
+        let _ = rig.fund().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "sent again");
+        Ok(())
+    }
+
+    /// A transaction the chain rejected moved nothing either.
+    #[tokio::test]
+    async fn a_reverted_portal_funding_is_sent_again() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) = scripted_portal_rig(ShieldSubmission::NotSubmitted, true, vec![Outcome::Revert]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+
+        assert!(matches!(error, RsSdkCurvyAdapterError::Funding(_)), "{error}");
+        assert_eq!(submission_of(&rig)?, Some(ShieldSubmission::NotSubmitted));
+        let _ = rig.fund().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "sent again");
+        Ok(())
+    }
+
+    /// A transfer with no answer may still land: it is waited for within the grace, and sent
+    /// again once the grace is over.
+    #[tokio::test]
+    async fn an_unconfirmed_portal_funding_settles_within_the_grace_and_is_reported_unresolved_after_it()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) =
+            scripted_portal_rig(ShieldSubmission::NotSubmitted, true, vec![Outcome::Unconfirmed]).await?;
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { .. }),
+            "{error}"
+        );
+        assert!(matches!(
+            submission_of(&rig)?,
+            Some(ShieldSubmission::Unknown { since: Some(_) })
+        ));
+
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { .. }),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "not sent again within the grace");
+
+        // The grace is over.
+        journal_submission(
+            &rig.adapter.state,
+            &rig.store,
+            ShieldJournal::Portal,
+            ShieldSubmission::Unknown {
+                since: Some(unix_now().unwrap() - 3600),
+            },
+        )?;
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::PortalFundingUnresolved { tx: None, .. }),
+            "{error}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "not sent again: the first copy may still land"
+        );
+        Ok(())
+    }
+
+    /// A pre-upgrade journal has no record of a submission: the portal is looked at before the
+    /// Safe sends, and not sent to when it already holds the funds.
+    #[tokio::test]
+    async fn a_legacy_portal_journal_is_looked_at_before_it_is_sent() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        for funded in [true, false] {
+            let (rig, calls) = scripted_portal_rig(ShieldSubmission::Unknown { since: None }, true, vec![]).await?;
+            rig.portal_balance.store(if funded { 7 } else { 0 }, Ordering::SeqCst);
+            let _ = rig.fund().await;
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(!funded));
+            assert_eq!(rig.stage()?, Some(StoredShieldStage::Funded));
+        }
+        Ok(())
+    }
+
+    /// As for a direct shield, a retry within one funding never funds the portal again: a journal
+    /// with no time for its transfer is sent again by the next funding only.
+    #[tokio::test]
+    async fn an_observe_only_attempt_never_funds_the_portal_again() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) = scripted_portal_rig(ShieldSubmission::Unknown { since: None }, true, vec![]).await?;
+
+        let error = rig.fund_with(ShieldResend::ObserveOnly).await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldSettling { gross: 7, .. }),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a retry does not send again");
+        assert_eq!(submission_of(&rig)?, Some(ShieldSubmission::Unknown { since: None }));
+
+        let _ = rig.fund().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the next funding sends");
+        Ok(())
+    }
+
+    /// A confirmed transfer whose balance reads zero may be the read being behind: it is waited
+    /// for, never sent again within the grace, and funded once the read shows the balance. The
+    /// stage stays `Prepared` meanwhile, because only a balance read says the portal is funded.
+    #[tokio::test]
+    async fn a_confirmed_portal_funding_that_reads_empty_is_waited_for() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) = scripted_portal_rig(ShieldSubmission::NotSubmitted, false, vec![]).await?;
+        for _ in 0..2 {
+            let error = rig.fund().await.unwrap_err();
+            assert!(
+                matches!(error, RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { .. }),
+                "{error}"
+            );
+            assert_eq!(
+                rig.stage()?,
+                Some(StoredShieldStage::Prepared),
+                "not funded on a confirmation"
+            );
+            assert!(matches!(submission_of(&rig)?, Some(ShieldSubmission::Submitted { .. })));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "not sent again within the grace");
+
+        rig.portal_balance.store(7, Ordering::SeqCst);
+        let _ = rig.fund().await;
+
+        assert_eq!(
+            rig.stage()?,
+            Some(StoredShieldStage::Funded),
+            "funded once the read shows it"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "sent once, in all");
+        Ok(())
+    }
+
+    /// Confirmed, yet not showing within the grace, may be a failed inner call of the Safe or a
+    /// read that is still behind. The portal is not funded again either way: a first copy that
+    /// lands after all would leave twice `gross` in it, and nothing can shield that. The operator
+    /// is asked instead.
+    #[tokio::test]
+    async fn a_confirmed_portal_funding_that_never_shows_is_reported_unresolved_not_sent_again() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (rig, calls) = scripted_portal_rig(ShieldSubmission::NotSubmitted, false, vec![]).await?;
+        let error = rig.fund().await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { .. }),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The grace is over.
+        journal_submission(
+            &rig.adapter.state,
+            &rig.store,
+            ShieldJournal::Portal,
+            ShieldSubmission::Submitted {
+                tx: "0xabc".to_owned(),
+                at: Some(unix_now().unwrap() - 3600),
+            },
+        )?;
+        for _ in 0..2 {
+            let error = rig.fund().await.unwrap_err();
+            assert!(
+                matches!(&error, RsSdkCurvyAdapterError::PortalFundingUnresolved { tx: Some(tx), .. } if tx == "0xabc"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("recovery address"), "{error}");
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "not sent again");
+        assert!(
+            matches!(submission_of(&rig)?, Some(ShieldSubmission::Submitted { .. })),
+            "the journal is kept as it was"
+        );
+        Ok(())
+    }
+
+    /// A shield lookup's reads besides note statuses, for fakes that answer only those: no fees,
+    /// and an index at block 0 that holds nothing. Ask it before matching `curvyVaultToken`, which
+    /// the fee query's `curvyVaultTokenCount` also contains.
+    fn feeless_empty_index_response(query: &str) -> Option<(u16, serde_json::Value)> {
+        if query.contains("curvyVaultFees") {
+            Some(shield_fees_response(0))
+        } else if query.contains("chainInfo") {
+            Some(chain_info_response(0))
+        } else if query.contains("curvyPendingNotes") {
+            Some((
+                200,
+                serde_json::json!({"data":{"curvyPendingNotes":{"__typename":"CurvyPendingNotes","notes":[]}}}),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The vault's fees with `tokens` tokens registered and no deposit fee.
+    fn shield_fees_response(tokens: u64) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({ "data": {
+                "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                "curvyAggregatorFees": {
+                    "__typename": "CurvyAggregatorFees",
+                    "protocolFeePerThousand": "0",
+                    "commitmentFeeRoot": "0x01",
+                    "feeNotePublicKey": ["1", "2"],
+                },
+                "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": tokens.to_string() },
+            }}),
+        )
+    }
+
+    fn chain_info_response(head: u64) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"data":{"chainInfo":{
+                "__typename":"ChainInfo","blockNumber":head,"chainId":100,"network":"gnosis","finality":2
+            }}}),
+        )
+    }
+
+    /// Blokli as a shield's lookup reads it: one registered token whose commitment fee can change,
+    /// an index head with the pending notes it holds, and the note ids the aggregator knows.
+    struct ShieldChain {
+        token: String,
+        commitment_fee: parking_lot::Mutex<u128>,
+        head: parking_lot::Mutex<u64>,
+        known: parking_lot::Mutex<Vec<String>>,
+        pending: parking_lot::Mutex<Vec<serde_json::Value>>,
+        searched_from: parking_lot::Mutex<Vec<String>>,
+        /// Transactions the operator submitted, each confirmed.
+        submitted: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ShieldChain {
+        fn new(token: u64, commitment_fee: u128, head: u64) -> Arc<Self> {
+            Arc::new(Self {
+                token: token.to_string(),
+                commitment_fee: parking_lot::Mutex::new(commitment_fee),
+                head: parking_lot::Mutex::new(head),
+                known: Default::default(),
+                pending: Default::default(),
+                searched_from: Default::default(),
+                submitted: Default::default(),
+            })
+        }
+
+        /// The aggregator holds `note`, committed.
+        fn know(&self, note: &OwnedNote) {
+            self.known.lock().push(note_id(note));
+        }
+
+        /// The index holds `note`'s `PendingNotes` item, from `block`.
+        fn index(&self, note: &OwnedNote, block: u64) {
+            self.pending.lock().push(serde_json::json!({
+                "noteId": note_id(note),
+                "ephemeralKey": [fr_to_dec(&note.ephemeral_key.0), fr_to_dec(&note.ephemeral_key.1)],
+                "viewTag": note.view_tag,
+                "tokenId": fr_to_dec(&note.token),
+                "amount": fr_to_dec(&note.amount),
+                "isPlaintext": true,
+                "position": {
+                    "block": block, "transactionIndex": 0, "logIndex": 0, "eventItemIndex": 0,
+                    "transactionHash": format!("0x{block:064x}"),
+                },
+            }));
+        }
+
+        async fn serve(self: &Arc<Self>) -> relayer::http_tests::Server {
+            let chain = Arc::clone(self);
+            relayer::http_tests::Server::new(move |path, body| chain.respond(path, &body)).await
+        }
+
+        fn respond(&self, path: &str, body: &serde_json::Value) -> Option<(u16, serde_json::Value)> {
+            assert_eq!(path, "/graphql");
+            let query = body["query"].as_str().unwrap();
+            let variables = &body["variables"];
+            if query.contains("curvyVaultFees") {
+                return Some(shield_fees_response(1));
+            }
+            if query.contains("curvyVaultToken") {
+                return Some((
+                    200,
+                    serde_json::json!({"data":{"curvyVaultToken":{
+                        "__typename":"CurvyVaultToken",
+                        "tokenAddress": format!("0x{}", "03".repeat(20)),
+                        "gasFees":{
+                            "tokenId": self.token,
+                            "portalDeployment": "0",
+                            "pendingNoteCommitment": self.commitment_fee.lock().to_string(),
+                            "withdrawal": "0",
+                        }
+                    }}}),
+                ));
+            }
+            if query.contains("transactionCount") {
+                return Some((
+                    200,
+                    serde_json::json!({"data":{"transactionCount":{"__typename":"TransactionCount","count":0}}}),
+                ));
+            }
+            if query.contains("gasPrice") {
+                return Some((
+                    200,
+                    serde_json::json!({"data":{"chainInfo":{"__typename":"ChainInfo","chainId":100,"gasPrice":"1"}}}),
+                ));
+            }
+            if query.contains("sendTransactionSync") {
+                self.submitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let raw = variables["raw"].as_str().unwrap();
+                let raw = const_hex::decode(raw.trim_start_matches("0x")).unwrap();
+                let hash = hopr_api::types::crypto::types::Hash::create(&[raw.as_slice()]);
+                return Some((
+                    200,
+                    serde_json::json!({"data":{"sendTransactionSync":{
+                        "__typename":"Transaction","id":"1","status":"CONFIRMED",
+                        "transactionHash":format!("0x{}", const_hex::encode(hash.as_ref())),
+                        "submittedAt":"2026-11-16T00:00:00Z"
+                    }}}),
+                ));
+            }
+            if query.contains("chainInfo") {
+                return Some(chain_info_response(*self.head.lock()));
+            }
+            if query.contains("curvyPendingNotes") {
+                let from = variables["fromBlock"].as_str().unwrap().to_owned();
+                let start: u64 = from.parse().unwrap();
+                self.searched_from.lock().push(from);
+                let notes = self
+                    .pending
+                    .lock()
+                    .iter()
+                    .filter(|row| row["position"]["block"].as_u64().unwrap() >= start)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return Some((
+                    200,
+                    serde_json::json!({"data":{"curvyPendingNotes":{"__typename":"CurvyPendingNotes","notes":notes}}}),
+                ));
+            }
+            if query.contains("curvyNoteStatus") {
+                let id = variables["noteId"].as_str().unwrap().to_ascii_lowercase();
+                return Some(note_status_response(self.known.lock().contains(&id)));
+            }
+            panic!("unexpected query {query}")
+        }
+    }
+
+    /// Journals a direct shield of `note` through JSON with `fields` added, so that a field left
+    /// out reads as it does in a journal written without it.
+    fn journal_direct_shield_with(
+        state: &RedbCurvyDepositState,
+        note: &OwnedNote,
+        fields: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let store = RedbCurvySdkStore::new(state)?;
+        let mut persisted = store.load()?;
+        let mut journal = serde_json::json!({ "note": StoredNote::from(note) });
+        for (key, value) in fields.as_object().expect("journal fields are an object") {
+            journal[key] = value.clone();
+        }
+        persisted.direct_shield_in_flight = Some(serde_json::from_value(journal)?);
+        store.save(&persisted)?;
+        Ok(())
+    }
+
+    /// A shielder that confirms every submission and counts them.
+    fn counting_shielder() -> (DirectShielder, Arc<std::sync::atomic::AtomicUsize>) {
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shielder: DirectShielder = {
+            let submissions = submissions.clone();
+            Arc::new(move |_, _, _| {
+                submissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(confirmed_shield()) })
+            })
+        };
+        (shielder, submissions)
+    }
+
+    /// The vault's commitment fee rose between preparing the note and executing the shield, so
+    /// the vault committed the note at a smaller net amount, under another id. A confirmed shield
+    /// past its grace is sent again only when no version of its note landed: this one is recorded
+    /// at its landed amount, and the Safe sends nothing.
+    #[tokio::test]
+    async fn a_confirmed_shield_that_landed_under_new_fees_is_recorded_not_sent_again() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let journalled = OwnedNote {
+            amount: Fr::from(990_u64),
+            ..Adapter::owned_note(&fixture(7))?
+        };
+        let landed = OwnedNote {
+            amount: Fr::from(987_u64),
+            ..journalled.clone()
+        };
+        let submitted = ShieldSubmission::Submitted {
+            tx: confirmed_shield().tx,
+            at: Some(0),
+        };
+        journal_direct_shield_with(
+            &state,
+            &journalled,
+            serde_json::json!({ "gross": "1000", "submission": submitted, "from_block": 40 }),
+        )?;
+        // The fee the shield paid is still the one in force.
+        let chain = ShieldChain::new(1, 13, 60);
+        chain.know(&landed);
+        let server = chain.serve().await;
+        let (shielder, submissions) = counting_shielder();
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(1_000_u32)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        let stored = adapter.store.load()?;
+        assert_eq!(stored.funding, vec![StoredNote::from(&landed)]);
+        assert!(stored.pending.is_empty(), "the landed note is already committed");
+        assert!(stored.direct_shield_in_flight.is_none(), "the journal is settled");
+        assert_eq!(
+            submissions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the float is not sent a second time"
+        );
+        Ok(())
+    }
+
+    /// A journal with no submission record and no starting block, whose shield landed under fees
+    /// that have changed again since: neither the journalled amount nor today's fees
+    /// give the landed note, the index's `PendingNotes` does, searched from genesis.
+    #[tokio::test]
+    async fn a_legacy_journal_finds_a_shield_that_landed_under_since_replaced_fees() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let journalled = OwnedNote {
+            amount: Fr::from(990_u64),
+            ..Adapter::owned_note(&fixture(7))?
+        };
+        let landed = OwnedNote {
+            amount: Fr::from(987_u64),
+            ..journalled.clone()
+        };
+        journal_direct_shield_with(&state, &journalled, serde_json::json!({ "gross": "1000" }))?;
+        let chain = ShieldChain::new(1, 20, 60);
+        chain.know(&landed);
+        chain.index(&landed, 50);
+        let server = chain.serve().await;
+        let (shielder, submissions) = counting_shielder();
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(1_000_u32)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        let stored = adapter.store.load()?;
+        assert_eq!(stored.funding, vec![StoredNote::from(&landed)]);
+        assert!(stored.direct_shield_in_flight.is_none());
+        assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *chain.searched_from.lock(),
+            ["0"],
+            "a legacy journal searches from genesis"
+        );
+        Ok(())
+    }
+
+    /// A note that landed twice, under two fees. Its variants share one nullifier, so only one of
+    /// them can be spent, and only that one is booked: a committed one, the larger.
+    #[tokio::test]
+    async fn fee_variants_of_one_note_are_booked_once() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let journalled = OwnedNote {
+            amount: Fr::from(990_u64),
+            ..Adapter::owned_note(&fixture(7))?
+        };
+        let variant = OwnedNote {
+            amount: Fr::from(987_u64),
+            ..journalled.clone()
+        };
+        assert_eq!(journalled.nullifier(), variant.nullifier());
+        journal_direct_shield_with(&state, &journalled, serde_json::json!({ "gross": "1000" }))?;
+        let chain = ShieldChain::new(1, 20, 60);
+        chain.know(&journalled);
+        chain.know(&variant);
+        chain.index(&variant, 50);
+        let server = chain.serve().await;
+        let (shielder, submissions) = counting_shielder();
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(1_000_u32)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        let stored = adapter.store.load()?;
+        assert_eq!(stored.funding, vec![StoredNote::from(&journalled)]);
+        assert_eq!(
+            adapter.available_balance().await?,
+            HoprBalance::from(U256::from(990_u32))
+        );
+        assert!(stored.direct_shield_in_flight.is_none());
+        assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// A confirmed portal deployment is journalled before its note is looked for. Until the note
+    /// shows, no funding and no retry within one deploys the same portal again.
+    #[tokio::test]
+    async fn a_confirmed_portal_deployment_is_never_sent_again() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let note = Adapter::owned_note(&fixture(7))?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let mut persisted = store.load()?;
+        persisted.shield_in_flight = Some(StoredShield {
+            note: StoredNote::from(&note),
+            gross: "7".to_owned(),
+            recovery: format!("0x{}", "aa".repeat(20)),
+            portal_address: format!("0x{}", "bb".repeat(20)),
+            stage: StoredShieldStage::Funded,
+            submission: ShieldSubmission::Submitted {
+                tx: confirmed_shield().tx,
+                at: Some(0),
+            },
+            from_block: Some(60),
+            deployed: None,
+        });
+        store.save(&persisted)?;
+        let chain = ShieldChain::new(1, 0, 60);
+        let server = chain.serve().await;
+        let mut adapter = operator_adapter(&state, server.url.clone())?;
+        adapter.config.shielding = CurvyShielding::Portal;
+
+        for resend in [
+            ShieldResend::AfterGrace,
+            ShieldResend::AfterGrace,
+            ShieldResend::ObserveOnly,
+        ] {
+            let error = adapter
+                .fund(
+                    HoprBalance::from(U256::from(7_u8)),
+                    Address::from([0xaa_u8; 20]),
+                    resend,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RsSdkCurvyAdapterError::ShieldConfirmedUnindexed { resend_after: None, .. }
+                ),
+                "{resend:?}: {error}"
+            );
+            assert_eq!(chain.submitted.load(Ordering::SeqCst), 1, "deployed once: {resend:?}");
+        }
+        assert!(
+            store
+                .load()?
+                .shield_in_flight
+                .and_then(|shield| shield.deployed)
+                .is_some(),
+            "the deployment is journalled"
+        );
+
+        chain.know(&note);
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(7_u8)),
+                Address::from([0xaa_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        let stored = store.load()?;
+        assert_eq!(stored.funding, vec![StoredNote::from(&note)]);
+        assert!(stored.shield_in_flight.is_none(), "the journal is settled");
+        assert_eq!(chain.submitted.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// A new shield end to end, with the fee rising while the Safe's call is in flight: the
+    /// journal records where to search from, and what gets recorded is the note the vault
+    /// committed.
+    #[tokio::test]
+    async fn a_new_shield_records_the_note_the_vault_committed() -> anyhow::Result<()> {
+        const GROSS: u128 = 1_000_000;
+        const PREPARED_FEE: u128 = 1_000;
+        const LANDED_FEE: u128 = 1_337;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let chain = ShieldChain::new(4, PREPARED_FEE, 77);
+        let server = chain.serve().await;
+        let journal = Arc::new(RedbCurvySdkStore::new(&state)?);
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shielder: DirectShielder = {
+            let chain = Arc::clone(&chain);
+            let journal = Arc::clone(&journal);
+            let submissions = submissions.clone();
+            Arc::new(move |_, _, gross| {
+                let chain = Arc::clone(&chain);
+                let journal = Arc::clone(&journal);
+                let submissions = submissions.clone();
+                Box::pin(async move {
+                    let shield = journal
+                        .load()
+                        .map_err(|error| ShieldFailure::NotSubmitted(error.to_string()))?
+                        .direct_shield_in_flight
+                        .expect("journalled before the Safe is asked");
+                    assert_eq!(shield.from_block, Some(77), "the index head when journalled");
+                    // The fee rises, and the shield executes under it.
+                    *chain.commitment_fee.lock() = LANDED_FEE;
+                    let prepared = OwnedNote::try_from(&shield.note)
+                        .map_err(|error| ShieldFailure::NotSubmitted(error.to_string()))?;
+                    chain.know(&OwnedNote {
+                        amount: Fr::from(gross - LANDED_FEE),
+                        ..prepared
+                    });
+                    *chain.head.lock() = 78;
+                    submissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(confirmed_shield())
+                })
+            })
+        };
+        let adapter = test_adapter_with_shielder(&state, server.url.clone(), Some(shielder))?;
+
+        adapter
+            .fund(
+                HoprBalance::from(U256::from(GROSS)),
+                Address::from([9_u8; 20]),
+                ShieldResend::AfterGrace,
+            )
+            .await?;
+        let stored = adapter.store.load()?;
+        assert_eq!(stored.funding.len(), 1);
+        let funded = OwnedNote::try_from(&stored.funding[0])?;
+        assert_eq!(
+            funded.amount,
+            Fr::from(GROSS - LANDED_FEE),
+            "the vault's net, not the prepared one"
+        );
+        assert!(stored.direct_shield_in_flight.is_none());
+        assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            chain.searched_from.lock().iter().all(|from| from == "77"),
+            "searched from the journalled block: {:?}",
+            chain.searched_from.lock()
+        );
         Ok(())
     }
 
@@ -4636,7 +8950,8 @@ mod tests {
     /// A valid compressed scan identity, derived from real Curvy meta-keys because the
     /// type rejects byte strings that are not curve points.
     fn scan_key(spend_private_key: &str, view_private_key: &str) -> anyhow::Result<CurvyScanPublicKey> {
-        let (spend_meta_key, _) = stealth::get_meta(spend_private_key, view_private_key)?;
+        let (spend_meta_key, _) =
+            stealth::get_meta(&full_width_key(spend_private_key), &full_width_key(view_private_key))?;
         let mut v = [0u8; 32];
         let v_bytes = const_hex::decode(view_private_key)?;
         v[32 - v_bytes.len()..].copy_from_slice(&v_bytes);
@@ -4669,24 +8984,85 @@ mod tests {
     fn recipient_decompresses_both_halves_of_the_scan_identity() -> anyhow::Result<()> {
         let committed = fixture(7);
         let key = scan_key("07", "0b")?;
-        let (big_k, big_v) = stealth::get_meta("07", "0b")?;
+        let (big_k, big_v) = stealth::get_meta(&full_width_key("07"), &full_width_key("0b"))?;
         let recipient = StoredAllocation::recipient(&committed.deposit.address, key)?;
         assert_eq!(recipient.viewer.big_k, big_k);
         assert_eq!(recipient.viewer.big_v, big_v);
         Ok(())
     }
 
+    /// The public keys `(K, V)` of the 31-byte scalars `01…01` and `02…02`, derived by HOPR's own
+    /// key types rather than through Curvy's hex parsing.
+    fn short_key_identity() -> anyhow::Result<(String, String)> {
+        let (mut k, mut v) = ([1u8; 32], [2u8; 32]);
+        (k[0], v[0]) = (0, 0);
+        Ok((
+            spend_meta_key_dec(ChainKeypair::from_secret(&k)?.public()),
+            view_key_dec(Bn254Keypair::from_secret_be(&v)?.public()).map_err(anyhow::Error::msg)?,
+        ))
+    }
+
     #[test]
-    fn a_short_spend_key_is_padded_to_the_width_the_sdk_parses() -> anyhow::Result<()> {
-        // A valid scalar whose top byte is zero, as `new_meta` prints one: 31 bytes.
-        let short = "01".repeat(31);
-        let view = "02".repeat(32);
-        assert!(Account::from_meta_keys(&short, &view).is_err());
-        let padded = full_width_spend_key(&short);
-        assert_eq!(padded, format!("00{short}"));
-        let account = Account::from_meta_keys(&padded, &view)?;
-        assert_eq!(account.big_k, stealth::get_meta(&short, &view)?.0);
-        assert_eq!(full_width_spend_key(&padded), padded);
+    fn short_keys_are_padded_to_the_width_the_sdk_parses() -> anyhow::Result<()> {
+        // Valid scalars whose top byte is zero, as `new_meta` used to print them: 31 bytes.
+        let (short_spend, short_view) = ("01".repeat(31), "02".repeat(31));
+        assert!(Account::from_meta_keys(&short_spend, &"02".repeat(32)).is_err());
+        let (k, v) = (full_width_key(&short_spend), full_width_key(&short_view));
+        assert_eq!(k, format!("00{short_spend}"));
+        assert_eq!(v, format!("00{short_view}"));
+        let account = Account::from_meta_keys(&k, &v)?;
+        let (big_k, big_v) = short_key_identity()?;
+        assert_eq!(account.big_k, big_k);
+        assert_eq!(account.big_v, big_v);
+        assert_eq!(full_width_key(&k), k);
+        Ok(())
+    }
+
+    /// A node that persisted its identity while `new_meta` still printed short keys must keep
+    /// starting: `curvy-core` 0.1.1 rejects a short view key where earlier releases accepted one.
+    #[tokio::test]
+    async fn a_persisted_short_spender_identity_still_loads() -> anyhow::Result<()> {
+        let server =
+            relayer::http_tests::Server::new(|_, _| panic!("loading an identity makes no HTTP requests")).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let store = RedbCurvySdkStore::new(&state)?;
+        let mut persisted = store.load()?;
+        store.set_spender(
+            &mut persisted,
+            &StoredSpender {
+                k: "01".repeat(31),
+                v: "02".repeat(31),
+            },
+        )?;
+        store.save(&persisted)?;
+
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let (big_k, big_v) = short_key_identity()?;
+        assert_eq!(adapter.spender.big_k, big_k);
+        assert_eq!(adapter.spender.big_v, big_v);
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawals_leave_out_zero_amount_notes() -> anyhow::Result<()> {
+        let amounts = |selected: Vec<OwnedNote>| {
+            selected
+                .iter()
+                .map(|note| u128::try_from(fr_to_biguint(&note.amount)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            amounts(Adapter::select_notes(vec![fixture(7), fixture(0)], None)?),
+            vec![7]
+        );
+        assert!(Adapter::select_notes(vec![fixture(0)], None)?.is_empty());
+        assert_eq!(
+            amounts(Adapter::select_notes(
+                vec![fixture(0), fixture(5), fixture(7)],
+                Some(HoprBalance::from(U256::from(5_u8)))
+            )?),
+            vec![5]
+        );
         Ok(())
     }
 

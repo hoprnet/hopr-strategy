@@ -15,6 +15,19 @@
 //! Owned notes stay stored after commitment. Reopening the same database therefore makes them
 //! available to both [`notify_deposit`] and withdrawal after a restart.
 //!
+//! **Secrets are sealed at rest.** The scan secrets here, and the spender identity the SDK bridge
+//! keeps in the same file, are stored under a key derived from the PIX recovery password
+//! (the scheme is `pix::store::sealed`'s, shared with the recovery store). The file
+//! mode keeps other local users out; the sealing keeps a backup or a copied disk from being
+//! spending authority over the pool's float. A database written before sealing existed is
+//! sealed in place on its next open.
+//!
+//! Sealing in place does not erase what was there. redb is copy-on-write and leaves freed pages
+//! as they were, so a migrated file can still carry the clear scan secrets and spender identity
+//! in its free space, and every copy of it taken before the migration carries them outright —
+//! the password protects neither. For such a file the sealing only covers what is written from
+//! now on: treat its earlier copies, and the file itself, as exposing the secrets it held.
+//!
 //! [`generate_deposit_data`]: hopr_api::chain::DepositPool::generate_deposit_data
 //! [`notify_deposit`]: hopr_api::chain::DepositPool::notify_deposit
 
@@ -35,6 +48,10 @@ use hopr_api::{
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::{CommittedCurvyNote, DetectedCurvyNote, OwnedCurvyDeposit, detect::parse_curvy_note_id};
+use crate::pix::store::{
+    private_db::open_private_database,
+    sealed::{PasswordSlots, SEALED_32_SIZE, Sealer, UnlockError},
+};
 
 const CURSOR_TABLE: TableDefinition<u8, Vec<u8>> = TableDefinition::new("curvy_pix_cursor");
 const NOTE_ID_SIZE: usize = 32;
@@ -43,9 +60,39 @@ const OWNED_NOTES_TABLE: TableDefinition<[u8; OWNED_NOTE_KEY_SIZE], Vec<u8>> =
     TableDefinition::new("curvy_pix_owned_notes_v2");
 const NOTE_SESSIONS_TABLE: TableDefinition<[u8; NOTE_ID_SIZE], [u8; PixAddressId::SIZE]> =
     TableDefinition::new("curvy_pix_note_sessions");
-/// Per-SSA scan secrets, keyed by allocation. See the module docs for the ordering they rely on.
-const SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], Vec<u8>> =
+/// Per-SSA scan secrets, keyed by allocation and sealed under the PIX recovery password. See the module
+/// docs for the ordering they rely on.
+pub(super) const SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], Vec<u8>> =
+    TableDefinition::new("curvy_pix_sealed_scan_secrets");
+/// Where databases written before sealing kept the same secrets in the clear. Drained into
+/// [`SCAN_SECRETS_TABLE`] and dropped on open.
+pub(super) const LEGACY_SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], Vec<u8>> =
     TableDefinition::new("curvy_pix_scan_secrets");
+/// Where a scan secret's historical replay starts, keyed by allocation id and event family. See
+/// [`CurvyDepositState::replay_floor`].
+const REPLAY_FLOOR_KEY_SIZE: usize = PixAddressId::SIZE + 1;
+const REPLAY_FLOORS_TABLE: TableDefinition<[u8; REPLAY_FLOOR_KEY_SIZE], Vec<u8>> =
+    TableDefinition::new("curvy_pix_replay_floors");
+/// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
+/// floor sits this far before the pending cursor, and a cursor whose block was reorganised away is
+/// rescanned from this far before it, so that a reorganisation cannot place an event just before
+/// either.
+const REPLAY_FLOOR_REORG_MARGIN: u64 = 64;
+const KDF_SALT_TABLE: TableDefinition<u8, [u8; 16]> = TableDefinition::new("curvy_pix_kdf_salt");
+const KDF_VERIFIER_TABLE: TableDefinition<u8, [u8; SEALED_32_SIZE]> = TableDefinition::new("curvy_pix_kdf_verifier");
+const PASSWORD_SLOTS: PasswordSlots = PasswordSlots {
+    salt: KDF_SALT_TABLE,
+    verifier: KDF_VERIFIER_TABLE,
+    verifier_plaintext: *b"hopr-pix-curvy-state-db-verifier",
+    verifier_aad: b"curvy-pix:verifier",
+};
+/// The slot a scan secret is sealed into: this tag followed by the allocation id.
+const SCAN_SECRET_AAD_TAG: &[u8] = b"curvy-pix:scan-secret:";
+/// The slot the SDK bridge seals the node's spender identity into.
+pub(super) const SPENDER_AAD: &[u8] = b"curvy-pix:spender";
+/// Password every test store is opened with.
+#[cfg(test)]
+pub(super) const TEST_PASSWORD: &str = "curvy test state password";
 const PENDING_CURSOR_KEY: u8 = 0;
 const COMMITTED_CURSOR_KEY: u8 = 1;
 const CURSOR_SIZE_WITHOUT_HASH: usize = 32;
@@ -59,10 +106,37 @@ pub enum CurvyStateError {
     Database(String),
     #[error("corrupt Curvy PIX state: {0}")]
     Corrupt(String),
+    #[error("the configured password does not match the Curvy PIX state database")]
+    WrongPassword,
 }
 
 fn state_db_error(error: impl std::fmt::Display) -> CurvyStateError {
     CurvyStateError::Database(error.to_string())
+}
+
+/// A position a reorg margin of blocks before `cursor`, without a block anchor; `None` (genesis)
+/// when the cursor is within the margin of genesis.
+///
+/// The event item index is kept. A chain-position source (Blokli) orders by block first, so it
+/// re-reads every event of the margin, the old position's replacements included. Curvy's indexer
+/// reads a committed cursor as that leaf index alone and serves finalized checkpoints only, so it
+/// resumes exactly where it was, rather than re-reading the tree or skipping its first leaf.
+pub(super) fn unanchored_before(cursor: &CurvyEventCursor) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+    let block = cursor_component(&cursor.block, "block")?;
+    let item = cursor_component(&cursor.event_item_index, "event item index")?;
+    Ok((block > REPLAY_FLOOR_REORG_MARGIN)
+        .then(|| CurvyEventCursor::new(block - REPLAY_FLOOR_REORG_MARGIN, 0, 0, item)))
+}
+
+fn replay_floor_key(id: &PixAddressId, kind: CurvyEventKind) -> [u8; REPLAY_FLOOR_KEY_SIZE] {
+    let mut key = [0_u8; REPLAY_FLOOR_KEY_SIZE];
+    key[..PixAddressId::SIZE].copy_from_slice(&id_bytes(id));
+    key[PixAddressId::SIZE] = kind.cursor_key();
+    key
+}
+
+fn scan_secret_aad(id: &PixAddressId) -> Vec<u8> {
+    [SCAN_SECRET_AAD_TAG, id.as_ref()].concat()
 }
 
 /// The fixed-size encoding of an allocation id, as the tables key on it.
@@ -274,7 +348,10 @@ fn session_note_range(id: &PixAddressId) -> ([u8; OWNED_NOTE_KEY_SIZE], [u8; OWN
 /// }
 ///
 /// let dir = tempfile::tempdir()?;
-/// resume_from(&RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?)?;
+/// resume_from(&RedbCurvyDepositState::open(
+///     dir.path().join("curvy-pix.redb"),
+///     "correct horse battery",
+/// )?)?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub trait CurvyDepositState: Send + Sync + 'static {
@@ -287,6 +364,73 @@ pub trait CurvyDepositState: Send + Sync + 'static {
         note: DetectedCurvyNote,
         cursor: &CurvyEventCursor,
     ) -> Result<(), CurvyStateError>;
+
+    /// Records an owned candidate, returning `true` only when it was not already present.
+    ///
+    /// A first insert writes `note` and advances the pending cursor to `cursor`, and returns
+    /// `true`. A duplicate writes nothing and does not advance the cursor, and returns `false`.
+    /// The default checks the id against [`owned_note_ids`](Self::owned_note_ids) before calling
+    /// [`record_owned_candidate`](Self::record_owned_candidate); the Redb override checks and
+    /// inserts in one write transaction. This check-then-record is not atomic on its own; the
+    /// watcher is the only inserter, so the default is race-free inside the pool. A custom store
+    /// must override the default when something other than the pool's watcher can insert notes
+    /// concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use blokli_client::api::types::CurvyEventCursor;
+    /// # use hopr_api::node::PixAddressId;
+    /// # use hopr_api::types::crypto::prelude::BjjPublicKey;
+    /// # use hopr_api::types::primitive::prelude::{BytesRepresentable, HoprBalance};
+    /// # use hopr_strategy::pix::pools::curvy::{
+    /// #     CurvyDepositState, DetectedCurvyNote, OwnedCurvyDeposit, RedbCurvyDepositState,
+    /// # };
+    /// let dir = tempfile::tempdir()?;
+    /// let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), "correct horse battery")?;
+    /// let id = PixAddressId::try_from(&[7u8; PixAddressId::SIZE][..])?;
+    /// let mut secret = [0u8; 32];
+    /// secret[31] = 1;
+    /// let address = BjjPublicKey::from_privkey(&secret)?;
+    /// let note = DetectedCurvyNote {
+    ///     deposit: OwnedCurvyDeposit {
+    ///         id,
+    ///         address,
+    ///         amount: HoprBalance::zero(),
+    ///     },
+    ///     note: curvy_core::witness::Note {
+    ///         amount: curvy_core::Fr::from(10u64),
+    ///         token: curvy_core::Fr::from(4u64),
+    ///         owner_pub: (curvy_core::Fr::from(1u64), curvy_core::Fr::from(2u64)),
+    ///         shared_secret: curvy_core::Fr::from(3u64),
+    ///         ephemeral_key: (curvy_core::Fr::from(4u64), curvy_core::Fr::from(5u64)),
+    ///         view_tag: curvy_core::Fr::from(6u64),
+    ///     },
+    /// };
+    /// let note_id = "0x0000000000000000000000000000000000000000000000000000000000000001";
+    /// let cursor = CurvyEventCursor::new(1, 0, 0, 0);
+    /// assert!(state.record_owned_candidate_if_new(note_id, note.clone(), &cursor)?);
+    /// assert!(!state.record_owned_candidate_if_new(note_id, note, &cursor)?);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    fn record_owned_candidate_if_new(
+        &self,
+        note_id: &str,
+        note: DetectedCurvyNote,
+        cursor: &CurvyEventCursor,
+    ) -> Result<bool, CurvyStateError> {
+        let key = note_id_key(note_id)?;
+        let wanted = format!("0x{}", const_hex::encode(key));
+        if self
+            .owned_note_ids()?
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&wanted))
+        {
+            return Ok(false);
+        }
+        self.record_owned_candidate(note_id, note, cursor)?;
+        Ok(true)
+    }
 
     /// Marks a known note committed and advances the cursor atomically.
     fn record_completion(
@@ -321,6 +465,32 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// Forgets the scan secret for `id`, once nothing can arrive for it any more.
     fn remove_scan_secret(&self, id: &PixAddressId) -> Result<(), CurvyStateError>;
 
+    /// Where a historical replay for `id` has to start in the `kind` family: no later than the
+    /// position the shared cursor had when the allocation's scan secret was first stored, since
+    /// no note for it can predate that. `None` means "replay from genesis", which is also what
+    /// the default answers (allocations stored before floors existed, and stores that do not
+    /// keep them).
+    ///
+    /// ```
+    /// # use hopr_api::node::PixAddressId;
+    /// # use hopr_api::types::primitive::prelude::BytesRepresentable;
+    /// # use hopr_strategy::pix::pools::curvy::{CurvyDepositState, CurvyEventKind, RedbCurvyDepositState};
+    /// let dir = tempfile::tempdir()?;
+    /// let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), "correct horse battery")?;
+    /// // No scan secret was stored for this allocation: its replay starts at genesis.
+    /// let id = PixAddressId::try_from(&[7u8; PixAddressId::SIZE][..])?;
+    /// assert_eq!(state.replay_floor(&id, CurvyEventKind::Pending)?, None);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    fn replay_floor(
+        &self,
+        id: &PixAddressId,
+        kind: CurvyEventKind,
+    ) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+        let _ = (id, kind);
+        Ok(None)
+    }
+
     /// Drops everything that describes a particular chain — cursors, notes and scan secrets — so
     /// the store can be reused against a chain that knows none of it. See
     /// [`CurvyDepositPool`](super::CurvyDepositPool) for when that is decided.
@@ -330,13 +500,17 @@ pub trait CurvyDepositState: Send + Sync + 'static {
 /// Redb-backed Curvy lifecycle state.
 pub struct RedbCurvyDepositState {
     db: Arc<redb::Database>,
+    sealer: Sealer,
 }
 
 impl RedbCurvyDepositState {
-    /// Opens (or creates) the durable note store at a node-stable path.
+    /// Opens (or creates) the durable note store at a node-stable path, sealed under `password`.
     ///
     /// The path must be reused across restarts; an ephemeral path loses the private note state
-    /// that makes committed deposits sweepable.
+    /// that makes committed deposits sweepable. The password must be the one the file was first
+    /// opened with, or this fails with [`CurvyStateError::WrongPassword`]; a database written
+    /// before sealing existed adopts the password of this open and has its secrets sealed in
+    /// place.
     ///
     /// ```
     /// # use hopr_strategy::pix::pools::curvy::{CurvyDepositState, CurvyEventKind, RedbCurvyDepositState};
@@ -345,38 +519,23 @@ impl RedbCurvyDepositState {
     /// let path = dir
     ///     .path()
     ///     .join("curvy-pix-0x0000000000000000000000000000000000000001.redb");
-    /// let state = RedbCurvyDepositState::open(&path)?;
+    /// let state = RedbCurvyDepositState::open(&path, "correct horse battery")?;
     /// assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
     /// drop(state);
     /// // Reopening finds the same store rather than a fresh one.
-    /// let state = RedbCurvyDepositState::open(&path)?;
+    /// let state = RedbCurvyDepositState::open(&path, "correct horse battery")?;
     /// assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, CurvyStateError> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(path).map_err(state_db_error)?;
-        // Set permissions on the same handle redb will use, including on an existing file.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(state_db_error)?;
-        }
-        let db = redb::Database::builder().create_file(file).map_err(state_db_error)?;
-        let write = db.begin_write().map_err(state_db_error)?;
-        write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
-        write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
-        write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
-        write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
-        write.commit().map_err(state_db_error)?;
-        Ok(Self { db: Arc::new(db) })
+    pub fn open(path: impl AsRef<Path>, password: &str) -> Result<Self, CurvyStateError> {
+        let db = open_private_database(path).map_err(state_db_error)?;
+        let sealer = PASSWORD_SLOTS.unlock(&db, password).map_err(|error| match error {
+            UnlockError::WrongPassword => CurvyStateError::WrongPassword,
+            other => state_db_error(other),
+        })?;
+        let state = Self::with_database(db, sealer)?;
+        state.seal_legacy_scan_secrets()?;
+        Ok(state)
     }
 
     #[cfg(test)]
@@ -384,19 +543,67 @@ impl RedbCurvyDepositState {
         let db = redb::Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(state_db_error)?;
+        Self::with_database(db, Sealer::random())
+    }
+
+    fn with_database(db: redb::Database, sealer: Sealer) -> Result<Self, CurvyStateError> {
         let write = db.begin_write().map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+        write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            sealer,
+        })
+    }
+
+    /// Moves every scan secret a pre-sealing database kept in the clear into the sealed table,
+    /// and drops the clear table, in one transaction. Dropping the table frees its pages without
+    /// overwriting them; see the module docs for what that leaves in the file.
+    fn seal_legacy_scan_secrets(&self) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        let moved = {
+            let legacy = write.open_table(LEGACY_SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+            let mut sealed = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+            let mut moved = 0usize;
+            for entry in legacy.iter().map_err(state_db_error)? {
+                let (key, value) = entry.map_err(state_db_error)?;
+                let id = PixAddressId::try_from(key.value().as_slice()).map_err(|error| {
+                    CurvyStateError::Corrupt(format!("invalid stored Curvy scan secret id: {error}"))
+                })?;
+                let secret = self
+                    .sealer
+                    .seal(&scan_secret_aad(&id), &value.value())
+                    .map_err(state_db_error)?;
+                sealed.insert(key.value(), secret).map_err(state_db_error)?;
+                moved += 1;
+            }
+            moved
+        };
+        write.delete_table(LEGACY_SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+        write.commit().map_err(state_db_error)?;
+        if moved > 0 {
+            tracing::info!(
+                count = moved,
+                "sealed the Curvy scan secrets of a pre-sealing state database"
+            );
+        }
+        Ok(())
     }
 
     /// The database, shared with the SDK bridge so its state lives in the same file and is wiped
     /// together with this one.
     pub(super) fn shared_database(&self) -> Arc<redb::Database> {
         Arc::clone(&self.db)
+    }
+
+    /// The key this store's secrets are sealed under, shared with the SDK bridge so the spender
+    /// identity it keeps in the same file is sealed the same way.
+    pub(super) fn sealer(&self) -> Sealer {
+        self.sealer.clone()
     }
 
     fn put_cursor(
@@ -408,6 +615,45 @@ impl RedbCurvyDepositState {
             .insert(kind.cursor_key(), encode_cursor(cursor)?)
             .map_err(state_db_error)?;
         Ok(())
+    }
+
+    fn record_owned_candidate_tx(
+        &self,
+        note_id: &str,
+        note: DetectedCurvyNote,
+        cursor: &CurvyEventCursor,
+        only_if_new: bool,
+    ) -> Result<bool, CurvyStateError> {
+        let id = note.deposit.id;
+        let note_id_key = note_id_key(note_id)?;
+        let owned_note_key = owned_note_key(&id, note_id)?;
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        let inserted = {
+            let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+            let inserted = notes.get(owned_note_key).map_err(state_db_error)?.is_none();
+            if only_if_new && !inserted {
+                return Ok(false);
+            }
+            if inserted {
+                notes
+                    .insert(
+                        owned_note_key,
+                        encode_owned_note(&StoredOwnedNote {
+                            detected: note,
+                            committed: false,
+                            leaf_index: None,
+                        }),
+                    )
+                    .map_err(state_db_error)?;
+            }
+            let mut sessions = write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
+            sessions.insert(note_id_key, id_bytes(&id)).map_err(state_db_error)?;
+            let mut cursor_table = write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
+            Self::put_cursor(&mut cursor_table, CurvyEventKind::Pending, cursor)?;
+            inserted
+        };
+        write.commit().map_err(state_db_error)?;
+        Ok(inserted)
     }
 }
 
@@ -428,30 +674,24 @@ impl CurvyDepositState for RedbCurvyDepositState {
         note: DetectedCurvyNote,
         cursor: &CurvyEventCursor,
     ) -> Result<(), CurvyStateError> {
-        let id = note.deposit.id;
-        let note_id_key = note_id_key(note_id)?;
-        let owned_note_key = owned_note_key(&id, note_id)?;
-        let write = self.db.begin_write().map_err(state_db_error)?;
+        self.record_owned_candidate_tx(note_id, note, cursor, false).map(|_| ())
+    }
+
+    fn record_owned_candidate_if_new(
+        &self,
+        note_id: &str,
+        note: DetectedCurvyNote,
+        cursor: &CurvyEventCursor,
+    ) -> Result<bool, CurvyStateError> {
+        let key = owned_note_key(&note.deposit.id, note_id)?;
         {
-            let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
-            if notes.get(owned_note_key).map_err(state_db_error)?.is_none() {
-                notes
-                    .insert(
-                        owned_note_key,
-                        encode_owned_note(&StoredOwnedNote {
-                            detected: note,
-                            committed: false,
-                            leaf_index: None,
-                        }),
-                    )
-                    .map_err(state_db_error)?;
+            let read = self.db.begin_read().map_err(state_db_error)?;
+            let notes = read.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+            if notes.get(key).map_err(state_db_error)?.is_some() {
+                return Ok(false);
             }
-            let mut sessions = write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
-            sessions.insert(note_id_key, id_bytes(&id)).map_err(state_db_error)?;
-            let mut cursor_table = write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
-            Self::put_cursor(&mut cursor_table, CurvyEventKind::Pending, cursor)?;
         }
-        write.commit().map_err(state_db_error)
+        self.record_owned_candidate_tx(note_id, note, cursor, true)
     }
 
     fn record_completion(
@@ -578,9 +818,30 @@ impl CurvyDepositState for RedbCurvyDepositState {
         let write = self.db.begin_write().map_err(state_db_error)?;
         {
             let mut table = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
-            table
-                .insert(id_bytes(id), secret.to_bytes().as_ref().to_vec())
+            let sealed = self
+                .sealer
+                .seal(&scan_secret_aad(id), secret.to_bytes().as_ref())
                 .map_err(state_db_error)?;
+            let existed = table.insert(id_bytes(id), sealed).map_err(state_db_error)?.is_some();
+            if !existed {
+                let cursors = write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
+                let mut floors = write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+                for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+                    let Some(stored) = cursors.get(kind.cursor_key()).map_err(state_db_error)? else {
+                        continue;
+                    };
+                    let cursor = decode_cursor(&stored.value())?;
+                    let floor = match kind {
+                        CurvyEventKind::Pending => unanchored_before(&cursor)?,
+                        CurvyEventKind::Committed => Some(cursor),
+                    };
+                    if let Some(floor) = floor {
+                        floors
+                            .insert(replay_floor_key(id, kind), encode_cursor(&floor)?)
+                            .map_err(state_db_error)?;
+                    }
+                }
+            }
         }
         write.commit().map_err(state_db_error)
     }
@@ -592,7 +853,11 @@ impl CurvyDepositState for RedbCurvyDepositState {
             .get(id_bytes(id))
             .map_err(state_db_error)?
             .map(|value| {
-                CurvyScanSecret::try_from(value.value().as_slice())
+                let secret = self
+                    .sealer
+                    .open(&scan_secret_aad(id), &value.value())
+                    .map_err(|error| CurvyStateError::Corrupt(format!("sealed Curvy scan secret: {error}")))?;
+                CurvyScanSecret::try_from(secret.as_slice())
                     .map_err(|error| CurvyStateError::Corrupt(format!("invalid stored Curvy scan secret: {error}")))
             })
             .transpose()
@@ -603,8 +868,29 @@ impl CurvyDepositState for RedbCurvyDepositState {
         {
             let mut table = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
             table.remove(id_bytes(id)).map_err(state_db_error)?;
+            let mut floors = write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+            floors
+                .remove(replay_floor_key(id, CurvyEventKind::Pending))
+                .map_err(state_db_error)?;
+            floors
+                .remove(replay_floor_key(id, CurvyEventKind::Committed))
+                .map_err(state_db_error)?;
         }
         write.commit().map_err(state_db_error)
+    }
+
+    fn replay_floor(
+        &self,
+        id: &PixAddressId,
+        kind: CurvyEventKind,
+    ) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+        let read = self.db.begin_read().map_err(state_db_error)?;
+        let table = read.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        table
+            .get(replay_floor_key(id, kind))
+            .map_err(state_db_error)?
+            .map(|value| decode_cursor(&value.value()))
+            .transpose()
     }
 
     fn wipe_chain_state(&self) -> Result<(), CurvyStateError> {
@@ -613,43 +899,12 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.delete_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.delete_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.delete_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+        write.delete_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+        write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)
-    }
-}
-
-#[cfg(all(test, unix))]
-mod permission_tests {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
-
-    use super::*;
-
-    #[test]
-    fn database_is_private() -> anyhow::Result<()> {
-        const CHILD_PATH: &str = "CURVY_PERMISSION_TEST_PATH";
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
-            drop(RedbCurvyDepositState::open(&path)?);
-            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-            drop(RedbCurvyDepositState::open(&path)?);
-            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-            return Ok(());
-        }
-        // Changing umask in this process would race the other tests.
-        let dir = tempfile::tempdir()?;
-        let status = Command::new("sh")
-            .args(["-c", "umask 022; exec \"$@\"", "curvy-permissions"])
-            .arg(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "pix::pools::curvy::state::permission_tests::database_is_private",
-            ])
-            .env(CHILD_PATH, dir.path().join("state.redb"))
-            .status()?;
-        assert!(status.success());
-        Ok(())
     }
 }

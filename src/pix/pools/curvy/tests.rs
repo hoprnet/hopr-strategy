@@ -7,7 +7,7 @@
 //! shield, allocate and withdraw instead of proving and submitting it.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -28,9 +28,10 @@ use curvy_core::{
 };
 use hopr_api::{
     ChainKeypair,
-    chain::DepositPool,
+    chain::{DepositPool, PoolTransferSource},
     node::{HasChainApi, PixAddressId, PixDepositData},
     types::{
+        chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjKeypair, BjjPublicKey, Bn254Keypair, CurvyScanPublicKey, CurvyScanSecret, Keypair},
         crypto_random::Randomizable,
         internal::prelude::HoprPseudonym,
@@ -40,10 +41,12 @@ use hopr_api::{
 
 use super::{
     CommittedCurvyNote, CurvyDepositData, CurvyDepositPool, CurvyDepositPoolConfig, CurvyDepositState, CurvyEventKind,
-    CurvyIndexSource, CurvyNoteSource, CurvySdkAdapter, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome,
-    OwnedCurvyDeposit, RedbCurvyDepositState, RsCoreCurvyNoteDetector,
+    CurvyIndexSource, CurvyNoteSource, CurvySdkAdapter, CurvyShielding, CurvyStateError, CurvySubmission,
+    CurvyWithdrawalOutcome, DetectedCurvyNote, OwnedCurvyDeposit, RedbCurvyDepositState, RsCoreCurvyNoteDetector,
     detect::{bjj_point, public_key_from_dec, scan_public_key_dec, shared_secret_from_scan_match},
-    lifecycle::{CurvyLifecycleError, CurvyLifecycleTracker},
+    lifecycle::{CurvyLifecycleError, CurvyLifecycleTracker, ReplayFrom},
+    sdk::{RsSdkCurvyAdapterError, ShieldResend},
+    state::{LEGACY_SCAN_SECRETS_TABLE, SCAN_SECRETS_TABLE, TEST_PASSWORD, id_bytes, unanchored_before},
     token::{VaultToken, VaultTokenTable},
     validate_mode_requirements,
 };
@@ -76,7 +79,11 @@ fn position(block: u64) -> CurvyEventPosition {
 
 /// A scan secret from explicit Curvy private keys, in the hopr-types shape.
 fn scan_secret(spend_private_key: &str, view_private_key: &str) -> anyhow::Result<CurvyScanSecret> {
-    let (spend_meta_key, _) = stealth::get_meta(spend_private_key, view_private_key)?;
+    // `get_meta` takes each key as exactly 32 bytes of hex.
+    let (spend_meta_key, _) = stealth::get_meta(
+        &format!("{spend_private_key:0>64}"),
+        &format!("{view_private_key:0>64}"),
+    )?;
     let v_bytes = const_hex::decode(view_private_key)?;
     let mut v = [0u8; 32];
     v[32 - v_bytes.len()..].copy_from_slice(&v_bytes);
@@ -268,6 +275,20 @@ fn detector_skips_notes_of_another_token() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn detector_ignores_zero_amount_notes() -> anyhow::Result<()> {
+    // Sealed correctly to the allocation, so everything but the amount would make it ours: the
+    // sweep refuses zero-amount inputs, and a recorded one would block the allocation's sweep.
+    let fixture = owned_candidate(1)?;
+    let (zero, _) = pending_note_for(&fixture.scan_secret.public(), &fixture.address, 0, 4, "5", 2)?;
+    let watched = [(fixture.id, fixture.address, fixture.scan_secret.clone())];
+
+    assert!(fixture.detector.detect_owned_note(&zero, &watched)?.is_none());
+    // The same allocation still finds its real note.
+    assert!(fixture.detector.detect_owned_note(&fixture.note, &watched)?.is_some());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -289,7 +310,7 @@ fn redb_state_recovers_complete_notes_for_withdrawal_after_restart() -> anyhow::
     let completion_cursor = CurvyEventCursor::from(&position(2));
 
     {
-        let state = RedbCurvyDepositState::open(&path)?;
+        let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
         state.record_owned_candidate(&fixture.note_id, detected, &candidate_cursor)?;
         assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(candidate_cursor));
         assert_eq!(state.committed_amount(&id)?, HoprBalance::zero());
@@ -304,7 +325,7 @@ fn redb_state_recovers_complete_notes_for_withdrawal_after_restart() -> anyhow::
         assert_eq!(state.committed_amount(&id)?, amount);
     }
 
-    let reopened = RedbCurvyDepositState::open(&path)?;
+    let reopened = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
     assert_eq!(reopened.cursor(CurvyEventKind::Committed)?, Some(completion_cursor));
     assert_eq!(reopened.committed_amount(&id)?, amount);
     let notes = reopened.committed_notes(&id)?;
@@ -314,10 +335,63 @@ fn redb_state_recovers_complete_notes_for_withdrawal_after_restart() -> anyhow::
     reopened.remove_spent_notes(&id, &[fixture.note_id])?;
     drop(reopened);
 
-    let spent_reopened = RedbCurvyDepositState::open(&path)?;
+    let spent_reopened = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
     assert_eq!(spent_reopened.committed_amount(&id)?, HoprBalance::zero());
     assert!(spent_reopened.committed_notes(&id)?.is_empty());
     assert!(spent_reopened.owned_note_ids()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_pre_sealing_database_has_its_scan_secrets_sealed_on_open() -> anyhow::Result<()> {
+    use redb::{ReadableDatabase, TableHandle};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("curvy-pix.redb");
+    let id = pix_id(1);
+    let secret = scan_secret("05", "06")?;
+    let clear = secret.to_bytes().as_ref().to_vec();
+    {
+        // What a node wrote before the state file was sealed: the secret in the clear.
+        let db = redb::Database::create(&path)?;
+        let write = db.begin_write()?;
+        write
+            .open_table(LEGACY_SCAN_SECRETS_TABLE)?
+            .insert(id_bytes(&id), clear.clone())?;
+        write.commit()?;
+    }
+
+    let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+    let stored = state.scan_secret(&id)?.expect("the secret survived sealing");
+    assert_eq!(stored.view().secret_be().as_ref(), secret.view().secret_be().as_ref());
+    {
+        let db = state.shared_database();
+        let read = db.begin_read()?;
+        assert!(
+            !read
+                .list_tables()?
+                .any(|table| table.name() == LEGACY_SCAN_SECRETS_TABLE.name()),
+            "the clear table is gone"
+        );
+        let sealed = read
+            .open_table(SCAN_SECRETS_TABLE)?
+            .get(id_bytes(&id))?
+            .expect("sealed row")
+            .value();
+        assert_ne!(sealed, clear);
+        assert!(
+            !sealed.windows(clear.len()).any(|window| window == clear.as_slice()),
+            "the clear secret is not in the sealed row"
+        );
+    }
+    drop(state);
+
+    assert!(matches!(
+        RedbCurvyDepositState::open(&path, "not the password"),
+        Err(CurvyStateError::WrongPassword)
+    ));
+    let reopened = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+    assert!(reopened.scan_secret(&id)?.is_some());
     Ok(())
 }
 
@@ -329,12 +403,12 @@ fn scan_secrets_survive_a_restart_and_are_removed_on_request() -> anyhow::Result
     let secret = scan_secret("05", "06")?;
 
     {
-        let state = RedbCurvyDepositState::open(&path)?;
+        let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
         assert!(state.scan_secret(&id)?.is_none());
         state.store_scan_secret(&id, &secret)?;
     }
 
-    let reopened = RedbCurvyDepositState::open(&path)?;
+    let reopened = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
     let stored = reopened.scan_secret(&id)?.expect("the secret was persisted");
     assert_eq!(stored.public(), secret.public());
     assert_eq!(stored.view().secret_be().as_ref(), secret.view().secret_be().as_ref());
@@ -346,7 +420,7 @@ fn scan_secrets_survive_a_restart_and_are_removed_on_request() -> anyhow::Result
 #[test]
 fn wiping_chain_state_leaves_an_empty_usable_store() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?;
+    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), TEST_PASSWORD)?;
     let fixture = owned_candidate(1)?;
     let detected = fixture
         .detector
@@ -369,6 +443,476 @@ fn wiping_chain_state_leaves_an_empty_usable_store() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn replay_floors_are_recorded_once_and_cleared_with_the_secret() -> anyhow::Result<()> {
+    let state = RedbCurvyDepositState::in_memory()?;
+    let id = pix_id(1);
+    let other = pix_id(2);
+    let secret = scan_secret("01", "02")?;
+    let floors = |id: &PixAddressId| -> Result<_, CurvyStateError> {
+        Ok((
+            state.replay_floor(id, CurvyEventKind::Pending)?,
+            state.replay_floor(id, CurvyEventKind::Committed)?,
+        ))
+    };
+
+    // No cursors yet: replay from genesis.
+    state.store_scan_secret(&id, &secret)?;
+    assert_eq!(floors(&id)?, (None, None));
+
+    // The pending floor is unanchored and a margin below; the committed one is verbatim.
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(100)))?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(7)))?;
+    state.store_scan_secret(&other, &secret)?;
+    let expected = (
+        Some(CurvyEventCursor::new(36, 0, 0, 0)),
+        Some(CurvyEventCursor::from(&position(7))),
+    );
+    assert_eq!(floors(&other)?, expected);
+    // An allocation stored before the cursors existed keeps its (absent) floors.
+    state.store_scan_secret(&id, &secret)?;
+    assert_eq!(floors(&id)?, (None, None));
+
+    // Storing the same secret again never overwrites the floors.
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(500)))?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(400)))?;
+    state.store_scan_secret(&other, &secret)?;
+    assert_eq!(floors(&other)?, expected);
+
+    // A cursor within the margin leaves no pending floor.
+    let near = pix_id(3);
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(64)))?;
+    state.store_scan_secret(&near, &secret)?;
+    assert_eq!(floors(&near)?.0, None);
+    assert!(floors(&near)?.1.is_some());
+
+    state.remove_scan_secret(&other)?;
+    assert_eq!(floors(&other)?, (None, None));
+
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(500)))?;
+    state.store_scan_secret(&other, &secret)?;
+    assert!(floors(&other)?.0.is_some());
+    state.wipe_chain_state()?;
+    assert_eq!(floors(&other)?, (None, None));
+    assert_eq!(floors(&near)?, (None, None));
+    Ok(())
+}
+
+#[test]
+fn rewinding_a_cursor_drops_its_anchor_and_keeps_its_item_index() -> anyhow::Result<()> {
+    let mut anchored = CurvyEventCursor::new(1_000, 3, 2, 41);
+    anchored.block_hash = Some(Hex32(format!("0x{:064x}", 1_002)));
+    // A margin of blocks back, unanchored; the item index is what Curvy's indexer resumes from.
+    assert_eq!(
+        unanchored_before(&anchored)?,
+        Some(CurvyEventCursor::new(936, 0, 0, 41))
+    );
+    // Within the margin of genesis: from genesis.
+    assert_eq!(unanchored_before(&CurvyEventCursor::from(&position(64)))?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_head_snapshot_before_pending_prevents_the_commit_race() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(1)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // The pending view lags: the note is not served even though its block is below the head.
+    // The head advances while pending runs, and the commit is beyond the earlier head's finality
+    // bound. The committed phase must still use the earlier observation; otherwise it consumes
+    // the commit as foreign before the note is ever known.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((5, 1));
+    *index.head_after_pending.lock() = Some((10, 1));
+    index.committed.lock().push(completion(&fixture.note_id, 6));
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.committed_amount(&fixture.id)?, HoprBalance::zero());
+    // The later head must not let the commit past the note: the cursor stays before it.
+    assert_eq!(
+        state.cursor(CurvyEventKind::Committed)?,
+        Some(CurvyEventCursor::from(&position(1)))
+    );
+
+    // The pending view catches up; the note is discovered before its commit is processed.
+    index.pending.lock().push(fixture.note);
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_committed_candidate_without_a_pending_cursor_stays_at_genesis() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(5)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+    let index = ScriptedIndex::default();
+    index.committed_candidates.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 6));
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        state.cursor(CurvyEventKind::Pending)?,
+        Some(CurvyEventCursor::new(0, 0, 0, 0))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lagging_pending_note_self_heals_its_committed_replay() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(1)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // The pending view lags and the commit is below the sampled bound, so the forward committed
+    // phase consumes it as foreign. The next pending pass must notice the note is behind the
+    // committed cursor and queue a committed replay from the allocation's floor.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((5, 1));
+    *index.head_after_pending.lock() = Some((10, 1));
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.committed_amount(&fixture.id)?, HoprBalance::zero());
+
+    // The self-heal floor (1) is taken after pending and replayed in the same pass, not after
+    // the committed cursor (3).
+    index.pending.lock().push(fixture.note);
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_self_heal_floor_replays_from_genesis() -> anyhow::Result<()> {
+    let inner = RedbCurvyDepositState::in_memory()?;
+    let fixture = owned_candidate(2)?;
+    inner.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(3)))?;
+    inner.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    let state = Arc::new(FloorlessState::new(inner));
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // Consume the registration replay before the note is visible, leaving only the self-heal
+    // request for the pass below.
+    let earlier = ScriptedIndex::default();
+    super::lifecycle::run_pass_once(&earlier, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(tracker.take_replay().is_none());
+
+    state.fail_replay_floor();
+
+    // Pending discovers the note behind the committed cursor, but the floor read fails, so the
+    // self-heal falls back to genesis. The committed replay then fails after the request was
+    // taken, so it must be put back with that fallback intact.
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    index
+        .fail_committed_on_second
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        super::lifecycle::run_pass_once(&index, &tracker)
+            .await
+            .map_err(anyhow::Error::msg)
+            .is_err()
+    );
+    assert_eq!(tracker.take_late_committed_replay(), Some(None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registration_landing_mid_pass_is_replayed_from_its_pending_half() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let a = owned_candidate(20)?;
+    let b = owned_candidate(1)?;
+    let tracker = Arc::new(CurvyLifecycleTracker::new(
+        Arc::new(RsCoreCurvyNoteDetector::for_token(4)),
+        state.clone(),
+    ));
+    state.store_scan_secret(&a.id, &a.scan_secret)?;
+    // The shared cursors are already past A's note, so only a replay can find it.
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        state.advance_cursor(kind, &CurvyEventCursor::from(&position(100)))?;
+    }
+    let other_secret = scan_secret("05", "06")?;
+    let _b_receiver = tracker.watch(b.id, b.address, other_secret, ten())?;
+
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(a.note.clone());
+    index.committed.lock().push(completion(&a.note_id, 30));
+    let receiver = Arc::new(parking_lot::Mutex::new(None));
+    let slot = receiver.clone();
+    let hook_tracker = tracker.clone();
+    let (id, address, secret) = (a.id, a.address, a.scan_secret.clone());
+    *index.on_committed.lock() = Some(Box::new(move || {
+        *slot.lock() = Some(
+            hook_tracker
+                .watch(id, address, secret, ten())
+                .expect("mid-pass registration succeeds"),
+        );
+    }));
+
+    // B's registration replay already ran its pending half before A registered; A's request
+    // must survive this pass and be served, pending half included, by the next one.
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(state.owned_note_ids()?.is_empty());
+    assert!(tracker.replay.lock().is_some(), "A's registration replay is kept");
+
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.owned_note_ids()?, vec![a.note_id.clone()]);
+    let receiver = receiver.lock().take().expect("A's waiter was registered");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&a.id)?, ten());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_held_back_by_finality_is_kept_for_the_next_pass() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        state.advance_cursor(kind, &CurvyEventCursor::from(&position(5)))?;
+    }
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(10)))?;
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // The index is behind the durable cursor and serves no row above its head: the note is
+    // discovered, but its commit at block 9 is not in the replica yet.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((8, 1));
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 9));
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.committed_amount(&fixture.id)?, HoprBalance::zero());
+    assert!(tracker.replay.lock().is_none(), "the finished pending half is not kept");
+    let kept = tracker
+        .take_late_committed_replay()
+        .expect("the unfinished committed replay is kept");
+    assert_eq!(kept, Some(CurvyEventCursor::from(&position(5))));
+    tracker.restore_late_committed_replay(Some(kept));
+
+    // Once the index catches up, the kept committed replay reaches the commit without issuing a
+    // pending replay again.
+    *index.head.lock() = Some((10, 1));
+    index.pending_afters.lock().clear();
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        index.pending_afters.lock().as_slice(),
+        &[Some(CurvyEventCursor::from(&position(5)))]
+    );
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_replay_lagging_behind_the_pending_cursor_is_kept() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(9)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(10)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // The replica is two blocks behind the pending cursor, so the note one block before the
+    // cursor is not served yet. The pending replay page ends short; it must be kept rather than
+    // consumed.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((8, 1));
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 9));
+    let kept = super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(kept, "the unfinished replay is reported as kept");
+    assert_eq!(state.committed_amount(&fixture.id)?, HoprBalance::zero());
+    assert!(state.owned_note_ids()?.is_empty());
+    assert!(tracker.replay.lock().is_some(), "the unfinished replay is kept");
+
+    // Once the replica catches up, the kept pending replay scans the note and the commit.
+    *index.head.lock() = Some((10, 1));
+    let kept = super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(!kept, "the finished replay is not reported as kept");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_committed_replay_keeps_the_self_heal_request() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(1)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(3)))?;
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // Consume the registration replay before the note is visible, so only the self-heal request
+    // can be the one left after the failure.
+    let earlier = ScriptedIndex::default();
+    super::lifecycle::run_pass_once(&earlier, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(tracker.take_replay().is_none());
+
+    // Pending discovers the note behind the committed cursor and queues the self-heal. The
+    // committed replay then fails, after the request was taken, so it must be put back.
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    index
+        .fail_committed_on_second
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        super::lifecycle::run_pass_once(&index, &tracker)
+            .await
+            .map_err(anyhow::Error::msg)
+            .is_err()
+    );
+    assert!(tracker.take_replay().is_none());
+    assert_eq!(
+        tracker.take_late_committed_replay(),
+        Some(Some(CurvyEventCursor::from(&position(1))))
+    );
+    assert_eq!(state.committed_amount(&fixture.id)?, HoprBalance::zero());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registration_replay_merged_with_a_self_heal_uses_the_earlier_floor() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(3)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(5)))?;
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+    let replay = tracker.take_replay().expect("the registration requests a replay");
+    assert_eq!(replay.committed, Some(CurvyEventCursor::from(&position(3))));
+    tracker.restore_late_committed_replay(Some(Some(CurvyEventCursor::from(&position(1)))));
+
+    let index = ScriptedIndex::default();
+    super::lifecycle::catch_up(&index, &tracker, Some(&replay))
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    // The forward phase starts after 5; the merged replay uses the self-heal's earlier floor 1.
+    assert_eq!(
+        index.committed_afters.lock().as_slice(),
+        &[
+            Some(CurvyEventCursor::from(&position(5))),
+            Some(CurvyEventCursor::from(&position(1))),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_candidates_cover_a_commit_below_the_sampled_head() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(1)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    // The pending view lags, but the source honours the other half of the contract: the note is
+    // served as a committed candidate together with its commit. Ownership is recorded before the
+    // page's completion is correlated, even though the commit is below the sampled bound.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((5, 1));
+    *index.head_after_pending.lock() = Some((10, 1));
+    index.committed_candidates.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    super::lifecycle::run_pass_once(&index, &tracker)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    Ok(())
+}
+
+fn assert_insert_edge<S: CurvyDepositState>(state: &S) -> anyhow::Result<()> {
+    let fixture = owned_candidate(1)?;
+    let watched = [(fixture.id, fixture.address, fixture.scan_secret.clone())];
+    let cursor = CurvyEventCursor::from(&fixture.note.position);
+    let detected = fixture
+        .detector
+        .detect_owned_note(&fixture.note, &watched)?
+        .expect("fixture is owned");
+    assert!(state.record_owned_candidate_if_new(&fixture.note_id, detected, &cursor)?);
+    let detected = fixture
+        .detector
+        .detect_owned_note(&fixture.note, &watched)?
+        .expect("fixture is owned");
+    let later = CurvyEventCursor::from(&position(9));
+    assert!(!state.record_owned_candidate_if_new(&fixture.note_id, detected, &later)?);
+    assert_eq!(state.owned_note_ids()?, vec![fixture.note_id]);
+    assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(cursor));
+    Ok(())
+}
+
+#[test]
+fn the_redb_insert_edge_reports_only_the_first_insert() -> anyhow::Result<()> {
+    assert_insert_edge(&RedbCurvyDepositState::in_memory()?)
+}
+
+#[test]
+fn the_default_insert_edge_reports_only_the_first_insert() -> anyhow::Result<()> {
+    assert_insert_edge(&FloorlessState::new(RedbCurvyDepositState::in_memory()?))
+}
+
+#[tokio::test]
+async fn process_candidate_reports_only_the_first_insert() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(1)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state);
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+
+    let first = tracker.process_candidate(fixture.note.clone(), None).await?;
+    assert!(first.continue_processing);
+    assert_eq!(first.inserted, Some(fixture.id));
+    assert_eq!(tracker.state.owned_note_ids()?.len(), 1);
+    let duplicate = tracker.process_candidate(fixture.note, None).await?;
+    assert!(duplicate.continue_processing);
+    assert_eq!(duplicate.inserted, None);
+    assert_eq!(tracker.state.owned_note_ids()?.len(), 1);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tracker
 // ---------------------------------------------------------------------------
@@ -376,27 +920,32 @@ fn wiping_chain_state_leaves_an_empty_usable_store() -> anyhow::Result<()> {
 #[test_log::test(tokio::test)]
 async fn tracker_filters_correlates_and_notifies_locally() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(2)?;
     let id = fixture.id;
     let address = fixture.address;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
     let receiver = tracker.watch(id, address, fixture.scan_secret.clone(), ten())?;
 
-    let unrelated_cursor = CurvyEventCursor::from(&position(1));
     let mut unrelated = fixture.note.clone();
     unrelated.note_id = Hex32(format!("0x{:064x}", 0));
     unrelated.position = position(1);
-    assert!(tracker.process_candidate(unrelated).await?);
-    assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(unrelated_cursor));
+    // A foreign event writes no cursor of its own; the pass commits one per page.
+    assert!(tracker.process_candidate(unrelated, None).await?.continue_processing);
+    assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
 
     let candidate_cursor = CurvyEventCursor::from(&position(2));
-    assert!(tracker.process_candidate(fixture.note).await?);
+    assert!(tracker.process_candidate(fixture.note, None).await?.continue_processing);
     assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(candidate_cursor));
     assert_eq!(state.committed_amount(&id)?, HoprBalance::zero());
 
     let completion_cursor = CurvyEventCursor::from(&position(3));
-    tracker.process_completion(completion(&fixture.note_id, 3)).await?;
+    tracker
+        .process_completion(completion(&fixture.note_id, 3), None)
+        .await?;
     assert_eq!(receiver.await?, ten());
     assert_eq!(state.cursor(CurvyEventKind::Committed)?, Some(completion_cursor));
     assert_eq!(state.committed_amount(&id)?, ten());
@@ -406,11 +955,14 @@ async fn tracker_filters_correlates_and_notifies_locally() -> anyhow::Result<()>
 #[tokio::test]
 async fn tracker_does_not_advance_without_registered_addresses() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(1)?;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
 
-    assert!(!tracker.process_candidate(fixture.note).await?);
+    assert!(!tracker.process_candidate(fixture.note, None).await?.continue_processing);
     assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
     Ok(())
 }
@@ -418,15 +970,18 @@ async fn tracker_does_not_advance_without_registered_addresses() -> anyhow::Resu
 #[tokio::test]
 async fn tracker_quarantines_malformed_public_candidates() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let mut fixture = owned_candidate(4)?;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
     let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
     fixture.note.view_tag = 256;
-    let cursor = CurvyEventCursor::from(&fixture.note.position);
 
-    assert!(tracker.process_candidate(fixture.note).await?);
-    assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(cursor));
+    assert!(tracker.process_candidate(fixture.note, None).await?.continue_processing);
+    assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
+    assert!(state.owned_note_ids()?.is_empty());
     Ok(())
 }
 
@@ -436,7 +991,10 @@ async fn tracker_quarantines_malformed_public_candidates() -> anyhow::Result<()>
 #[tokio::test]
 async fn tracker_resolves_the_vault_token_before_judging_a_candidate() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(2)?;
     let vault = ScriptedVault::registering(4);
     let tracker = CurvyLifecycleTracker::for_vault_token(VaultToken::from_table(vault.clone()), state.clone());
@@ -445,7 +1003,7 @@ async fn tracker_resolves_the_vault_token_before_judging_a_candidate() -> anyhow
     // The lookup fails: the event is neither accepted nor skipped, so it is seen again.
     vault.reachable.store(false, Ordering::SeqCst);
     let error = tracker
-        .process_candidate(fixture.note.clone())
+        .process_candidate(fixture.note.clone(), None)
         .await
         .expect_err("the candidate cannot be judged without the token id");
     assert!(matches!(error, CurvyLifecycleError::VaultToken(_)), "{error}");
@@ -455,7 +1013,7 @@ async fn tracker_resolves_the_vault_token_before_judging_a_candidate() -> anyhow
     // Blokli is back: the same event is now recognised as the allocation it is.
     vault.reachable.store(true, Ordering::SeqCst);
     let cursor = CurvyEventCursor::from(&fixture.note.position);
-    assert!(tracker.process_candidate(fixture.note).await?);
+    assert!(tracker.process_candidate(fixture.note, None).await?.continue_processing);
     assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(cursor));
     assert_eq!(state.owned_note_ids()?.len(), 1);
     Ok(())
@@ -464,70 +1022,679 @@ async fn tracker_resolves_the_vault_token_before_judging_a_candidate() -> anyhow
 #[test]
 fn registering_an_address_requests_a_historical_lifecycle_pass() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(1)?;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state);
 
     let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
 
-    assert!(tracker.replay_history.load(Ordering::Acquire));
+    // No cursors yet, so no floors: the request is a replay from genesis.
+    assert_eq!(tracker.take_replay(), Some(ReplayFrom::default()));
+    assert_eq!(tracker.take_replay(), None);
     Ok(())
 }
 
 #[test]
 fn interrupted_historical_pass_remains_requested() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(1)?;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state);
 
     let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
-    let replay_history = tracker.replay_history.swap(false, Ordering::AcqRel);
-    assert!(replay_history);
-    assert!(!tracker.replay_history.load(Ordering::Acquire));
+    let replay = tracker.take_replay();
+    assert!(replay.is_some());
+    assert_eq!(tracker.take_replay(), None);
 
-    tracker.restore_failed_replay(replay_history);
-    assert!(tracker.replay_history.load(Ordering::Acquire));
+    tracker.restore_failed_replay(replay);
+    assert!(tracker.replay.lock().is_some());
 
-    // A non-historical failure must not clear a newer registration's request.
-    tracker.restore_failed_replay(false);
-    assert!(tracker.replay_history.load(Ordering::Acquire));
+    // A failure of a pass that had no replay must not clear a newer registration's request.
+    tracker.restore_failed_replay(None);
+    assert!(tracker.replay.lock().is_some());
+    Ok(())
+}
+
+#[test]
+fn merged_replay_requests_keep_the_earlier_floor_and_genesis_wins() -> anyhow::Result<()> {
+    let at = |block: u64| Some(CurvyEventCursor::new(block, 0, 0, 0));
+    let fixture = owned_candidate(1)?;
+    let tracker = CurvyLifecycleTracker::new(
+        Arc::new(fixture.detector),
+        Arc::new(RedbCurvyDepositState::in_memory()?),
+    );
+    let merged = |first: ReplayFrom, second: ReplayFrom| {
+        tracker.restore_failed_replay(Some(first));
+        tracker.restore_failed_replay(Some(second));
+        tracker.take_replay().expect("a replay is requested")
+    };
+
+    let both = merged(
+        ReplayFrom {
+            pending: at(100),
+            committed: at(50),
+        },
+        ReplayFrom {
+            pending: at(80),
+            committed: at(60),
+        },
+    );
+    assert_eq!((both.pending, both.committed), (at(80), at(50)));
+
+    // Within a block, the later components order.
+    let tie = merged(
+        ReplayFrom {
+            pending: Some(CurvyEventCursor::new(5, 1, 0, 0)),
+            committed: None,
+        },
+        ReplayFrom {
+            pending: Some(CurvyEventCursor::new(5, 0, 9, 9)),
+            committed: at(1),
+        },
+    );
+    assert_eq!(tie.pending, Some(CurvyEventCursor::new(5, 0, 9, 9)));
+    // Genesis wins.
+    assert_eq!(tie.committed, None);
+
+    let mut garbled = CurvyEventCursor::new(1, 0, 0, 0);
+    garbled.block = Uint64("not a number".to_owned());
+    let unparsable = merged(
+        ReplayFrom {
+            pending: at(100),
+            committed: at(100),
+        },
+        ReplayFrom {
+            pending: Some(garbled),
+            committed: at(200),
+        },
+    );
+    assert_eq!(unparsable.pending, None);
+    assert_eq!(unparsable.committed, at(100));
     Ok(())
 }
 
 #[test_log::test(tokio::test)]
 async fn late_registration_replays_pending_and_committed_history() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
     let fixture = owned_candidate(2)?;
     let id = fixture.id;
     let address = fixture.address;
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
 
-    // A completion can be skipped while a different allocation is active,
-    // advancing the shared committed cursor before this allocation is known.
-    tracker.process_completion(completion(&fixture.note_id, 3)).await?;
-    assert_eq!(
-        state.cursor(CurvyEventKind::Committed)?,
-        Some(CurvyEventCursor::from(&position(3)))
-    );
-    assert_eq!(state.committed_amount(&id)?, HoprBalance::zero());
-
+    // Both shared cursors moved past this allocation's note while a different allocation was
+    // active, and the allocation has no replay floor: the replay starts at genesis.
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        state.advance_cursor(kind, &CurvyEventCursor::from(&position(5)))?;
+    }
     let receiver = tracker.watch(id, address, fixture.scan_secret.clone(), ten())?;
-    let replay_history = tracker.replay_history.swap(false, Ordering::AcqRel);
-    assert!(replay_history);
-    assert_eq!(tracker.catch_up_cursor(CurvyEventKind::Pending, replay_history)?, None);
-    assert_eq!(
-        tracker.catch_up_cursor(CurvyEventKind::Committed, replay_history)?,
-        None
-    );
+    let replay = tracker.take_replay();
+    assert_eq!(replay, Some(ReplayFrom::default()));
 
-    // The worker performs these in this order during the historical pass.
-    assert!(tracker.process_candidate(fixture.note).await?);
-    tracker.process_completion(completion(&fixture.note_id, 3)).await?;
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    super::lifecycle::catch_up(&index, &tracker, replay.as_ref())
+        .await
+        .map_err(anyhow::Error::msg)?;
 
     assert_eq!(receiver.await?, ten());
     assert_eq!(state.committed_amount(&id)?, ten());
+    // The replay never rewound the durable cursors.
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        assert_eq!(state.cursor(kind)?, Some(CurvyEventCursor::from(&position(5))));
+    }
+    Ok(())
+}
+
+/// An allocation registered after the shared cursors moved to block 300: its pending floor is
+/// block 136 (the margin below) and its committed floor the committed cursor at block 200.
+struct BoundedReplay {
+    state: Arc<RedbCurvyDepositState>,
+    tracker: CurvyLifecycleTracker<RedbCurvyDepositState>,
+    index: ScriptedIndex,
+    fixture: OwnedCandidateFixture,
+    /// Owned, but pending before the floor.
+    early_note_id: String,
+    /// Owned, pending inside `(floor, cursor]` and committed inside the committed window.
+    window_note_id: String,
+}
+
+fn bounded_replay() -> anyhow::Result<BoundedReplay> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(1)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(RsCoreCurvyNoteDetector::for_token(4)), state.clone());
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(200)))?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(200)))?;
+    state.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        state.advance_cursor(kind, &CurvyEventCursor::from(&position(300)))?;
+    }
+
+    let (early, early_note_id) = pending_note_for(&fixture.scan_secret.public(), &fixture.address, 10, 4, "5", 100)?;
+    let (window, window_note_id) = pending_note_for(&fixture.scan_secret.public(), &fixture.address, 10, 4, "6", 150)?;
+    let index = ScriptedIndex::default();
+    index.pending.lock().extend([early, window]);
+    // Foreign events after the cursors: new to the forward phases, beyond the replay windows.
+    let mut foreign = owned_candidate(350)?.note;
+    foreign.view_tag = -1;
+    index.pending.lock().push(foreign);
+    index.committed.lock().push(completion(&window_note_id, 250));
+    index.committed.lock().push(completion(&format!("0x{:064x}", 99), 350));
+    Ok(BoundedReplay {
+        state,
+        tracker,
+        index,
+        fixture,
+        early_note_id,
+        window_note_id,
+    })
+}
+
+#[tokio::test]
+async fn replay_is_bounded_by_the_floor_and_never_rewinds_the_cursors() -> anyhow::Result<()> {
+    let test = bounded_replay()?;
+    let receiver = test.tracker.watch(
+        test.fixture.id,
+        test.fixture.address,
+        test.fixture.scan_secret.clone(),
+        ten(),
+    )?;
+    let replay = test.tracker.take_replay();
+    assert_eq!(
+        replay,
+        Some(ReplayFrom {
+            pending: Some(CurvyEventCursor::new(136, 0, 0, 0)),
+            committed: Some(CurvyEventCursor::from(&position(200))),
+        })
+    );
+
+    super::lifecycle::catch_up(&test.index, &test.tracker, replay.as_ref())
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    assert_eq!(receiver.await?, ten());
+    assert_eq!(test.state.committed_amount(&test.fixture.id)?, ten());
+    let owned = test.state.owned_note_ids()?;
+    assert_eq!(owned, vec![test.window_note_id.clone()]);
+    assert!(!owned.contains(&test.early_note_id));
+    // The forward phases moved on over the foreign events; the replays held that cursor.
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        assert_eq!(test.state.cursor(kind)?, Some(CurvyEventCursor::from(&position(350))));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_scans_new_notes_before_history() -> anyhow::Result<()> {
+    let test = bounded_replay()?;
+    let _receiver = test.tracker.watch(
+        test.fixture.id,
+        test.fixture.address,
+        test.fixture.scan_secret.clone(),
+        ten(),
+    )?;
+    let replay = test.tracker.take_replay();
+    super::lifecycle::catch_up(&test.index, &test.tracker, replay.as_ref())
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    let asked: Vec<_> = test
+        .index
+        .pending_afters
+        .lock()
+        .iter()
+        .map(|after| after.as_ref().map(cursor_ordinal))
+        .collect();
+    // The durable cursor first (new notes), the floor second (history).
+    assert_eq!(asked, vec![Some((300, 0, 0, 0)), Some((136, 0, 0, 0))]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reorged_pending_anchor_is_rescanned_unanchored() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(290)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+    let stale = CurvyEventCursor::from(&position(300));
+    state.advance_cursor(CurvyEventKind::Pending, &stale)?;
+    let index = ScriptedIndex::default();
+    *index.rejected_anchor.lock() = stale.block_hash.clone();
+    // Inside the margin before the stale cursor, so only the rewound rescan sees it.
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 295));
+
+    for _ in 0..2 {
+        super::lifecycle::catch_up(&index, &tracker, None)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    assert_eq!(receiver.await?, ten());
+    let cursor = state.cursor(CurvyEventKind::Pending)?.expect("a pending cursor");
+    assert_ne!(cursor.block_hash, stale.block_hash);
+    Ok(())
+}
+
+/// A copy of `note` as a replacement block carries it after a reorganisation: same position, new
+/// block hash.
+fn in_replacement_block(mut note: CurvyCommittedNote) -> CurvyCommittedNote {
+    note.position.block_hash = Hex32(format!("0x{:064x}", 0xbeef_u64));
+    note
+}
+
+#[tokio::test]
+async fn a_reorged_committed_anchor_is_rescanned_from_before_it() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(290)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?;
+    let stale = CurvyEventCursor::from(&position(300));
+    state.advance_cursor(CurvyEventKind::Committed, &stale)?;
+    let index = ScriptedIndex::default();
+    *index.rejected_anchor.lock() = stale.block_hash.clone();
+    index.pending.lock().push(fixture.note);
+    // The replacement block commits the note at the very position the stale cursor names, which
+    // resuming after that position would skip.
+    let replacement = in_replacement_block(completion(&fixture.note_id, 300));
+    index.committed.lock().push(replacement.clone());
+
+    for _ in 0..2 {
+        super::lifecycle::catch_up(&index, &tracker, None)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
+    assert_eq!(receiver.await?, ten());
+    // Refreshed with the replacement's canonical position and anchor.
+    assert_eq!(
+        state.cursor(CurvyEventKind::Committed)?,
+        Some(CurvyEventCursor::from(&replacement.position))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reorged_committed_floor_is_replayed_from_before_it() -> anyhow::Result<()> {
+    let test = bounded_replay()?;
+    let receiver = test.tracker.watch(
+        test.fixture.id,
+        test.fixture.address,
+        test.fixture.scan_secret.clone(),
+        ten(),
+    )?;
+    // Read from the persisted floors, as after a restart: the committed one is anchored.
+    let replay = test.tracker.take_replay().expect("the registration requests a replay");
+    let floor = replay.committed.clone().expect("a committed floor");
+    assert!(floor.block_hash.is_some());
+    // The floor's block was reorganised away: the index refuses its anchor, and the replacement
+    // block commits the allocation's note at the very position the floor names.
+    *test.index.rejected_anchor.lock() = floor.block_hash.clone();
+    {
+        let mut committed = test.index.committed.lock();
+        committed.retain(|note| note.note_id.0 != test.window_note_id);
+        committed.insert(0, in_replacement_block(completion(&test.window_note_id, 200)));
+    }
+
+    // Every pass recovers, not only the first.
+    for _ in 0..2 {
+        super::lifecycle::catch_up(&test.index, &test.tracker, Some(&replay))
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    assert_eq!(test.state.committed_amount(&test.fixture.id)?, ten());
+    assert_eq!(receiver.await?, ten());
+    // The recovered replay held the durable cursors, as every replay does.
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        assert_eq!(test.state.cursor(kind)?, Some(CurvyEventCursor::from(&position(350))));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_watch_set_stops_every_phase_without_moving_cursors() -> anyhow::Result<()> {
+    let new_tracker = || -> anyhow::Result<_> {
+        let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+        let fixture = owned_candidate(2)?;
+        let tracker = CurvyLifecycleTracker::new(Arc::new(RsCoreCurvyNoteDetector::for_token(4)), state.clone());
+        // Registered and then abandoned: nobody is waiting.
+        drop(tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?);
+        assert!(tracker.watched_allocations().is_empty());
+        Ok((state, tracker, fixture))
+    };
+
+    // Pending forward.
+    let (state, tracker, fixture) = new_tracker()?;
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note.clone());
+    super::lifecycle::catch_up(&index, &tracker, None)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.cursor(CurvyEventKind::Pending)?, None);
+
+    // Pending replay: nothing new after the cursor, a note inside the replay window.
+    let (state, tracker, fixture) = new_tracker()?;
+    let held = CurvyEventCursor::from(&position(300));
+    state.advance_cursor(CurvyEventKind::Pending, &held)?;
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note.clone());
+    let replay = ReplayFrom::default();
+    super::lifecycle::catch_up(&index, &tracker, Some(&replay))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(held));
+    assert!(state.owned_note_ids()?.is_empty());
+
+    // Committed forward: a committed page whose candidates meet the empty watch set.
+    let (state, tracker, fixture) = new_tracker()?;
+    let index = ScriptedIndex::default();
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    index.committed_candidates.lock().push(fixture.note);
+    super::lifecycle::catch_up(&index, &tracker, None)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(state.cursor(CurvyEventKind::Committed)?, None);
+    assert!(state.owned_note_ids()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unfinished_replay_is_not_kept_for_an_empty_watch_set() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(RsCoreCurvyNoteDetector::for_token(4)), state.clone());
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        state.advance_cursor(kind, &CurvyEventCursor::from(&position(5)))?;
+    }
+    // Registered and then abandoned: nobody is waiting.
+    drop(tracker.watch(fixture.id, fixture.address, fixture.scan_secret.clone(), ten())?);
+    assert!(tracker.watched_allocations().is_empty());
+    // The pass envelope takes the registration request before the explicit replay below.
+    assert!(tracker.take_replay().is_some());
+
+    // A committed candidate meets the empty watch set during the replay. The replay window
+    // reaches past the sampled head, but there is nobody left to finish it for.
+    let index = ScriptedIndex::default();
+    *index.head.lock() = Some((5, 1));
+    let mut candidate = fixture.note;
+    candidate.position = position(2);
+    index.committed_candidates.lock().push(candidate);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    let replay = ReplayFrom {
+        pending: Some(CurvyEventCursor::from(&position(1))),
+        committed: Some(CurvyEventCursor::from(&position(1))),
+    };
+    super::lifecycle::catch_up(&index, &tracker, Some(&replay))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        state.cursor(CurvyEventKind::Committed)?,
+        Some(CurvyEventCursor::from(&position(5)))
+    );
+    assert!(tracker.take_replay().is_none());
+    assert!(tracker.take_late_committed_replay().is_none());
+    Ok(())
+}
+
+/// A store that keeps no replay floors, like an external implementation written before they
+/// existed: it delegates everything and leaves `replay_floor` at its default. Its flag makes the
+/// floor read fail, like an unreadable floor row.
+struct FloorlessState(RedbCurvyDepositState, AtomicBool);
+
+impl FloorlessState {
+    fn new(inner: RedbCurvyDepositState) -> Self {
+        Self(inner, AtomicBool::new(false))
+    }
+
+    fn fail_replay_floor(&self) {
+        self.1.store(true, Ordering::SeqCst);
+    }
+}
+
+impl CurvyDepositState for FloorlessState {
+    fn cursor(&self, kind: CurvyEventKind) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+        self.0.cursor(kind)
+    }
+
+    fn record_owned_candidate(
+        &self,
+        note_id: &str,
+        note: DetectedCurvyNote,
+        cursor: &CurvyEventCursor,
+    ) -> Result<(), CurvyStateError> {
+        self.0.record_owned_candidate(note_id, note, cursor)
+    }
+
+    fn record_completion(
+        &self,
+        note_id: &str,
+        leaf_index: u64,
+        cursor: &CurvyEventCursor,
+    ) -> Result<Option<CommittedCurvyNote>, CurvyStateError> {
+        self.0.record_completion(note_id, leaf_index, cursor)
+    }
+
+    fn advance_cursor(&self, kind: CurvyEventKind, cursor: &CurvyEventCursor) -> Result<(), CurvyStateError> {
+        self.0.advance_cursor(kind, cursor)
+    }
+
+    fn committed_amount(&self, id: &PixAddressId) -> Result<HoprBalance, CurvyStateError> {
+        self.0.committed_amount(id)
+    }
+
+    fn committed_notes(&self, id: &PixAddressId) -> Result<Vec<CommittedCurvyNote>, CurvyStateError> {
+        self.0.committed_notes(id)
+    }
+
+    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+        self.0.remove_spent_notes(id, note_ids)
+    }
+
+    fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError> {
+        self.0.owned_note_ids()
+    }
+
+    fn store_scan_secret(&self, id: &PixAddressId, secret: &CurvyScanSecret) -> Result<(), CurvyStateError> {
+        self.0.store_scan_secret(id, secret)
+    }
+
+    fn scan_secret(&self, id: &PixAddressId) -> Result<Option<CurvyScanSecret>, CurvyStateError> {
+        self.0.scan_secret(id)
+    }
+
+    fn remove_scan_secret(&self, id: &PixAddressId) -> Result<(), CurvyStateError> {
+        self.0.remove_scan_secret(id)
+    }
+
+    fn replay_floor(
+        &self,
+        id: &PixAddressId,
+        kind: CurvyEventKind,
+    ) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+        if self.1.load(Ordering::SeqCst) {
+            Err(CurvyStateError::Corrupt(format!(
+                "unreadable replay floor for {id:?} {kind:?}"
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn wipe_chain_state(&self) -> Result<(), CurvyStateError> {
+        self.0.wipe_chain_state()
+    }
+}
+
+#[derive(Default)]
+struct RacySecretGate {
+    state: std::sync::Mutex<RacySecretGateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct RacySecretGateState {
+    initial_checks: usize,
+    both_checked: bool,
+    store_waiters: usize,
+    release_store: bool,
+}
+
+impl RacySecretGate {
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn wait_for_both_initial_checks(&self) {
+        let mut state = self.state.lock().expect("racy secret gate");
+        state.initial_checks += 1;
+        if state.initial_checks >= 2 {
+            state.both_checked = true;
+            self.changed.notify_all();
+            return;
+        }
+        let (state, wait) = self
+            .changed
+            .wait_timeout_while(state, Self::WAIT_TIMEOUT, |state| !state.both_checked)
+            .expect("racy secret gate");
+        assert!(!wait.timed_out(), "both callers did not reach scan_secret in time");
+        drop(state);
+    }
+
+    fn wait_for_store_waiters(&self, waiters: usize) {
+        let state = self.state.lock().expect("racy secret gate");
+        let (state, wait) = self
+            .changed
+            .wait_timeout_while(state, Self::WAIT_TIMEOUT, |state| state.store_waiters < waiters)
+            .expect("racy secret gate");
+        assert!(
+            !wait.timed_out(),
+            "both callers did not reach store_scan_secret in time"
+        );
+        drop(state);
+    }
+
+    fn wait_for_store_release(&self) {
+        let mut state = self.state.lock().expect("racy secret gate");
+        state.store_waiters += 1;
+        self.changed.notify_all();
+        let (state, wait) = self
+            .changed
+            .wait_timeout_while(state, Self::WAIT_TIMEOUT, |state| !state.release_store)
+            .expect("racy secret gate");
+        assert!(!wait.timed_out(), "the test did not release the secret store in time");
+        drop(state);
+    }
+
+    fn release_store(&self) {
+        let mut state = self.state.lock().expect("racy secret gate");
+        state.release_store = true;
+        self.changed.notify_all();
+    }
+}
+
+/// A store whose initial secret check is a check-then-store: both callers pass it before either
+/// may write.
+struct RacySecretState(FloorlessState, Arc<RacySecretGate>);
+
+impl RacySecretState {
+    fn new(inner: RedbCurvyDepositState) -> Self {
+        Self(FloorlessState::new(inner), Arc::new(RacySecretGate::default()))
+    }
+}
+
+impl CurvyDepositState for RacySecretState {
+    fn cursor(&self, kind: CurvyEventKind) -> Result<Option<CurvyEventCursor>, CurvyStateError> {
+        self.0.cursor(kind)
+    }
+
+    fn record_owned_candidate(
+        &self,
+        note_id: &str,
+        note: DetectedCurvyNote,
+        cursor: &CurvyEventCursor,
+    ) -> Result<(), CurvyStateError> {
+        self.0.record_owned_candidate(note_id, note, cursor)
+    }
+
+    fn record_completion(
+        &self,
+        note_id: &str,
+        leaf_index: u64,
+        cursor: &CurvyEventCursor,
+    ) -> Result<Option<CommittedCurvyNote>, CurvyStateError> {
+        self.0.record_completion(note_id, leaf_index, cursor)
+    }
+
+    fn advance_cursor(&self, kind: CurvyEventKind, cursor: &CurvyEventCursor) -> Result<(), CurvyStateError> {
+        self.0.advance_cursor(kind, cursor)
+    }
+
+    fn committed_amount(&self, id: &PixAddressId) -> Result<HoprBalance, CurvyStateError> {
+        self.0.committed_amount(id)
+    }
+
+    fn committed_notes(&self, id: &PixAddressId) -> Result<Vec<CommittedCurvyNote>, CurvyStateError> {
+        self.0.committed_notes(id)
+    }
+
+    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+        self.0.remove_spent_notes(id, note_ids)
+    }
+
+    fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError> {
+        self.0.owned_note_ids()
+    }
+
+    fn store_scan_secret(&self, id: &PixAddressId, secret: &CurvyScanSecret) -> Result<(), CurvyStateError> {
+        // Hold the first write until the test has released it: without the pool's guard both
+        // callers must reach this point, as a plain check-then-store would.
+        self.1.wait_for_store_release();
+        self.0.store_scan_secret(id, secret)
+    }
+
+    fn scan_secret(&self, id: &PixAddressId) -> Result<Option<CurvyScanSecret>, CurvyStateError> {
+        let secret = self.0.scan_secret(id)?;
+        // Hold both callers at their initial miss check, so neither can insert before the other
+        // has also seen the absence.
+        self.1.wait_for_both_initial_checks();
+        Ok(secret)
+    }
+
+    fn remove_scan_secret(&self, id: &PixAddressId) -> Result<(), CurvyStateError> {
+        self.0.remove_scan_secret(id)
+    }
+
+    fn wipe_chain_state(&self) -> Result<(), CurvyStateError> {
+        self.0.wipe_chain_state()
+    }
+}
+
+#[test]
+fn a_store_without_replay_floors_replays_from_genesis() -> anyhow::Result<()> {
+    let inner = RedbCurvyDepositState::in_memory()?;
+    let fixture = owned_candidate(1)?;
+    for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+        inner.advance_cursor(kind, &CurvyEventCursor::from(&position(300)))?;
+    }
+    inner.store_scan_secret(&fixture.id, &fixture.scan_secret)?;
+    // The inner store does keep a floor; the wrapper does not expose it.
+    assert!(inner.replay_floor(&fixture.id, CurvyEventKind::Committed)?.is_some());
+    let state = Arc::new(FloorlessState::new(inner));
+    assert_eq!(state.replay_floor(&fixture.id, CurvyEventKind::Pending)?, None);
+
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state);
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret, ten())?;
+    assert_eq!(tracker.take_replay(), Some(ReplayFrom::default()));
     Ok(())
 }
 
@@ -572,14 +1739,35 @@ fn deposit_data_round_trips_through_the_wire_form() -> anyhow::Result<()> {
 struct ScriptedIndex {
     fail_pending: std::sync::atomic::AtomicBool,
     pending_calls: std::sync::atomic::AtomicUsize,
+    /// A head to install after the first pending query, simulating an index advancing mid-pass.
+    head_after_pending: parking_lot::Mutex<Option<(u64, u64)>>,
+    /// The `after` of every `pending_notes` call, in order.
+    pending_afters: parking_lot::Mutex<Vec<Option<CurvyEventCursor>>>,
+    /// A block anchor the index refuses, as it would one whose block was reorganised away.
+    rejected_anchor: parking_lot::Mutex<Option<Hex32>>,
     snapshot_pending: bool,
     pending: parking_lot::Mutex<Vec<CurvyPendingNote>>,
     /// Committed notes served as candidates, for a source whose pending view missed them.
     committed_candidates: parking_lot::Mutex<Vec<CurvyPendingNote>>,
     committed: parking_lot::Mutex<Vec<CurvyCommittedNote>>,
-    head: parking_lot::Mutex<(u64, u64)>,
+    /// The `after` of every `committed_notes` call, in order.
+    committed_afters: parking_lot::Mutex<Vec<Option<CurvyEventCursor>>>,
+    /// A registration to run on the first committed query, simulating one landing mid-pass.
+    on_committed: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    committed_calls: std::sync::atomic::AtomicUsize,
+    /// Fails every `committed_notes` call from the second one on, as an endpoint outage.
+    fail_committed_on_second: AtomicBool,
+    /// The indexed head and finality, or `None` until a test sets one. An unset head serves every
+    /// row and treats the whole index as final.
+    head: parking_lot::Mutex<Option<(u64, u64)>>,
     spent_nullifiers: parking_lot::Mutex<HashSet<String>>,
     known_notes: parking_lot::Mutex<Option<HashSet<String>>>,
+    /// How many times `note_known` has been called.
+    note_known_calls: std::sync::atomic::AtomicUsize,
+    /// How long every `note_known` call takes, standing in for a Blokli round trip.
+    note_known_delay: parking_lot::Mutex<Option<Duration>>,
+    /// How many upcoming `indexed_head` calls fail, as an endpoint that is not up yet.
+    head_failures: parking_lot::Mutex<usize>,
 }
 
 fn ordinal(position: &CurvyEventPosition) -> (u64, u64, u64, u64) {
@@ -602,6 +1790,16 @@ fn cursor_ordinal(cursor: &CurvyEventCursor) -> (u64, u64, u64, u64) {
     )
 }
 
+impl ScriptedIndex {
+    fn check_anchor(&self, after: Option<&CurvyEventCursor>) -> Result<(), String> {
+        let rejected = self.rejected_anchor.lock();
+        match (after.and_then(|cursor| cursor.block_hash.as_ref()), rejected.as_ref()) {
+            (Some(anchor), Some(rejected)) if anchor == rejected => Err("unknown block hash".to_owned()),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[async_trait]
 impl CurvyIndexSource for ScriptedIndex {
     async fn pending_notes(
@@ -610,12 +1808,19 @@ impl CurvyIndexSource for ScriptedIndex {
         first: u32,
     ) -> Result<super::PendingNotesPage, String> {
         self.pending_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pending_afters.lock().push(after.clone());
+        if let Some(head) = self.head_after_pending.lock().take() {
+            *self.head.lock() = Some(head);
+        }
+        self.check_anchor(after.as_ref())?;
         if self.fail_pending.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("endpoint unavailable".to_owned());
         }
+        let head = *self.head.lock();
+        let visible = |note: &&CurvyPendingNote| head.is_none_or(|(head, _)| ordinal(&note.position).0 <= head);
         if self.snapshot_pending {
             return Ok(super::PendingNotesPage {
-                notes: self.pending.lock().clone(),
+                notes: self.pending.lock().iter().filter(visible).cloned().collect(),
                 has_more: false,
             });
         }
@@ -624,6 +1829,7 @@ impl CurvyIndexSource for ScriptedIndex {
             self.pending
                 .lock()
                 .iter()
+                .filter(visible)
                 .filter(|note| after.is_none_or(|after| ordinal(&note.position) > after))
                 .take(first as usize)
                 .cloned()
@@ -637,11 +1843,22 @@ impl CurvyIndexSource for ScriptedIndex {
         after: Option<CurvyEventCursor>,
         first: u32,
     ) -> Result<Vec<CurvyCommittedNote>, String> {
+        if let Some(on_committed) = self.on_committed.lock().take() {
+            on_committed();
+        }
+        self.committed_afters.lock().push(after.clone());
+        let call = self.committed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.fail_committed_on_second.load(std::sync::atomic::Ordering::SeqCst) && call >= 2 {
+            return Err("committed endpoint unavailable".to_owned());
+        }
+        self.check_anchor(after.as_ref())?;
         let after = after.as_ref().map(cursor_ordinal);
+        let head = *self.head.lock();
         Ok(self
             .committed
             .lock()
             .iter()
+            .filter(|note| head.is_none_or(|(head, _)| ordinal(&note.position).0 <= head))
             .filter(|note| after.is_none_or(|after| ordinal(&note.position) > after))
             .take(first as usize)
             .cloned()
@@ -654,10 +1871,12 @@ impl CurvyIndexSource for ScriptedIndex {
         first: u32,
     ) -> Result<Vec<CurvyPendingNote>, String> {
         let after = after.as_ref().map(cursor_ordinal);
+        let head = *self.head.lock();
         Ok(self
             .committed_candidates
             .lock()
             .iter()
+            .filter(|note| head.is_none_or(|(head, _)| ordinal(&note.position).0 <= head))
             .filter(|note| after.is_none_or(|after| ordinal(&note.position) > after))
             .take(first as usize)
             .cloned()
@@ -665,7 +1884,16 @@ impl CurvyIndexSource for ScriptedIndex {
     }
 
     async fn indexed_head(&self) -> Result<(u64, u64), String> {
-        Ok(*self.head.lock())
+        let failing = {
+            let mut left = self.head_failures.lock();
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Err("endpoint not up yet".to_owned());
+        }
+        Ok(self.head.lock().unwrap_or((u64::MAX, 0)))
     }
 
     async fn nullifier_spent(&self, nullifier: String) -> Result<bool, String> {
@@ -673,6 +1901,11 @@ impl CurvyIndexSource for ScriptedIndex {
     }
 
     async fn note_known(&self, note_id: String) -> Result<bool, String> {
+        self.note_known_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let delay = *self.note_known_delay.lock();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self
             .known_notes
             .lock()
@@ -682,14 +1915,25 @@ impl CurvyIndexSource for ScriptedIndex {
 }
 
 /// Records what the pool asked of the SDK instead of proving and submitting it.
+///
+/// Fails with the SDK adapter's own error type, so that what the pool tells apart by type — a
+/// settling direct shield — can be scripted as well as what it tells apart by text.
 #[derive(Default)]
 struct RecordingAdapter {
     funded: parking_lot::Mutex<Vec<(HoprBalance, Address)>>,
+    /// What each `fund` call was allowed to do with a shield whose grace is over, in order.
+    resends: parking_lot::Mutex<Vec<ShieldResend>>,
     funding_finality_failures: parking_lot::Mutex<usize>,
+    /// What the upcoming `fund` calls fail with, in order, before `fund` succeeds.
+    fund_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
+    /// What `fund` has added, which is what `available_balance` reports.
+    available: parking_lot::Mutex<HoprBalance>,
     /// How many upcoming `allocate` calls answer "not in the committed tree yet".
     tree_lag_failures: parking_lot::Mutex<usize>,
     /// Every `allocate` call, successful or not.
     allocate_attempts: parking_lot::Mutex<usize>,
+    /// What the upcoming `allocate` calls fail with, in order.
+    allocate_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
     allocations: parking_lot::Mutex<Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>>,
     withdrawals: parking_lot::Mutex<Vec<(Address, usize)>>,
     /// How many upcoming `withdraw` calls answer "the index did not reconcile with the chain".
@@ -698,6 +1942,8 @@ struct RecordingAdapter {
     withdraw_attempts: parking_lot::Mutex<usize>,
     consistent: parking_lot::Mutex<bool>,
     resets: parking_lot::Mutex<usize>,
+    /// Whether a shield is journalled as in flight, which a funding resumes.
+    shield_in_flight: parking_lot::Mutex<bool>,
 }
 
 impl RecordingAdapter {
@@ -713,6 +1959,11 @@ impl RecordingAdapter {
 #[error("{0}")]
 struct ScriptedFailure(String);
 
+/// An SDK failure that only carries text, as the SDK's own `anyhow` errors do.
+fn sdk_failure(message: &str) -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("{message}"))
+}
+
 /// What the SDK reports while the funding note is committed on chain but not yet in the tree the
 /// SDK rebuilds from its (finalized) snapshot.
 const TREE_LAG: &str = "Curvy SDK operation failed: PIX aggregation input not found in committed tree";
@@ -723,18 +1974,34 @@ const INDEX_LAG: &str = "Curvy SDK operation failed: sync: index did not reconci
 
 #[async_trait]
 impl CurvySdkAdapter for RecordingAdapter {
-    type Error = ScriptedFailure;
+    type Error = RsSdkCurvyAdapterError;
 
-    async fn ensure_funded(&self, gross: HoprBalance, recovery_address: Address) -> Result<(), Self::Error> {
+    async fn fund(
+        &self,
+        gross: HoprBalance,
+        recovery_address: Address,
+        resend: ShieldResend,
+    ) -> Result<(), Self::Error> {
         self.funded.lock().push((gross, recovery_address));
+        self.resends.lock().push(resend);
+        if let Some(failure) = self.fund_failures.lock().pop_front() {
+            return Err(failure);
+        }
         let mut waiting = self.funding_finality_failures.lock();
         if *waiting > 0 {
             *waiting -= 1;
-            return Err(ScriptedFailure(
-                super::sdk::RsSdkCurvyAdapterError::RelayFinalityPending.to_string(),
-            ));
+            return Err(RsSdkCurvyAdapterError::RelayFinalityPending);
         }
+        *self.available.lock() += gross;
         Ok(())
+    }
+
+    async fn shield_in_flight(&self) -> bool {
+        *self.shield_in_flight.lock()
+    }
+
+    async fn available_balance(&self) -> Result<HoprBalance, Self::Error> {
+        Ok(*self.available.lock())
     }
 
     async fn allocate(
@@ -742,11 +2009,14 @@ impl CurvySdkAdapter for RecordingAdapter {
         deposits: Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>,
     ) -> Result<(), Self::Error> {
         *self.allocate_attempts.lock() += 1;
+        if let Some(error) = self.allocate_failures.lock().pop_front() {
+            return Err(error);
+        }
         {
             let mut lagging = self.tree_lag_failures.lock();
             if *lagging > 0 {
                 *lagging -= 1;
-                return Err(ScriptedFailure(TREE_LAG.to_owned()));
+                return Err(sdk_failure(TREE_LAG));
             }
         }
         self.allocations.lock().extend(deposits);
@@ -765,7 +2035,7 @@ impl CurvySdkAdapter for RecordingAdapter {
             let mut lagging = self.sweep_lag_failures.lock();
             if *lagging > 0 {
                 *lagging -= 1;
-                return Err(ScriptedFailure(INDEX_LAG.to_owned()));
+                return Err(sdk_failure(INDEX_LAG));
             }
         }
         self.withdrawals.lock().push((dst, notes.len()));
@@ -773,8 +2043,10 @@ impl CurvySdkAdapter for RecordingAdapter {
             .iter()
             .fold(HoprBalance::zero(), |total, note| total + note.deposit.amount);
         Ok(CurvyWithdrawalOutcome {
+            // Like the SDK adapter, zero-amount notes are left out of the withdrawal.
             spent_note_ids: notes
                 .iter()
+                .filter(|note| !note.deposit.amount.is_zero())
                 .map(|note| {
                     format!(
                         "0x{:064x}",
@@ -815,9 +2087,258 @@ async fn test_node() -> anyhow::Result<Arc<ChainNodeOf>> {
             XDaiBalance::new_base(1),
             HoprBalance::new_base(1000),
         )
+        // The Safe the node identity names, which a funding reads the balance of.
+        .with_balances([(
+            hopr_api::node::NodeOnchainIdentity::default().safe_address,
+            HoprBalance::new_base(1000),
+        )])
         .build_dynamic_client(Address::from(SAFE));
     let connector = create_test_blokli_connector(&me, sim, Address::from(SAFE)).await?;
     Ok(Arc::new(ChainNode(Arc::new(connector))))
+}
+
+/// The direct shield of the note `(1, 2, 1000, [4, 5], 6)` through `aggregator`.
+fn direct_shield_payload(aggregator: Address) -> Erc777Payload {
+    Erc777Payload::Curvy(CurvyErc777Payload::DirectShield {
+        aggregator,
+        note: CurvyNote {
+            owner_hash: 1.into(),
+            token: 2.into(),
+            amount: 1000.into(),
+            ephemeral_key: [4.into(), 5.into()],
+            view_tag: 6,
+        },
+    })
+}
+
+/// A direct shield is one ERC-777 `send` from the node's Safe, made by the node's own chain API:
+/// the Safe pays the gross amount, the router is credited, and the node account, which only signs,
+/// is not drawn on.
+#[test_log::test(tokio::test)]
+async fn a_direct_shield_is_sent_from_the_safe_by_the_node_chain_api() -> anyhow::Result<()> {
+    use hopr_api::{
+        chain::ChainValues,
+        types::{
+            crypto::prelude::OffchainKeypair,
+            internal::prelude::{AccountEntry, AccountType},
+        },
+    };
+
+    let me = ChainKeypair::random();
+    let safe: Address = [0x5a; 20].into();
+    let router: Address = [0xbb; 20].into();
+    let aggregator: Address = [0xcc; 20].into();
+    let sim = BlokliTestStateBuilder::default()
+        .with_accounts([(
+            AccountEntry {
+                public_key: *OffchainKeypair::random().public(),
+                chain_addr: me.public().to_address(),
+                entry_type: AccountType::NotAnnounced,
+                safe_address: Some(safe),
+                key_id: 0u32.into(),
+            },
+            HoprBalance::new_base(1000),
+            XDaiBalance::new_base(10),
+        )])
+        .build_dynamic_client(Address::from(SAFE));
+    let api = Arc::new(create_test_blokli_connector(&me, sim, Address::from(SAFE)).await?);
+
+    let gross = 25_u128;
+    let shielder = super::safe_direct_shielder(Arc::clone(&api));
+    shielder(direct_shield_payload(aggregator), router, gross).await?;
+
+    let hopr = |address: Address| {
+        let api = Arc::clone(&api);
+        async move { ChainValues::balance::<_, Address>(&*api, address).await }
+    };
+    let moved = HoprBalance::from(U256::from(gross));
+    assert_eq!(hopr(safe).await?, HoprBalance::new_base(1000) - moved, "the Safe pays");
+    assert_eq!(hopr(router).await?, moved, "the router is credited");
+    assert!(
+        hopr(me.public().to_address()).await?.is_zero(),
+        "the node account signs the module call and pays nothing but gas"
+    );
+    Ok(())
+}
+
+/// One recorded `send_erc777`: the amount, the recipient and the payload.
+type RecordedSend = (HoprBalance, Address, Erc777Payload);
+
+/// The chain API the shield tests hand the pool: it records every `send`, its pending future
+/// ends as scripted (`None` is a confirmation), and its `submission_failure` answers as scripted,
+/// so that what the shielder and the funder make of each answer is the only thing under test:
+/// the classification itself belongs to the chain API.
+#[derive(Clone, Default)]
+struct RecordingChainApi {
+    sends: Arc<parking_lot::Mutex<Vec<RecordedSend>>>,
+    pending_fails: Option<hopr_api::chain::SubmissionFailure>,
+}
+
+impl RecordingChainApi {
+    fn pending(&self) -> futures::future::BoxFuture<'static, Result<hopr_api::chain::ChainReceipt, ScriptedFailure>> {
+        use futures::FutureExt;
+        let failed = self.pending_fails.is_some();
+        async move {
+            if failed {
+                Err(ScriptedFailure("the transaction failed".to_owned()))
+            } else {
+                Ok(hopr_api::chain::ChainReceipt::default())
+            }
+        }
+        .boxed()
+    }
+}
+
+#[async_trait]
+impl hopr_api::chain::ChainWriteAccountOperations for RecordingChainApi {
+    type Error = ScriptedFailure;
+
+    fn submission_failure(&self, error: &Self::Error) -> hopr_api::chain::SubmissionFailure {
+        assert_eq!(
+            error.0, "the transaction failed",
+            "classifies the pending future's error"
+        );
+        self.pending_fails.expect("only a failure is classified")
+    }
+
+    async fn announce(
+        &self,
+        _multiaddrs: &[hopr_api::types::internal::prelude::Multiaddr],
+        _key: &hopr_api::types::crypto::prelude::OffchainKeypair,
+    ) -> Result<
+        futures::future::BoxFuture<'life0, Result<hopr_api::chain::ChainReceipt, Self::Error>>,
+        hopr_api::chain::AnnouncementError<Self::Error>,
+    > {
+        unreachable!("a shield does not announce")
+    }
+
+    async fn withdraw<C: hopr_api::types::primitive::prelude::Currency + Send>(
+        &self,
+        _balance: hopr_api::types::primitive::prelude::Balance<C>,
+        _recipient: &Address,
+    ) -> Result<futures::future::BoxFuture<'life0, Result<hopr_api::chain::ChainReceipt, Self::Error>>, Self::Error>
+    {
+        Ok(self.pending())
+    }
+
+    async fn send_erc777(
+        &self,
+        balance: HoprBalance,
+        recipient: &Address,
+        payload: &Erc777Payload,
+    ) -> Result<futures::future::BoxFuture<'life0, Result<hopr_api::chain::ChainReceipt, Self::Error>>, Self::Error>
+    {
+        self.sends.lock().push((balance, *recipient, payload.clone()));
+        Ok(self.pending())
+    }
+
+    async fn withdraw_from_signer<C: hopr_api::types::primitive::prelude::Currency + Send>(
+        &self,
+        _signer: &ChainKeypair,
+        _balance: hopr_api::types::primitive::prelude::Balance<C>,
+        _recipient: &Address,
+    ) -> Result<futures::future::BoxFuture<'life0, Result<hopr_api::chain::ChainReceipt, Self::Error>>, Self::Error>
+    {
+        unreachable!("a shield does not withdraw from the node account")
+    }
+
+    async fn register_safe(
+        &self,
+        _safe_address: &Address,
+    ) -> Result<
+        futures::future::BoxFuture<'life0, Result<hopr_api::chain::ChainReceipt, Self::Error>>,
+        hopr_api::chain::SafeRegistrationError<Self::Error>,
+    > {
+        unreachable!("a shield does not register a Safe")
+    }
+}
+
+/// What the chain API is handed is exactly the ERC-777 `send` a direct shield is: the gross
+/// amount, the router as the recipient, and the router's payload — the aggregator and the note.
+#[test_log::test(tokio::test)]
+async fn the_direct_shielder_hands_the_router_payload_to_the_chain_api() -> anyhow::Result<()> {
+    let api = RecordingChainApi::default();
+    let router: Address = [0xbb; 20].into();
+    let aggregator: Address = [0xcc; 20].into();
+    let gross = 25_u128;
+
+    let shielder = super::safe_direct_shielder(api.clone());
+    shielder(direct_shield_payload(aggregator), router, gross).await?;
+
+    let sends = api.sends.lock().clone();
+    assert_eq!(
+        sends,
+        vec![(
+            HoprBalance::from(U256::from(gross)),
+            router,
+            direct_shield_payload(aggregator)
+        )],
+        "one send: the gross amount to the router, carrying the router's payload"
+    );
+    Ok(())
+}
+
+/// What the shielder and the funder make of the chain API's own classification of a failed
+/// transaction: each answer maps to the failure that says what the float is left in, with the
+/// error's text as its reason, and a confirmation carries the transaction hash.
+#[tokio::test]
+async fn a_failed_shield_transaction_is_classified_by_the_chain_api() {
+    use hopr_api::chain::SubmissionFailure;
+
+    use super::{Confirmed, ShieldFailure};
+
+    let router: Address = [0xbb; 20].into();
+    let hash = hopr_api::chain::ChainReceipt::default().to_string();
+    for pending_fails in [
+        None,
+        Some(SubmissionFailure::NotSubmitted),
+        Some(SubmissionFailure::Reverted),
+        Some(SubmissionFailure::Unknown),
+    ] {
+        let api = RecordingChainApi {
+            pending_fails,
+            ..Default::default()
+        };
+        let shielder = super::safe_direct_shielder(api.clone());
+        let funder = super::safe_funder(api);
+        let outcomes = [
+            shielder(direct_shield_payload([0xcc; 20].into()), router, 25).await,
+            funder(router, HoprBalance::from(U256::from(25_u8))).await,
+        ];
+        for outcome in outcomes {
+            match (pending_fails, outcome) {
+                (None, Ok(confirmed)) => assert_eq!(confirmed, Confirmed { tx: hash.clone() }),
+                (Some(SubmissionFailure::NotSubmitted), Err(ShieldFailure::NotSubmitted(reason)))
+                | (Some(SubmissionFailure::Reverted), Err(ShieldFailure::Reverted { reason }))
+                | (Some(SubmissionFailure::Unknown), Err(ShieldFailure::Unconfirmed(reason))) => {
+                    assert_eq!(reason, "the transaction failed")
+                }
+                (script, outcome) => panic!("{script:?} became {outcome:?}"),
+            }
+        }
+    }
+}
+
+/// A direct shield that is settling, or confirmed and not yet indexed, is waited out by funding;
+/// any other failure of it is not.
+#[test]
+fn a_settling_direct_shield_is_lag() {
+    use super::sdk::RsSdkCurvyAdapterError as Error;
+    let settling = Error::ShieldSettling {
+        note: "0x01".into(),
+        gross: 7,
+        since: None,
+        resend_after: None,
+    };
+    let unindexed = Error::ShieldConfirmedUnindexed {
+        note: "0x01".into(),
+        gross: 7,
+        tx: "0x02".into(),
+        resend_after: None,
+    };
+    assert!(super::shield_lag(&settling).is_some(), "{settling}");
+    assert!(super::shield_lag(&unindexed).is_some(), "{unindexed}");
+    assert!(super::shield_lag(&Error::Funding("refused".into())).is_none());
 }
 
 struct Harness {
@@ -827,19 +2348,28 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// A pool whose deposit and funding budgets are both `tracking_time`.
 async fn harness(adapter: RecordingAdapter, tracking_time: Duration) -> anyhow::Result<Harness> {
+    harness_with_budgets(adapter, tracking_time, tracking_time).await
+}
+
+async fn harness_with_budgets(
+    adapter: RecordingAdapter,
+    tracking_time: Duration,
+    funding_time: Duration,
+) -> anyhow::Result<Harness> {
     let dir = tempfile::tempdir()?;
-    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?;
+    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), TEST_PASSWORD)?;
     let node = test_node().await?;
     let cfg = CurvyDepositPoolConfig {
         max_deposit_tracking_time: tracking_time,
+        max_funding_time: funding_time,
         token: Some(4),
         ..Default::default()
     };
     let pool = CurvyDepositPool::with_parts(
         node,
         cfg,
-        HoprBalance::new_base(100),
         ScriptedIndex::default(),
         adapter,
         RsCoreCurvyNoteDetector::for_token(4),
@@ -869,14 +2399,19 @@ async fn pool_round_trip_generate_deposit_notify_and_sweep() -> anyhow::Result<(
     assert_eq!(&stored.public(), data.scan_key());
     assert_eq!(pool.generate_deposit_data(&id).await?, data);
 
-    // Entry: the first deposit shields the float from the Safe (the portal's recovery address is
-    // the node's Safe, whatever the node says it is), then allocates.
-    pool.deposit_funds_to(&id, &address, ten(), data.clone()).await?;
+    // Entry: whoever decides to fund shields the float from the Safe (the portal's recovery
+    // address is the node's Safe, whatever the node says it is); a deposit then allocates from
+    // that funding and shields nothing itself.
+    assert!(pool.available_balance().await?.is_zero());
+    pool.fund(HoprBalance::new_base(100)).await?;
     let safe = pool.node.identity().safe_address;
     assert_eq!(
         harness.adapter.funded.lock().as_slice(),
         &[(HoprBalance::new_base(100), safe)]
     );
+    assert_eq!(pool.available_balance().await?, HoprBalance::new_base(100));
+    pool.deposit_funds_to(&id, &address, ten(), data.clone()).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 1, "a deposit does not shield");
     assert_eq!(
         harness.adapter.allocations.lock().as_slice(),
         &[(id, address, *data.scan_key(), ten())]
@@ -889,7 +2424,6 @@ async fn pool_round_trip_generate_deposit_notify_and_sweep() -> anyhow::Result<(
     // Exit: waits for it to be committed and final.
     let notification = pool.notify_deposit(id, address, ten())?;
     harness.index.committed.lock().push(completion(&note_id, 6));
-    *harness.index.head.lock() = (8, 1);
     let (confirmed_id, confirmed_address, confirmed) = notification.await?;
     assert_eq!((confirmed_id, confirmed_address, confirmed), (id, address, ten()));
     assert_eq!(pool.state().committed_amount(&id)?, ten());
@@ -921,7 +2455,6 @@ async fn a_note_committed_before_it_was_seen_pending_is_still_discovered() -> an
     harness.index.committed_candidates.lock().push(candidate);
     let notification = pool.notify_deposit(id, address, ten())?;
     harness.index.committed.lock().push(completion(&note_id, 6));
-    *harness.index.head.lock() = (8, 1);
     let (confirmed_id, confirmed_address, confirmed) = notification.await?;
     assert_eq!((confirmed_id, confirmed_address, confirmed), (id, address, ten()));
     assert_eq!(pool.state().committed_amount(&id)?, ten());
@@ -949,6 +2482,57 @@ async fn sweeping_an_allocation_with_nothing_committed_keeps_the_key() -> anyhow
 }
 
 #[tokio::test]
+async fn a_sweep_removes_zero_amount_notes_from_the_store() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let id = pix_id(1);
+    let owner = BjjKeypair::random();
+    let address = *owner.public();
+    let data = pool.generate_deposit_data(&id).await?;
+    let (pending, note_id) = pending_note_for(data.scan_key(), &address, 10, 4, "13", 5)?;
+    harness.index.pending.lock().push(pending);
+    let notification = pool.notify_deposit(id, address, ten())?;
+    harness.index.committed.lock().push(completion(&note_id, 6));
+    notification.await?;
+
+    // A zero-amount note, as a store written before the scan skipped them holds.
+    let zero = KnownOwner::new(
+        bjj_point(&address).map_err(anyhow::Error::msg)?,
+        Bn254Fr::from_fr(curvy_core::Fr::from(9_u8)),
+    )
+    .note(
+        curvy_core::Fr::from(0_u8),
+        curvy_core::Fr::from(4_u8),
+        (curvy_core::Fr::from(1_u8), curvy_core::Fr::from(2_u8)),
+        curvy_core::Fr::from(3_u8),
+    );
+    let zero_id = format!(
+        "0x{:064x}",
+        U256::from_be_bytes(curvy_core::field::fr_to_be_32(&zero.id()))
+    );
+    pool.state().record_owned_candidate(
+        &zero_id,
+        DetectedCurvyNote {
+            deposit: OwnedCurvyDeposit {
+                id,
+                address,
+                amount: HoprBalance::zero(),
+            },
+            note: zero,
+        },
+        &CurvyEventCursor::from(&position(9)),
+    )?;
+    pool.state()
+        .record_completion(&zero_id, 8, &CurvyEventCursor::from(&position(10)))?;
+    assert_eq!(pool.state().committed_notes(&id)?.len(), 2);
+
+    pool.withdraw_deposit(&id, &owner, Address::from(SAFE), None).await?;
+    assert!(pool.state().committed_notes(&id)?.is_empty());
+    assert!(pool.state().owned_note_ids()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
     let pool = &harness.pool;
@@ -960,7 +2544,6 @@ async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Re
     harness.index.pending.lock().push(pending);
     let notification = pool.notify_deposit(id, address, ten())?;
     harness.index.committed.lock().push(completion(&note_id, 6));
-    *harness.index.head.lock() = (8, 1);
     notification.await?;
 
     // The chain already knows the nullifier: a sweep whose outcome was lost.
@@ -976,6 +2559,91 @@ async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Re
     assert!(matches!(result, Err(StrategyError::CriteriaNotSatisfied)), "{result:?}");
     assert!(harness.adapter.withdrawals.lock().is_empty());
     assert!(pool.state().committed_notes(&id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn generate_deposit_data_records_its_replay_floors() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let id = pix_id(1);
+    let state = harness.pool.state();
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(100)))?;
+    state.advance_cursor(CurvyEventKind::Committed, &CurvyEventCursor::from(&position(7)))?;
+
+    harness.pool.generate_deposit_data(&id).await?;
+
+    assert_eq!(
+        state.replay_floor(&id, CurvyEventKind::Pending)?,
+        Some(CurvyEventCursor::new(36, 0, 0, 0))
+    );
+    assert_eq!(
+        state.replay_floor(&id, CurvyEventKind::Committed)?,
+        Some(CurvyEventCursor::from(&position(7)))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_generate_deposit_data_agrees() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = RacySecretState::new(RedbCurvyDepositState::open(
+        dir.path().join("curvy-pix.redb"),
+        TEST_PASSWORD,
+    )?);
+    let cfg = CurvyDepositPoolConfig {
+        max_deposit_tracking_time: Duration::from_secs(5),
+        max_funding_time: Duration::from_secs(5),
+        token: Some(4),
+        ..Default::default()
+    };
+    let gate = Arc::clone(&state.1);
+    let pool = Arc::new(CurvyDepositPool::with_parts(
+        test_node().await?,
+        cfg,
+        ScriptedIndex::default(),
+        RecordingAdapter::consistent(),
+        RsCoreCurvyNoteDetector::for_token(4),
+        state,
+    ));
+    let id = pix_id(1);
+    let start = Arc::new(std::sync::Barrier::new(3));
+    let caller = |start: Arc<std::sync::Barrier>| {
+        let pool = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("caller runtime");
+            start.wait();
+            let data = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), pool.generate_deposit_data(&id)).await
+            });
+            data.expect("deposit data generation timed out")
+                .map_err(anyhow::Error::from)
+        })
+    };
+    let first = caller(Arc::clone(&start));
+    let second = caller(Arc::clone(&start));
+    // Release the writes once both callers are inside them (no pool guard), or once the first
+    // holds the pool's guard (so the second cannot reach the write).
+    let releaser_pool = Arc::clone(&pool);
+    let releaser = std::thread::spawn(move || {
+        gate.wait_for_store_waiters(1);
+        if let Ok(guard) = releaser_pool.scan_secret_init.try_lock() {
+            drop(guard);
+            gate.wait_for_store_waiters(2);
+        }
+        gate.release_store();
+    });
+    start.wait();
+    let a = first.join().expect("first caller")?;
+    let b = second.join().expect("second caller")?;
+    releaser.join().expect("releaser thread");
+    assert_eq!(a, b);
+    assert_eq!(
+        pool.state().scan_secret(&id)?.expect("stored secret").public(),
+        *a.scan_key()
+    );
     Ok(())
 }
 
@@ -1050,7 +2718,44 @@ async fn a_batch_is_one_allocation_call() -> anyhow::Result<()> {
     assert!(matches!(outcomes[1], Ok((id, ())) if id == second));
     assert!(outcomes[2].is_err());
     assert_eq!(harness.adapter.allocations.lock().len(), 2);
-    assert_eq!(harness.adapter.funded.lock().len(), 1);
+    assert!(
+        harness.adapter.funded.lock().is_empty(),
+        "a transfer from the funding never shields"
+    );
+    Ok(())
+}
+
+/// A Session closing mid-proof stops the whole chunk before submission, so every item moved nothing.
+#[tokio::test]
+async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .allocate_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::AllocationCancelled);
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let (closed, open) = (pix_id(1), pix_id(2));
+    let deposits = vec![
+        (
+            closed,
+            *BjjKeypair::random().public(),
+            ten(),
+            pool.generate_deposit_data(&closed).await?,
+        ),
+        (
+            open,
+            *BjjKeypair::random().public(),
+            ten(),
+            pool.generate_deposit_data(&open).await?,
+        ),
+    ];
+
+    let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+    for outcome in outcomes {
+        let error = outcome.unwrap_err();
+        assert!(error.moved_no_funds(), "{error}");
+    }
     Ok(())
 }
 
@@ -1071,7 +2776,6 @@ async fn missing_notes_preserve_state_and_reconciliation_can_retry() -> anyhow::
     pool.state().store_scan_secret(&fixture.id, &fixture.scan_secret)?;
     // An incomplete/rebuilt index is not evidence of another chain.
     *harness.index.known_notes.lock() = Some(HashSet::new());
-    *harness.index.head.lock() = (10, 1);
     let first_id = pix_id(9);
     assert!(pool.generate_deposit_data(&first_id).await.is_err());
     assert_eq!(pool.state().owned_note_ids()?, vec![fixture.note_id.clone()]);
@@ -1084,6 +2788,144 @@ async fn missing_notes_preserve_state_and_reconciliation_can_retry() -> anyhow::
     assert!(pool.state().scan_secret(&first_id)?.is_some());
     assert!(pool.state().scan_secret(&fixture.id)?.is_some());
     assert_eq!(*harness.adapter.resets.lock(), 0);
+    Ok(())
+}
+
+/// Records `count` owned notes under distinct ids. The fixture's one detected note is stored
+/// under made-up ids, because the fixtures derive the same note id whatever the block.
+fn record_owned_notes(state: &impl CurvyDepositState, count: u64) -> anyhow::Result<Vec<String>> {
+    let fixture = owned_candidate(1)?;
+    let detected = fixture
+        .detector
+        .detect_owned_note(
+            &fixture.note,
+            &[(fixture.id, fixture.address, fixture.scan_secret.clone())],
+        )?
+        .expect("detected");
+    let ids = (1..=count).map(|i| format!("0x{i:064x}")).collect::<Vec<_>>();
+    for (block, id) in (1..).zip(&ids) {
+        state.record_owned_candidate(id, detected.clone(), &CurvyEventCursor::from(&position(block)))?;
+    }
+    Ok(ids)
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reconciliation_takes_the_check_off_the_first_request() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    record_owned_notes(pool.state(), 5)?;
+
+    pool.start_reconciliation();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pool.reconciled.initialized() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the startup reconciliation did not complete"))?;
+    assert_eq!(harness.index.note_known_calls.load(Ordering::SeqCst), 5);
+
+    harness.index.note_known_calls.store(0, Ordering::SeqCst);
+    pool.generate_deposit_data(&pix_id(9)).await?;
+    assert_eq!(harness.index.note_known_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reconciliation_retries_until_it_passes() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    *harness.index.head_failures.lock() = 3;
+
+    harness.pool.start_reconciliation();
+    // Attempts run at 0 s, 1 s, 3 s and 7 s: the waits double from one second.
+    tokio::time::sleep(Duration::from_millis(6500)).await;
+    assert!(!harness.pool.reconciled.initialized());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(harness.pool.reconciled.initialized());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn owned_notes_are_checked_in_parallel() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    record_owned_notes(harness.pool.state(), 16)?;
+    *harness.index.note_known_delay.lock() = Some(Duration::from_secs(1));
+
+    let started = tokio::time::Instant::now();
+    harness.pool.ensure_reconciled().await?;
+
+    // Sixteen notes, eight at a time, one second each: two rounds, not sixteen.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(harness.index.note_known_calls.load(Ordering::SeqCst), 16);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_note_still_refuses_under_the_parallel_check() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let ids = record_owned_notes(harness.pool.state(), 16)?;
+    // The state lists notes in key order, so the first one asked about is the unknown one.
+    *harness.index.known_notes.lock() = Some(ids.iter().skip(1).cloned().collect());
+
+    let error = harness.pool.ensure_reconciled().await.expect_err("one note is unknown");
+    assert!(error.is_reconciliation_pending(), "{error}");
+    assert!(
+        harness.index.note_known_calls.load(Ordering::SeqCst) < 16,
+        "the check stops at the first unknown note"
+    );
+    assert!(!harness.pool.reconciled.initialized());
+
+    *harness.index.known_notes.lock() = None;
+    harness.pool.ensure_reconciled().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_during_startup_reconciliation_waits_for_it() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    record_owned_notes(harness.pool.state(), 5)?;
+    *harness.index.note_known_delay.lock() = Some(Duration::from_secs(1));
+
+    harness.pool.start_reconciliation();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!harness.pool.reconciled.initialized(), "the check is still running");
+
+    tokio::time::timeout(Duration::from_secs(10), harness.pool.generate_deposit_data(&pix_id(9)))
+        .await
+        .map_err(|_| anyhow::anyhow!("the request did not complete"))??;
+    // One pass served both: the request waited for the running attempt instead of starting its own.
+    assert_eq!(harness.index.note_known_calls.load(Ordering::SeqCst), 5);
+    assert!(harness.pool.reconciled.initialized());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn starting_the_reconciliation_twice_runs_one_task() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    *harness.index.head_failures.lock() = usize::MAX;
+    harness.pool.start_reconciliation();
+    harness.pool.start_reconciliation();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The pool's reference, the harness's own clone and the one task's; a second task would be a fourth.
+    assert_eq!(Arc::strong_count(&harness.index), 3);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_pool_stops_the_startup_reconciliation() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    *harness.index.head_failures.lock() = usize::MAX;
+    harness.pool.start_reconciliation();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(Arc::strong_count(&harness.index) > 1, "the task holds the index");
+
+    drop(harness.pool);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(Arc::strong_count(&harness.index), 1);
     Ok(())
 }
 
@@ -1102,7 +2944,6 @@ async fn state_from_the_same_chain_is_kept() -> anyhow::Result<()> {
     pool.state()
         .record_owned_candidate(&fixture.note_id, detected, &CurvyEventCursor::from(&position(1)))?;
     *harness.index.known_notes.lock() = Some(HashSet::from([fixture.note_id.clone()]));
-    *harness.index.head.lock() = (10, 1);
 
     let first_id = pix_id(9);
     pool.generate_deposit_data(&first_id).await?;
@@ -1113,15 +2954,16 @@ async fn state_from_the_same_chain_is_kept() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn pool_transfer_is_not_supported() -> anyhow::Result<()> {
+async fn pool_transfer_from_a_deposit_is_not_supported() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
     let dst_id = pix_id(2);
     let data = harness.pool.generate_deposit_data(&dst_id).await?;
+    let src_id = pix_id(1);
+    let key = BjjKeypair::random();
     let result = harness
         .pool
         .pool_transfer(
-            &pix_id(1),
-            &BjjKeypair::random(),
+            PoolTransferSource::Deposit { id: &src_id, key: &key },
             &dst_id,
             *BjjKeypair::random().public(),
             data,
@@ -1129,6 +2971,38 @@ async fn pool_transfer_is_not_supported() -> anyhow::Result<()> {
         )
         .await;
     assert!(result.is_err());
+    assert!(harness.adapter.allocations.lock().is_empty());
+    Ok(())
+}
+
+/// A transfer from the funding is an allocation of the given amount; without one it is refused,
+/// since an allocation is paid from one note plus fees and "all of it" is not such an amount.
+#[tokio::test]
+async fn pool_transfer_from_the_funding_allocates() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    pool.fund(HoprBalance::new_base(30)).await?;
+    let dst_id = pix_id(2);
+    let dst = *BjjKeypair::random().public();
+    let data = pool.generate_deposit_data(&dst_id).await?;
+
+    pool.pool_transfer(PoolTransferSource::Funding, &dst_id, dst, data.clone(), Some(ten()))
+        .await?;
+    let refused = pool
+        .pool_transfer(PoolTransferSource::Funding, &dst_id, dst, data.clone(), None)
+        .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("needs an amount")),
+        "{refused:?}"
+    );
+
+    assert_eq!(
+        harness.adapter.allocations.lock().as_slice(),
+        &[(dst_id, dst, *data.scan_key(), ten())]
+    );
+    assert_eq!(harness.adapter.funded.lock().len(), 1);
     Ok(())
 }
 
@@ -1136,18 +3010,234 @@ async fn pool_transfer_is_not_supported() -> anyhow::Result<()> {
 // Mode configuration
 // ---------------------------------------------------------------------------
 
+/// Funding waits out a pending finality within the pool's own budget, as a deposit does, rather
+/// than handing the lag to whoever funds. A deposit never funds.
 #[test_log::test(tokio::test)]
-async fn a_deposit_waits_for_finality_before_funding() -> anyhow::Result<()> {
+async fn funding_waits_out_a_pending_finality() -> anyhow::Result<()> {
     let adapter = RecordingAdapter::consistent();
     *adapter.funding_finality_failures.lock() = 2;
     let harness = harness(adapter, Duration::from_secs(2)).await?;
     let id = pix_id(1);
     let owner = BjjKeypair::random();
     let data = harness.pool.generate_deposit_data(&id).await?;
+
+    harness.pool.fund(ten()).await?;
+    assert_eq!(
+        harness.adapter.funded.lock().len(),
+        3,
+        "two lagging attempts, then funded"
+    );
+
     harness.pool.deposit_funds_to(&id, owner.public(), ten(), data).await?;
-    assert_eq!(harness.adapter.funded.lock().len(), 3);
+    assert_eq!(harness.adapter.funded.lock().len(), 3, "the deposit did not fund");
     assert_eq!(*harness.adapter.allocate_attempts.lock(), 1);
     assert_eq!(harness.adapter.allocations.lock().len(), 1);
+    Ok(())
+}
+
+fn settling_shield() -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::ShieldSettling {
+        note: "0x01".into(),
+        gross: 10,
+        since: Some(1_700_000_000),
+        resend_after: Some(grace_ending_in(3600)),
+    }
+}
+
+/// A grace that ends `seconds` from now.
+fn grace_ending_in(seconds: u64) -> u64 {
+    super::sdk::unix_now().expect("a clock") + seconds
+}
+
+fn unindexed_shield() -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+        note: "0x01".into(),
+        gross: 10,
+        tx: "0x02".into(),
+        resend_after: Some(grace_ending_in(3600)),
+    }
+}
+
+/// A shield whose grace ends inside one `fund` call is waited for only until the grace ends: past
+/// it the next call may send the shield again, which a retry loop inside this one must not do or
+/// a shield that is merely slow to index would be paid for twice in one funding.
+#[test_log::test(tokio::test)]
+async fn funding_stops_waiting_for_a_shield_when_its_grace_ends() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter.fund_failures.lock().extend(
+        std::iter::repeat_with(|| RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+            note: "0x01".into(),
+            gross: 10,
+            tx: "0x02".into(),
+            resend_after: Some(grace_ending_in(1)),
+        })
+        .take(100),
+    );
+    let harness = harness_with_budgets(adapter, Duration::from_secs(30), Duration::from_secs(5)).await?;
+
+    let started = tokio::time::Instant::now();
+    let error = harness
+        .pool
+        .fund(ten())
+        .await
+        .expect_err("the grace ends before the funding budget");
+
+    assert!(error.to_string().contains("has not shown yet"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "it did not wait out the budget"
+    );
+    assert!(
+        harness.adapter.funded.lock().len() <= 3,
+        "a few reads, not a retry every poll"
+    );
+
+    // Without a time for the grace to end, there is nothing to wait for.
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .fund_failures
+        .lock()
+        .extend([RsSdkCurvyAdapterError::ShieldConfirmedUnindexed {
+            note: "0x01".into(),
+            gross: 10,
+            tx: "0x02".into(),
+            resend_after: None,
+        }]);
+    let harness = harness_with_budgets(adapter, Duration::from_secs(30), Duration::from_secs(5)).await?;
+    harness.pool.fund(ten()).await.expect_err("not retried");
+    assert_eq!(harness.adapter.funded.lock().len(), 1);
+    Ok(())
+}
+
+/// A direct shield that is settling, or confirmed but not yet indexed, is lag: `fund` keeps
+/// asking within its own budget until the note is there, instead of failing the flush that asked
+/// for the funding.
+#[test_log::test(tokio::test)]
+async fn funding_waits_out_a_settling_direct_shield() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .fund_failures
+        .lock()
+        .extend([settling_shield(), unindexed_shield()]);
+    let harness = harness(adapter, Duration::from_secs(2)).await?;
+
+    harness.pool.fund(ten()).await?;
+    assert_eq!(
+        harness.adapter.funded.lock().len(),
+        3,
+        "settling, then unindexed, then funded"
+    );
+    assert_eq!(harness.pool.available_balance().await?, ten());
+    Ok(())
+}
+
+/// Only the first attempt of a funding may send a shield again whose grace is over; every retry
+/// only looks. The grace is checked before the sleep, and a retry's own reads can carry it past
+/// the grace, while lag that is not the shield's own — a transient chain read here — is retried
+/// whatever the grace: either way a retry that could resend would pay for the shield twice.
+#[test_log::test(tokio::test)]
+async fn a_funding_sends_a_shield_again_only_on_its_first_attempt() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter.fund_failures.lock().extend([
+        settling_shield(),
+        RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("RPC_ERROR: upstream unavailable")),
+        unindexed_shield(),
+    ]);
+    let harness = harness(adapter, Duration::from_secs(2)).await?;
+
+    harness.pool.fund(ten()).await?;
+    assert_eq!(
+        harness.adapter.resends.lock().as_slice(),
+        &[
+            ShieldResend::AfterGrace,
+            ShieldResend::ObserveOnly,
+            ShieldResend::ObserveOnly,
+            ShieldResend::ObserveOnly,
+        ],
+        "only the first attempt may send again"
+    );
+
+    // The next funding is a first attempt again.
+    harness.pool.fund(ten()).await?;
+    assert_eq!(harness.adapter.resends.lock().last(), Some(&ShieldResend::AfterGrace));
+    Ok(())
+}
+
+/// A refill the Safe cannot pay sends nothing: the shield would revert on chain, and the refill
+/// would repeat it on every retry. The refusal is told apart from a failed funding, so that the
+/// strategy keeps the refill owed without reporting an error.
+#[test_log::test(tokio::test)]
+async fn funding_is_not_sent_when_the_safe_cannot_pay_it() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let error = harness
+        .pool
+        .fund(HoprBalance::new_base(1_000_000))
+        .await
+        .expect_err("the Safe holds far less than a million wxHOPR");
+    assert!(error.is_safe_balance_too_low(), "{error}");
+    assert!(harness.adapter.funded.lock().is_empty(), "nothing was sent");
+
+    harness.pool.fund(ten()).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 1, "a Safe that can pay funds");
+    Ok(())
+}
+
+/// A journalled shield in flight may already have been paid by the Safe, so a Safe below the
+/// requested amount does not stop it from being resumed.
+#[test_log::test(tokio::test)]
+async fn a_journalled_shield_is_resumed_when_the_safe_is_below_the_amount() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    *adapter.shield_in_flight.lock() = true;
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    harness.pool.fund(HoprBalance::new_base(1_000_000)).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 1, "the resume reached the adapter");
+    Ok(())
+}
+
+/// Funding's budget is [`CurvyDepositPoolConfig::max_funding_time`], not the deposit's, in both
+/// directions: a deposit budget too short for a single retry does not make funding give up, and
+/// a deposit budget long enough to wait out everything does not keep funding going past its own.
+#[test_log::test(tokio::test)]
+async fn funding_waits_on_its_own_budget() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .fund_failures
+        .lock()
+        .extend([settling_shield(), settling_shield()]);
+    // The poll is a tenth of the budget but at least 50ms, so a 50ms budget has no room for a
+    // retry: funding gets through only if it waits on its own two seconds.
+    let harness = harness_with_budgets(adapter, Duration::from_millis(50), Duration::from_secs(2)).await?;
+    harness.pool.fund(ten()).await?;
+    assert_eq!(harness.adapter.funded.lock().len(), 3, "retried twice, then funded");
+
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .fund_failures
+        .lock()
+        .extend(std::iter::repeat_with(settling_shield).take(100));
+    let harness = harness_with_budgets(adapter, Duration::from_secs(30), Duration::from_secs(1)).await?;
+    let started = std::time::Instant::now();
+    let error = harness
+        .pool
+        .fund(ten())
+        .await
+        .expect_err("the funding budget runs out first");
+    // Funding on the deposit's thirty seconds would also give up, after about ten attempts: only
+    // the time it took tells the two budgets apart.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "gave up on its own second, not the deposit's thirty: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("has not shown yet"),
+        "the last lag is what is reported: {error}"
+    );
+    let attempts = harness.adapter.funded.lock().len();
+    assert!(
+        (2..=11).contains(&attempts),
+        "a second's budget polled every tenth of it: {attempts} attempts"
+    );
     Ok(())
 }
 
@@ -1196,7 +3286,6 @@ async fn a_sweep_waits_for_the_index_to_catch_up_instead_of_failing() -> anyhow:
     harness.index.pending.lock().push(pending);
     let notification = pool.notify_deposit(id, address, ten())?;
     harness.index.committed.lock().push(completion(&note_id, 6));
-    *harness.index.head.lock() = (8, 1);
     notification.await?;
 
     let started = std::time::Instant::now();
@@ -1265,6 +3354,238 @@ async fn a_relayer_gateway_error_is_waited_out() -> anyhow::Result<()> {
     let error = RsSdkCurvyAdapterError::from(unreachable.paymaster(100).await.unwrap_err());
     assert!(super::is_retryable_lag(&error.to_string()), "{error}");
     Ok(())
+}
+
+/// A flush blocked on an earlier operation's unknown outcome did not fail; it must not be
+/// counted as a failed deposit, and the spend reservation stays because that operation may
+/// have moved funds.
+#[test]
+fn only_a_reconciliation_block_is_a_pending_deposit() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    for pending in [
+        super::CurvyDepositPoolError::ReconciliationPending,
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::AmbiguousAllocation.into()),
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayAttemptLimit.into()),
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityPending.into()),
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityUnavailable("rpc".into()).into()),
+    ] {
+        assert!(pending.is_reconciliation_pending(), "{pending}");
+        // The class survives the conversion into `StrategyError`, which is what the flush sees.
+        let error: StrategyError = pending.into();
+        assert!(error.is_reconciliation_pending(), "{error}");
+        assert!(!error.moved_no_funds(), "the earlier operation may have moved funds");
+        // And it survives the per-item fan-out a failed batch uses, or the batch counts it as
+        // failed rather than pending.
+        assert!(
+            super::clone_error(&error).is_reconciliation_pending(),
+            "a pending chunk error must stay pending per item"
+        );
+    }
+
+    // Everything that says this deposit itself went wrong is a failure, not a wait.
+    for failed in [
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::NoFunding { required: 10 }.into()),
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("submission rejected: nonce too low")).into(),
+        ),
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::AfterSubmission {
+                source: anyhow::anyhow!("boom"),
+                out_of_funding: false,
+                settled: Vec::new(),
+                unsubmitted: Vec::new(),
+            }
+            .into(),
+        ),
+        super::CurvyDepositPoolError::WatcherStopped,
+    ] {
+        assert!(!failed.is_reconciliation_pending(), "{failed}");
+    }
+    assert!(!StrategyError::CriteriaNotSatisfied.is_reconciliation_pending());
+}
+
+/// The strategy refunds a failed deposit's spend budget only on a fund-free class, so this
+/// classifier has to be right in both directions.
+#[test]
+fn only_fund_free_failures_release_the_spend_budget() {
+    // Nothing was allocated: the input notes could not cover the request.
+    let no_funding = super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::NoFunding { required: 10 }.into());
+    assert!(no_funding.moved_no_funds());
+
+    // A batch item rejected for naming another allocation never joined `allocate`.
+    let mismatched = super::CurvyDepositPoolError::MismatchedDepositData {
+        expected: pix_id(1),
+        actual: pix_id(2),
+    };
+    assert!(mismatched.moved_no_funds());
+
+    // A funding transfer with no amount is refused before the adapter is touched.
+    assert!(super::CurvyDepositPoolError::FundingTransferNeedsAmount.moved_no_funds());
+
+    // The reported Curvy failure: local validation, refused before any proof was submitted.
+    let fee_owner = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!(
+            "fee-collector identity does not own the aggregator's feeNotePublicKey; the resulting fee note would \
+             violate the circuit's owner constraint"
+        ))
+        .into(),
+    );
+    assert!(fee_owner.moved_no_funds());
+
+    // A submitted aggregation may still land, so its failure stays counted.
+    let ambiguous = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("submission rejected: nonce too low")).into(),
+    );
+    assert!(!ambiguous.moved_no_funds());
+
+    // The class survives the conversion into `StrategyError`, which is what the flush sees.
+    let error: StrategyError = no_funding.into();
+    assert!(error.moved_no_funds(), "{error}");
+    let error: StrategyError = super::CurvyDepositPoolError::WatcherStopped.into();
+    assert!(!error.moved_no_funds(), "{error}");
+
+    // The batch path fans one chunk error out to every item; it must reach each item with the
+    // class intact rather than collapsed to a variant that always reads fund-free.
+    let fan_out: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!("submission rejected: nonce too low")).into(),
+    )
+    .into();
+    let per_item = super::clone_error(&fan_out);
+    assert!(
+        !per_item.moved_no_funds(),
+        "an ambiguous chunk stays ambiguous per item"
+    );
+
+    // The other direction is what catches a `curvy_clone` that stringifies: a fund-free chunk
+    // error must still be fund-free per item, or a batched drain never refunds.
+    for fund_free in [
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::NoFunding { required: 10 }.into()),
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!(
+                "fee-collector identity does not own the aggregator's feeNotePublicKey"
+            ))
+            .into(),
+        ),
+    ] {
+        let fan_out: StrategyError = fund_free.into();
+        assert!(
+            super::clone_error(&fan_out).moved_no_funds(),
+            "a fund-free chunk error must stay fund-free per item"
+        );
+    }
+
+    // `CriteriaNotSatisfied` is not fund-free for any pool: it is a generic refusal whose timing
+    // is up to the pool.
+    assert!(!StrategyError::CriteriaNotSatisfied.moved_no_funds());
+
+    // A failure raised after an earlier chunk was submitted is tagged, so it is never fund-free
+    // even when the underlying error is a pre-submission refusal.
+    let after_submission: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
+            out_of_funding: true,
+            settled: Vec::new(),
+            unsubmitted: Vec::new(),
+        }
+        .into(),
+    )
+    .into();
+    assert!(
+        !after_submission.moved_no_funds(),
+        "an earlier chunk may have moved funds"
+    );
+
+    // The tag is applied only to errors that would otherwise look fund-free; an already
+    // ambiguous error keeps its own variant.
+    let tagged = super::sdk::tag_after_submission(RsSdkCurvyAdapterError::NoFunding { required: 1 });
+    assert!(matches!(tagged, RsSdkCurvyAdapterError::AfterSubmission { .. }));
+    // A rebuild inside the first chunk re-proves an aggregation that may already be POSTed, so
+    // its SDK-side refusal must be tagged too.
+    let rebuilt = super::sdk::tag_after_submission(RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!(
+        "fee-collector identity does not own the aggregator's feeNotePublicKey"
+    )));
+    assert!(matches!(rebuilt, RsSdkCurvyAdapterError::AfterSubmission { .. }));
+    assert!(!super::CurvyDepositPoolError::Adapter(rebuilt.into()).moved_no_funds());
+    let untouched = super::sdk::tag_after_submission(RsSdkCurvyAdapterError::AmbiguousAllocation);
+    assert!(matches!(untouched, RsSdkCurvyAdapterError::AmbiguousAllocation));
+}
+
+/// A drain that follows an earlier chunk stays detectable as exhaustion, even though the tag
+/// makes it no longer refundable.
+#[test]
+fn a_tagged_drain_is_still_out_of_funding() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let tagged = super::sdk::tag_after_submission(RsSdkCurvyAdapterError::NoFunding { required: 10 });
+    assert!(matches!(tagged, RsSdkCurvyAdapterError::AfterSubmission { .. }));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(tagged.into()).into();
+
+    assert!(
+        super::is_out_of_funding(&error),
+        "a later-chunk drain is still exhaustion"
+    );
+    assert!(!error.moved_no_funds(), "but an earlier chunk may have moved funds");
+
+    // The same tag on a fee-key refusal is not exhaustion.
+    let not_drained = super::sdk::tag_after_submission(RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!(
+        "fee-collector identity does not own the aggregator's feeNotePublicKey"
+    )));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(not_drained.into()).into();
+    assert!(!super::is_out_of_funding(&error));
+}
+
+/// A partly settled batch: the journal's split decides each item, and an item it does not place,
+/// such as one an in-flight aggregation carries, stays ambiguous.
+#[test]
+fn a_partly_settled_batch_is_told_apart_per_item() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::AfterSubmission {
+            source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
+            out_of_funding: true,
+            settled: vec![landed],
+            unsubmitted: vec![unpaid],
+        }
+        .into(),
+    )
+    .into();
+
+    assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
+    let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
+    assert!(unpaid.moved_no_funds(), "{unpaid}");
+    let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(!in_flight.moved_no_funds(), "{in_flight}");
+}
+
+/// Exhaustion is a narrower signal than "fund-free": a consumer must not read a fee-key
+/// misconfiguration as a drained pool.
+#[test]
+fn only_no_funding_is_reported_as_out_of_funding() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let drained = super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::NoFunding { required: 10 }.into());
+    assert!(drained.is_out_of_funding());
+    assert!(super::is_out_of_funding(&StrategyError::other(
+        super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::NoFunding { required: 10 }.into())
+    )));
+
+    // Fund-free, but not exhaustion.
+    let fee_key = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::Sdk(anyhow::anyhow!(
+            "fee-collector identity does not own the aggregator's feeNotePublicKey"
+        ))
+        .into(),
+    );
+    assert!(fee_key.moved_no_funds());
+    assert!(!fee_key.is_out_of_funding());
+    assert!(!super::is_out_of_funding(&StrategyError::other(fee_key)));
+
+    let payload = StrategyError::GeneralError(hopr_api::types::primitive::prelude::GeneralError::InvalidInput);
+    assert!(payload.moved_no_funds());
+    assert!(!super::is_out_of_funding(&payload));
 }
 
 #[test]
@@ -1393,6 +3714,24 @@ fn a_config_without_the_mode_keys_still_parses() -> anyhow::Result<()> {
     )?;
     assert_eq!(cfg.shielding, CurvyShielding::Direct);
     assert_eq!(cfg.submission, CurvySubmission::Relayer);
+    assert_eq!(cfg.max_deposit_tracking_time, Duration::from_secs(30));
+    assert_eq!(
+        cfg.max_funding_time,
+        Duration::from_secs(300),
+        "funding keeps its own budget when the file only sizes the deposit's"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_funding_budget_is_stated_apart_and_must_be_at_least_a_second() -> anyhow::Result<()> {
+    let cfg: CurvyDepositPoolConfig = serde_json::from_str(r#"{"max_funding_time":"2m"}"#)?;
+    assert_eq!(cfg.max_funding_time, Duration::from_secs(120));
+    StrategyError::validate_config(&cfg)?;
+
+    let zero: CurvyDepositPoolConfig = serde_json::from_str(r#"{"max_funding_time":"0s"}"#)?;
+    let error = StrategyError::validate_config(&zero).expect_err("a budget of nothing is refused");
+    assert!(error.to_string().contains("max_funding_time"), "{error}");
     Ok(())
 }
 
@@ -1460,6 +3799,74 @@ fn the_note_source_defaults_to_blokli_and_the_indexer_needs_its_url() -> anyhow:
     Ok(())
 }
 
+/// The pool builds over a caller's HTTP client with both the relayer and the Curvy indexer in
+/// use. That their requests then go through it is checked on `RelayClient` and `HttpSyncApi`.
+#[tokio::test]
+async fn the_pool_builds_over_an_injected_http_client() -> anyhow::Result<()> {
+    let state = tempfile::tempdir()?;
+    let cfg = CurvyDepositPoolConfig {
+        relayer_url: Some("http://127.0.0.1:1/".parse()?),
+        note_source: CurvyNoteSource::CurvyIndexer,
+        curvy_indexer_url: Some("http://127.0.0.1:1/".parse()?),
+        state_path: Some(state.path().join("curvy.redb")),
+        token: Some(2),
+        ..Default::default()
+    };
+    let pool = CurvyDepositPool::with_http_client(test_node().await?, cfg, TEST_PASSWORD, reqwest::Client::new())?;
+    assert!(matches!(pool.index.as_ref(), super::NoteIndex::CurvyIndexer(_)));
+    Ok(())
+}
+
+#[test]
+fn the_blokli_dns_override_reads_a_socket_address() -> anyhow::Result<()> {
+    let stated: CurvyDepositPoolConfig = serde_json::from_str(r#"{"blokli_dns_override":"[::1]:8545"}"#)?;
+    assert_eq!(stated.blokli_dns_override, Some("[::1]:8545".parse()?));
+    assert_eq!(
+        serde_json::from_str::<CurvyDepositPoolConfig>("{}")?.blokli_dns_override,
+        None
+    );
+    assert!(
+        serde_json::from_str::<CurvyDepositPoolConfig>(r#"{"blokli_dns_override":"blokli.example:443"}"#).is_err(),
+        "a hostname would need the DNS the override is there to avoid"
+    );
+    Ok(())
+}
+
+/// The override reaches both of the pool's Blokli clients, and only when set; port `0` leaves
+/// the port to the URL.
+#[tokio::test]
+async fn the_blokli_dns_override_reaches_both_blokli_clients() -> anyhow::Result<()> {
+    for (addr, port) in [
+        (None, None),
+        (Some("10.20.30.40:8545"), Some(8545)),
+        (Some("10.20.30.40:0"), None),
+    ] {
+        let addr: Option<std::net::SocketAddr> = addr.map(str::parse).transpose()?;
+        let state = tempfile::tempdir()?;
+        let pool = CurvyDepositPool::new(
+            test_node().await?,
+            CurvyDepositPoolConfig {
+                blokli_url: "https://blokli.example/".parse()?,
+                blokli_dns_override: addr,
+                relayer_url: Some("http://127.0.0.1:1/".parse()?),
+                state_path: Some(state.path().join("curvy.redb")),
+                token: Some(2),
+                ..Default::default()
+            },
+            TEST_PASSWORD,
+        )?;
+        let super::NoteIndex::Blokli(index) = pool.index.as_ref() else {
+            panic!("the default note source is Blokli");
+        };
+        assert_eq!(
+            index.0.config().dns_override,
+            addr.map(|addr| blokli_client::BlokliDnsOverride { ip: addr.ip(), port })
+        );
+        assert_eq!(pool.adapter.blokli_http.is_some(), addr.is_some());
+    }
+    Ok(())
+}
+
 /// Against Curvy's staging indexer for Gnosis. Network; run by hand:
 /// The whole pool over a demo run's Exit state against Curvy staging: registering the watch
 /// must discover and complete the allocation's committed note.
@@ -1474,7 +3881,7 @@ async fn replay_pool_watch_against_staging() -> anyhow::Result<()> {
     let owner = BjjPublicKey::try_from(owner_bytes.as_slice())?;
     let bytes: [u8; 10] = pseudonym.as_slice().try_into()?;
     let id = PixAddressId::new(&HoprPseudonym::from(bytes), NonZeroU32::new(index).expect("non-zero"));
-    let state = RedbCurvyDepositState::open(state_path)?;
+    let state = RedbCurvyDepositState::open(state_path, TEST_PASSWORD)?;
     let node = test_node().await?;
     let cfg = CurvyDepositPoolConfig {
         max_deposit_tracking_time: Duration::from_secs(30),
@@ -1486,7 +3893,6 @@ async fn replay_pool_watch_against_staging() -> anyhow::Result<()> {
     let pool = CurvyDepositPool::with_parts(
         node,
         cfg,
-        HoprBalance::new_base(100),
         CurvyIndexerSource(CurvyIndexerClient::new(api, Arc::new(100u64))),
         RecordingAdapter::consistent(),
         RsCoreCurvyNoteDetector::for_token(2),
@@ -1528,7 +3934,7 @@ async fn replay_detection_against_staging() -> anyhow::Result<()> {
     let owner = BjjPublicKey::try_from(owner_bytes.as_slice())?;
     let bytes: [u8; 10] = pseudonym.as_slice().try_into()?;
     let id = PixAddressId::new(&HoprPseudonym::from(bytes), NonZeroU32::new(index).expect("non-zero"));
-    let state = RedbCurvyDepositState::open(state_path)?;
+    let state = RedbCurvyDepositState::open(state_path, TEST_PASSWORD)?;
     println!(
         "state cursors: pending {:?} committed {:?}",
         state
@@ -1590,7 +3996,7 @@ async fn replay_detection_against_staging() -> anyhow::Result<()> {
 async fn staging_watcher_catches_up_on_gnosis() -> anyhow::Result<()> {
     use super::indexer::{CurvyIndexerClient, CurvyIndexerSource, HttpSyncApi};
     let dir = tempfile::tempdir()?;
-    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"))?;
+    let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), TEST_PASSWORD)?;
     let node = test_node().await?;
     let cfg = CurvyDepositPoolConfig {
         max_deposit_tracking_time: Duration::from_secs(20),
@@ -1602,7 +4008,6 @@ async fn staging_watcher_catches_up_on_gnosis() -> anyhow::Result<()> {
     let pool = CurvyDepositPool::with_parts(
         node,
         cfg,
-        HoprBalance::new_base(100),
         CurvyIndexerSource(CurvyIndexerClient::new(api, Arc::new(100u64))),
         RecordingAdapter::consistent(),
         RsCoreCurvyNoteDetector::for_token(2),
@@ -1703,11 +4108,11 @@ async fn an_index_behind_the_saved_cursor_preserves_recovery_state() -> anyhow::
         pool.state()
             .advance_cursor(kind, &CurvyEventCursor::from(&position(100)))?;
     }
-    *harness.index.head.lock() = (99, 1);
+    *harness.index.head.lock() = Some((99, 1));
     assert!(pool.generate_deposit_data(&id).await.is_err());
     assert_eq!(pool.state().scan_secret(&id)?.unwrap().public(), secret.public());
     assert_eq!(*harness.adapter.resets.lock(), 0);
-    *harness.index.head.lock() = (100, 1);
+    *harness.index.head.lock() = Some((100, 1));
     assert_eq!(*pool.generate_deposit_data(&id).await?.scan_key(), secret.public());
     Ok(())
 }
@@ -1746,7 +4151,10 @@ fn invalid_watch_owners_cannot_hide_valid_notes() -> anyhow::Result<()> {
     assert_eq!(detected.deposit.id, fixture.id);
 
     let dir = tempfile::tempdir()?;
-    let state = Arc::new(RedbCurvyDepositState::open(dir.path().join("state.redb"))?);
+    let state = Arc::new(RedbCurvyDepositState::open(
+        dir.path().join("state.redb"),
+        TEST_PASSWORD,
+    )?);
     let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state);
     assert!(tracker.watch(pix_id(3), invalid, fixture.scan_secret, ten()).is_err());
     assert!(tracker.watched_allocations().is_empty());
@@ -1769,16 +4177,46 @@ async fn full_pending_snapshot_reaches_committed_notes() -> anyhow::Result<()> {
         index.pending.lock().extend(std::iter::repeat_n(unrelated, total - 1));
         index.pending.lock().push(fixture.note);
         index.committed.lock().push(completion(&fixture.note_id, 3));
-        *index.head.lock() = (5, 1);
         tokio::time::timeout(
             Duration::from_secs(10),
-            super::lifecycle::catch_up(&index, &tracker, true),
+            super::lifecycle::catch_up(&index, &tracker, Some(&ReplayFrom::default())),
         )
         .await?
         .map_err(anyhow::Error::msg)?;
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), receiver).await??, ten());
         assert_eq!(state.committed_amount(&fixture.id)?, ten());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn blokli_head_needs_no_further_finality() -> anyhow::Result<()> {
+    // The test client reports finality 3.
+    let client = BlokliTestStateBuilder::default().build_static_client();
+    let index = super::lifecycle::BlokliIndex(Arc::new(client));
+    assert_eq!(index.indexed_head().await.map_err(anyhow::Error::msg)?, (1, 0));
+    Ok(())
+}
+
+/// A committed note at exactly the indexed head is accepted.
+#[tokio::test]
+async fn a_committed_note_at_the_indexed_head_is_confirmed() -> anyhow::Result<()> {
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(2)?;
+    let tracker = CurvyLifecycleTracker::new(Arc::new(fixture.detector), state.clone());
+    let receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret, ten())?;
+    let index = ScriptedIndex::default();
+    index.pending.lock().push(fixture.note);
+    index.committed.lock().push(completion(&fixture.note_id, 3));
+    *index.head.lock() = Some((3, 0));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::lifecycle::catch_up(&index, &tracker, None),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), receiver).await??, ten());
+    assert_eq!(state.committed_amount(&fixture.id)?, ten());
     Ok(())
 }
 
@@ -1805,16 +4243,49 @@ async fn watcher_failures_back_off_and_success_resets_polling() -> anyhow::Resul
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(index.pending_calls.load(Ordering::SeqCst), count);
-        assert!(tracker.replay_history.load(Ordering::SeqCst));
+        assert!(tracker.replay.lock().is_some());
     }
     index.fail_pending.store(false, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
     assert_eq!(index.pending_calls.load(Ordering::SeqCst), 6);
-    assert!(!tracker.replay_history.load(Ordering::SeqCst));
+    assert!(tracker.replay.lock().is_none());
     tokio::time::advance(Duration::from_millis(250)).await;
     tokio::task::yield_now().await;
     assert_eq!(index.pending_calls.load(Ordering::SeqCst), 7);
+    worker.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn watcher_kept_replays_wait_the_normal_poll_delay() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let state = Arc::new(RedbCurvyDepositState::in_memory()?);
+    let fixture = owned_candidate(1)?;
+    state.advance_cursor(CurvyEventKind::Pending, &CurvyEventCursor::from(&position(10)))?;
+    let tracker = Arc::new(CurvyLifecycleTracker::new(Arc::new(fixture.detector), state));
+    let _receiver = tracker.watch(fixture.id, fixture.address, fixture.scan_secret, ten())?;
+    let index = Arc::new(ScriptedIndex::default());
+    // The replica is behind the pending replay window, so every pass keeps that replay.
+    *index.head.lock() = Some((8, 1));
+    let worker = tokio::spawn(super::lifecycle::run_watcher(
+        index.clone(),
+        tracker.clone(),
+        Duration::from_secs(10),
+    ));
+    tokio::task::yield_now().await;
+    // Each pass queries pending once forward and once for the kept replay.
+    assert_eq!(index.pending_calls.load(Ordering::SeqCst), 2);
+    // A kept replay is retried after the normal poll delay, without doubling the delay.
+    for pass in [2, 3, 4] {
+        tokio::time::advance(Duration::from_millis(249)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(index.pending_calls.load(Ordering::SeqCst), 2 * (pass - 1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(index.pending_calls.load(Ordering::SeqCst), 2 * pass);
+        assert!(tracker.replay.lock().is_some());
+    }
     worker.abort();
     Ok(())
 }
