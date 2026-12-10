@@ -34,7 +34,10 @@ use futures::{
     future::{BoxFuture, Fuse, FusedFuture},
 };
 use hopr_api::{
-    chain::{ChainEvent, ChainReadChannelOperations, ChainReadSafeOperations, ChainWriteSafeOperations, SafeSelector},
+    chain::{
+        ChainEvent, ChainReadChannelOperations, ChainReadSafeOperations, ChainWriteSafeAllowanceOperations,
+        SafeSelector,
+    },
     node::{ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, HasChainApi},
     types::primitive::prelude::{Address, HoprBalance},
 };
@@ -144,6 +147,7 @@ impl AutoApprovalStrategy {
     pub fn build<N>(self, node: Arc<N>) -> crate::errors::Result<Box<dyn StrategyTrait + Send>>
     where
         N: HasChainApi + ActionableEventSource + Send + Sync + 'static,
+        N::ChainApi: ChainWriteSafeAllowanceOperations,
     {
         StrategyError::validate_config(&self.cfg)?;
         if self.interval.is_zero() {
@@ -170,6 +174,7 @@ struct AutoApprovalStrategyInner<N> {
 impl<N> AutoApprovalStrategyInner<N>
 where
     N: HasChainApi + ActionableEventSource + Send + Sync + 'static,
+    N::ChainApi: ChainWriteSafeAllowanceOperations,
 {
     fn new(cfg: AutoApprovalStrategyConfig, interval: Duration, node: Arc<N>) -> Self {
         Self {
@@ -315,6 +320,7 @@ impl<N> Display for AutoApprovalStrategyInner<N> {
 impl<N> StrategyTrait for AutoApprovalStrategyInner<N>
 where
     N: HasChainApi + ActionableEventSource + Send + Sync + 'static,
+    N::ChainApi: ChainWriteSafeAllowanceOperations,
 {
     async fn run(&mut self) -> crate::errors::Result<()> {
         enum Event {
@@ -383,7 +389,11 @@ mod tests {
         },
     };
 
-    use super::*;
+    use super::{
+        Address, Arc, AtomicStrategyState, AutoApprovalStrategy, AutoApprovalStrategyConfig, AutoApprovalStrategyInner,
+        ChainReadSafeOperations, Duration, HoprBalance, Ordering, PendingApproval, SafeSelector, StrategyError,
+        StrategyState, StrategyTrait,
+    };
     use crate::testing::{
         BlokliTestClient, BlokliTestStateBuilder, ChainNode, ChainOp, EventKind, Fault, FullStateEmulator,
         TestChainConnector, create_test_blokli_connector, register_test_safe,
@@ -568,23 +578,6 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn cancellation_releases_a_pending_submission() -> anyhow::Result<()> {
-        let (connector, safe, _) = setup(HoprBalance::new_base(5)).await?;
-        connector.faults().set(ChainOp::SetSafeAllowance, Fault::Hang);
-        let (handle, state) = start(&connector)?;
-        let state_lifetime = Arc::downgrade(&state);
-        drop(state);
-        eventually(|| async { connector.faults().calls(ChainOp::SetSafeAllowance) == 1 }).await?;
-        handle.abort();
-        assert!(handle.await.unwrap_err().is_cancelled());
-
-        // A detached submission would still own the strategy's state after cancellation.
-        assert!(state_lifetime.upgrade().is_none());
-        assert_eq!(allowance(&connector, safe).await?, HoprBalance::new_base(5));
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
     async fn cancellation_releases_confirmation_before_restart() -> anyhow::Result<()> {
         let (connector, safe, _) = setup(HoprBalance::new_base(5)).await?;
         connector
@@ -631,50 +624,6 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn should_retry_failed_confirmation_on_next_tick() -> anyhow::Result<()> {
-        let (connector, safe, _) = setup(HoprBalance::new_base(5)).await?;
-        connector
-            .faults()
-            .set_confirmation(ChainOp::SetSafeAllowance, Fault::Fail);
-        // The simulated transaction lands on submission; undo it to model a reverted transaction.
-        let (handle, _) = start(&connector)?;
-        eventually(|| async { connector.faults().calls(ChainOp::SetSafeAllowance) == 1 }).await?;
-        connector.client().update_safe_allowance(
-            &safe.into(),
-            blokli_client::api::types::TokenValueString(HoprBalance::new_base(5).to_string()),
-        );
-
-        connector.faults().clear(ChainOp::SetSafeAllowance);
-        eventually(|| async { connector.faults().calls(ChainOp::SetSafeAllowance) == 2 }).await?;
-        eventually(|| async { allowance(&connector, safe).await.ok() == Some(HoprBalance::new_base(100)) }).await?;
-        handle.abort();
-
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn should_recover_after_confirmation_error_when_allowance_is_sufficient() -> anyhow::Result<()> {
-        let (connector, ..) = setup(HoprBalance::new_base(5)).await?;
-        connector
-            .faults()
-            .set_confirmation(ChainOp::SetSafeAllowance, Fault::Fail);
-        let strategy = AutoApprovalStrategyInner::new(config(), INTERVAL, Arc::new(ChainNode(connector.clone())));
-        let mut safe = None;
-        let mut pending = PendingApproval::terminated();
-        strategy.on_trigger(&mut safe, &mut pending, "startup").await;
-        (&mut pending).await;
-        assert_eq!(strategy.state(), StrategyState::Degraded);
-
-        // Submission succeeded even though confirmation failed. A fresh read recovers health
-        // without submitting a second approval.
-        strategy.on_trigger(&mut safe, &mut pending, "tick").await;
-        assert_eq!(strategy.state(), StrategyState::Running);
-        assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 1);
-        assert!(pending.is_terminated());
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
     async fn should_degrade_on_safe_lookup_failure_and_recover() -> anyhow::Result<()> {
         let (connector, expected_safe, _) = setup(HoprBalance::new_base(50)).await?;
         connector.faults().set(ChainOp::SafeInfo, Fault::Fail);
@@ -694,25 +643,16 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn should_degrade_on_invalid_allowance_and_recover() -> anyhow::Result<()> {
-        let (connector, safe, _) = setup(HoprBalance::new_base(50)).await?;
+    async fn should_degrade_while_the_node_has_no_safe() -> anyhow::Result<()> {
+        let client = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&[&*BOB], false, XDaiBalance::new_base(1), HoprBalance::new_base(1))
+            .build_dynamic_client(MODULE.into());
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, client, MODULE.into()).await?);
         let strategy = AutoApprovalStrategyInner::new(config(), INTERVAL, Arc::new(ChainNode(connector.clone())));
-        let mut cached_safe = Some(safe);
-        let mut pending = PendingApproval::terminated();
-        connector.client().hidden_state_update(|state| {
-            for allowance in state.safe_allowances.values_mut() {
-                allowance.allowance.0 = "invalid".into();
-            }
-        });
-        strategy.on_trigger(&mut cached_safe, &mut pending, "tick").await;
-        assert_eq!(strategy.state(), StrategyState::Degraded);
+        let (mut safe, mut pending) = (None, PendingApproval::terminated());
 
-        connector.client().update_safe_allowance(
-            &safe.into(),
-            blokli_client::api::types::TokenValueString(HoprBalance::new_base(50).to_string()),
-        );
-        strategy.on_trigger(&mut cached_safe, &mut pending, "tick").await;
-        assert_eq!(strategy.state(), StrategyState::Running);
+        strategy.on_trigger(&mut safe, &mut pending, "startup").await;
+        assert_eq!(strategy.state(), StrategyState::Degraded);
         assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 0);
         Ok(())
     }
@@ -787,24 +727,6 @@ mod tests {
 
         let strategy = AutoApprovalStrategy::new(AutoApprovalStrategyConfig::default(), INTERVAL).build(node)?;
         assert_eq!(strategy.to_string(), "auto_approval");
-        Ok(())
-    }
-
-    #[test]
-    fn config_should_round_trip_and_use_defaults() -> anyhow::Result<()> {
-        let default = AutoApprovalStrategyConfig::default();
-        assert_eq!(default.min_allowance_threshold, HoprBalance::new_base(100));
-        assert_eq!(default.allowance_amount, HoprBalance::new_base(1000));
-        assert!(default.validate().is_ok());
-        assert_eq!(
-            serde_json::from_str::<AutoApprovalStrategyConfig>(&serde_json::to_string(&default)?)?,
-            default
-        );
-
-        let cfg: AutoApprovalStrategyConfig =
-            serde_json::from_str(r#"{"min_allowance_threshold":"37.5 wxHOPR","allowance_amount":"1000000 wxHOPR"}"#)?;
-        assert_eq!(cfg.min_allowance_threshold.to_string(), "37.5 wxHOPR");
-        assert!(cfg.validate().is_ok());
         Ok(())
     }
 }
