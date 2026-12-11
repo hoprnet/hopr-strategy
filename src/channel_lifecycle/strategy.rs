@@ -115,7 +115,7 @@ impl ChannelLifecycleStrategy {
             last_observed: Arc::new(DashMap::new()),
             peer_ticket_activity: Arc::new(DashMap::new()),
             peer_addr_cache: Arc::new(parking_lot::Mutex::new(None)),
-            last_resolved_funding: Arc::new(parking_lot::Mutex::new(None)),
+            last_tick_funding: Arc::new(parking_lot::Mutex::new(None)),
             state: Arc::new(crate::strategy::AtomicStrategyState::new(
                 crate::strategy::StrategyState::Running,
             )),
