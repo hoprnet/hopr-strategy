@@ -2135,6 +2135,7 @@ mod tests {
             AccountSelector, ChainEvent, ChainEvents, ChainReadAccountOperations, ChainReadChannelOperations,
             ChainReadSafeOperations, ChainWriteAccountOperations, ChannelSelector, HoprChainApi, SafeSelector,
         },
+        graph::NetworkGraphView as _,
         node::{
             ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, ComponentStatus,
             ComponentStatusReporter, EventWaitResult, HasChainApi, HasGraphView, HasNetworkView, NodeOnchainIdentity,
@@ -2889,6 +2890,23 @@ mod tests {
         balance: HoprBalance,
         safe: HoprBalance,
     ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
+        drain_scenario_with_announce(balance, safe, false).await
+    }
+
+    /// Like [`drain_scenario`], but with announced accounts so the open pass's
+    /// `public_only` account stream can resolve an open candidate.
+    async fn drain_scenario_announced(
+        balance: HoprBalance,
+        safe: HoprBalance,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
+        drain_scenario_with_announce(balance, safe, true).await
+    }
+
+    async fn drain_scenario_with_announce(
+        balance: HoprBalance,
+        safe: HoprBalance,
+        announced: bool,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
         let channel = ChannelEntry::builder()
             .between(*BOB, *ALICE)
             .amount(balance.amount())
@@ -2898,7 +2916,7 @@ mod tests {
             .build()?;
 
         let blokli_sim = BlokliTestStateBuilder::default()
-            .with_generated_accounts(&[&*ALICE, &*BOB, &*CHRIS], false, XDaiBalance::new_base(1), safe)
+            .with_generated_accounts(&[&*ALICE, &*BOB, &*CHRIS], announced, XDaiBalance::new_base(1), safe)
             .with_ticket_price(HoprBalance::from(1_u32))
             .with_minimum_win_prob(WinningProbability::try_from_f64(0.5)?)
             .with_channels([channel])
@@ -3576,16 +3594,30 @@ mod tests {
     /// CodeRabbit regression: the population-floor open spends from the same
     /// safe budget, so its stake must be reserved before any drain extra. ALICE
     /// gets only her 12-wei base, the open pass still has the 102-wei opening
-    /// stake, and the strategy stays `Running`.
+    /// stake, the floor open to CHRIS goes through, and the strategy stays
+    /// `Running`.
     #[tokio::test]
     async fn fund_pass_reserves_the_population_floor_open_before_paying_a_drain_extra() -> anyhow::Result<()> {
-        let (connector, alice) = drain_scenario(HoprBalance::from(5_u32), HoprBalance::from(114_u32)).await?;
+        let (connector, alice) = drain_scenario_announced(HoprBalance::from(5_u32), HoprBalance::from(114_u32)).await?;
         let mut cfg = drain_cfg(true);
         // 34 packets × 3 hops × 1 wei = 102 wei, a whole number of 6-wei faces.
         cfg.funding.initial_capacity = ByteSize::b(34 * 1036);
         cfg.population.min_open_channels = 2;
         cfg.population.target_open_channels = 2;
-        let inner = fresh_inner_with_chain(cfg, Arc::clone(&connector));
+
+        // Make CHRIS an eligible open peer: a measured edge clears the quality
+        // gate, and the stub network reports him connected so the open pass sees
+        // the population deficit it must fill.
+        let graph = Arc::new(StubGraph::default());
+        graph.insert_edge(
+            *graph.identity(),
+            crate::testing::test_offchain_key(&CHRIS),
+            StubEdge::default(),
+        );
+        let network = StubNetworkView::default();
+        network.connect(crate::testing::test_peer_id(&CHRIS));
+        let inner = fresh_inner_with_chain_graph_and_network(cfg, Arc::clone(&connector), graph, network);
+
         seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
 
         inner.run_pipeline().await;
@@ -3594,12 +3626,17 @@ mod tests {
             StrategyState::Running,
             "the opening stake must stay available, so the open pass is not degraded"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
         assert_eq!(
-            read_single_channel(&connector).await?.balance,
+            read_channel(&connector, *ALICE).await?.balance,
             HoprBalance::from(17_u32),
             "ALICE gets only her 12-wei base; the 102-wei open reserve is not spent on the extra"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(102_u32),
+            "the population-floor open to CHRIS must go through with the reserved stake"
         );
 
         Ok(())
