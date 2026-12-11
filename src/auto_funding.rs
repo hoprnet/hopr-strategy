@@ -40,7 +40,7 @@ use serde_with::{DisplayFromStr, serde_as};
 use tracing::{Instrument, debug, info, trace, warn};
 use validator::Validate;
 
-use crate::{errors::StrategyError, strategy::Strategy as StrategyTrait};
+use crate::{chain_aware::ChainAware, errors::StrategyError, strategy::Strategy as StrategyTrait};
 
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
@@ -143,12 +143,15 @@ impl AutoFundingStrategy {
     {
         StrategyError::validate_config(&self.cfg)?;
 
-        Ok(Box::new(AutoFundingStrategyInner {
-            cfg: self.cfg,
-            interval: self.interval,
+        Ok(Box::new(ChainAware::new(
+            AutoFundingStrategyInner {
+                cfg: self.cfg,
+                interval: self.interval,
+                node: node.clone(),
+                in_flight: Arc::new(DashSet::new()),
+            },
             node,
-            in_flight: Arc::new(DashSet::new()),
-        }))
+        )))
     }
 }
 

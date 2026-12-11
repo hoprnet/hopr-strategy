@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use validator::Validate;
 
-use crate::{errors, errors::StrategyError, strategy::Strategy as StrategyTrait};
+use crate::{chain_aware::ChainAware, errors, errors::StrategyError, strategy::Strategy as StrategyTrait};
 
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
@@ -106,11 +106,14 @@ impl ClosureFinalizerStrategy {
     {
         StrategyError::validate_config(&self.cfg)?;
 
-        Ok(Box::new(ClosureFinalizerStrategyInner {
+        Ok(Box::new(ChainAware::new(
+            ClosureFinalizerStrategyInner {
+                node: node.clone(),
+                cfg: self.cfg,
+                interval: self.interval,
+            },
             node,
-            cfg: self.cfg,
-            interval: self.interval,
-        }))
+        )))
     }
 }
 
