@@ -1170,9 +1170,9 @@ where
             // missing from the population floor. Zero when nothing is outstanding.
             //
             // The per-channel in-flight drain extra is deliberately not part of this
-            // figure: it varies by channel state, and including it would flip the
-            // `stranded` gate (and hand channels to consolidation) over a shortfall
-            // the fund loop already degrades to partial whole-face-value top-ups.
+            // figure: it varies by channel state. Extras are paid only from surplus
+            // above this full demand (later bases plus the floor opens) and never
+            // while stranded.
             let open_deficit = self.cfg.population.min_open_channels.saturating_sub(open_count);
             let required_safe = funding.required_safe_balance(fund_candidates.len(), open_deficit);
             debug!(
@@ -1202,24 +1202,54 @@ where
             if funding.topup_balance.is_zero() || funding.face_value.is_zero() {
                 debug!("channel-lifecycle: fund pass skipped: resolved topup is zero");
             } else {
+                // Candidates that will actually spend in this loop. A channel
+                // deferred to consolidation spends nothing, so it is left out of
+                // the base reservation below.
+                let payable_candidates = fund_candidates
+                    .iter()
+                    .filter(|(ch, ..)| !(stranded && ch.balance < funding.face_value))
+                    .count();
+                // The population-floor opens the open pass will make after this
+                // loop spend from the same budget, so their stakes are reserved
+                // from the surplus too. Never decremented: the open pass runs
+                // after the whole fund loop.
+                let open_reserve = funding.initial_balance * open_deficit;
+                // Configured top-ups of the payable candidates still to come.
+                // Reserving them, and the floor opens, before paying any drain
+                // extra keeps an early candidate's extra from consuming a later
+                // candidate's base or an opening stake.
+                let mut reserved_after = funding.topup_balance * payable_candidates.saturating_sub(1);
+
                 for (ch, reason, topup) in fund_candidates {
                     if stranded && ch.balance < funding.face_value {
                         // Deferred to the consolidation pass; leave the safe for it.
                         deferred_to_consolidation.insert(*ch.get_id());
                         continue;
                     }
-                    // Fund the full top-up (configured top-up plus in-flight drain)
-                    // when the safe can afford it; otherwise the largest whole number
-                    // of winning-ticket face values it can still supply, so a channel
-                    // keeps issuing tickets instead of stranding both it and the
-                    // leftover safe balance. A remainder below one face value funds no
-                    // issuable ticket, so it is left unspent.
-                    let amount = if safe_remaining >= topup {
-                        topup
+
+                    // Base part: the configured top-up when the safe can afford it,
+                    // otherwise the largest whole number of winning-ticket face
+                    // values it can still supply. A remainder below one face value
+                    // funds no issuable ticket, so it is left unspent.
+                    let base = if safe_remaining >= funding.topup_balance {
+                        funding.topup_balance
                     } else {
                         let remainder = safe_remaining.amount() % funding.face_value.amount();
                         safe_remaining - HoprBalance::from(remainder)
                     };
+
+                    // Extra part: the projected drain, paid only out of surplus
+                    // above the full `required_safe` (every later base plus the
+                    // floor opens), and never while stranded: stranded means the
+                    // safe is short of demand, so there is no surplus.
+                    let extra = if stranded {
+                        HoprBalance::zero()
+                    } else {
+                        let surplus = safe_remaining - base - reserved_after - open_reserve;
+                        let extra = (topup - funding.topup_balance).min(surplus);
+                        extra - HoprBalance::from(extra.amount() % funding.face_value.amount())
+                    };
+                    let amount = base + extra;
 
                     if amount.is_zero() {
                         // The neediest channel cannot be given even one ticket; no later
@@ -1233,7 +1263,7 @@ where
                         break;
                     }
 
-                    if amount < funding.topup_balance {
+                    if base < funding.topup_balance {
                         // The safe cannot cover even the configured top-up: demand is
                         // unmet, so the strategy is Degraded.
                         warn!(
@@ -1273,6 +1303,9 @@ where
 
                     if self.try_fund_channel(ch, amount) {
                         safe_remaining -= amount;
+                        // Release this candidate's reservation only when it spent.
+                        // A failed dispatch leaves it held, which is conservative.
+                        reserved_after -= funding.topup_balance;
                     }
                 }
             }
@@ -2930,6 +2963,55 @@ mod tests {
             .context("BOB channel missing after fund pass")
     }
 
+    /// Reads back BOB's channel to `dest`.
+    async fn read_channel(connector: &DrainConnector, dest: Address) -> anyhow::Result<ChannelEntry> {
+        let channels: Vec<ChannelEntry> = connector
+            .stream_channels(ChannelSelector::default().with_source(*BOB))
+            .context("failed to stream channels for BOB")?
+            .collect()
+            .await;
+        channels
+            .into_iter()
+            .find(|ch| ch.destination == dest)
+            .context("channel missing after fund pass")
+    }
+
+    /// Two needy BOB channels under the drain-test economics: ALICE at
+    /// `alice_balance` wei (below the 6-wei threshold and seeded to drain) and
+    /// CHRIS at 6 wei (at the threshold, no drain). Both want the 12-wei
+    /// configured top-up; ALICE's projection wants 24 wei.
+    async fn two_needy_channels(
+        alice_balance: HoprBalance,
+        safe: HoprBalance,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry, ChannelEntry)> {
+        let alice = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .balance(alice_balance)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let chris = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .balance(HoprBalance::from(6_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&[&*ALICE, &*BOB, &*CHRIS], false, XDaiBalance::new_base(1), safe)
+            .with_ticket_price(HoprBalance::from(1_u32))
+            .with_minimum_win_prob(WinningProbability::try_from_f64(0.5)?)
+            .with_channels([alice, chris])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+        Ok((connector, alice, chris))
+    }
+
     /// hoprnet/hoprnet#8080: a channel draining while the funding transaction is
     /// in flight must be topped up by the configured amount plus that drain, the
     /// extra rounded up to whole winning-ticket face values.
@@ -3390,6 +3472,134 @@ mod tests {
             read_single_channel(&connector).await?.balance,
             start + HoprBalance::from(12_u32),
             "the fund pass must still spend the configured top-up"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: the safe covers every configured top-up but not
+    /// every drain extra. The neediest candidate (ALICE, 5 wei) projects a
+    /// 24-wei full top-up; the second (CHRIS, 6 wei) wants only its 12-wei base.
+    /// Paying ALICE's extra first would consume CHRIS's base and leave it
+    /// unfunded, so the pass must reserve CHRIS's base before paying ALICE's
+    /// extra. Both get 12 and the strategy stays `Running`.
+    #[tokio::test]
+    async fn fund_pass_reserves_later_base_topups_before_paying_an_earlier_drain_extra() -> anyhow::Result<()> {
+        let (connector, alice, _chris) =
+            two_needy_channels(HoprBalance::from(5_u32), HoprBalance::from(24_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        // 5 + 12 wei: the same 12-wei drain the single-channel test projects
+        // 9 wei from, so ALICE wants 12 (base) + 12 (rounded-up extra) = 24.
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(
+            inner.state(),
+            StrategyState::Running,
+            "both configured top-ups fit, so the safe is not short of demand"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(17_u32),
+            "ALICE gets its 12-wei base; its extra is not paid out of CHRIS's base"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS still gets its full 12-wei base"
+        );
+
+        Ok(())
+    }
+
+    /// With surplus beyond every base top-up, the neediest candidate gets one
+    /// face value of its drain extra (12 + 6 = 18) and the later candidate still
+    /// gets its full base.
+    #[tokio::test]
+    async fn fund_pass_pays_a_drain_extra_only_from_surplus_after_reserving_bases() -> anyhow::Result<()> {
+        let (connector, alice, _chris) =
+            two_needy_channels(HoprBalance::from(5_u32), HoprBalance::from(30_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(inner.state(), StrategyState::Running);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(23_u32),
+            "ALICE gets 12 base + one 6-wei face value of surplus"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS still gets its full 12-wei base"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: when `stranded` is true there is no surplus over
+    /// demand, so no drain extra may be paid. ALICE (3 wei) is deferred to
+    /// consolidation; CHRIS (6 wei, draining) must get only its 12-wei base so
+    /// consolidation still has the 3 wei it needs to lift ALICE to face value.
+    #[tokio::test]
+    async fn stranded_fund_pass_pays_no_drain_extra_so_consolidation_can_lift_a_deferred_channel() -> anyhow::Result<()>
+    {
+        // required_safe = 12 + 12 = 24, so a 20-wei safe is stranded.
+        let (connector, _alice, chris) =
+            two_needy_channels(HoprBalance::from(3_u32), HoprBalance::from(20_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        // 6 + 12 wei: the same 12-wei drain, so CHRIS wants 12 + 12 = 24.
+        seed_observation(&inner, &chris, HoprBalance::from(18_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(6_u32),
+            "consolidation must still lift the deferred channel to one face value"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS gets only its 12-wei base, leaving consolidation the 3 wei it needs"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: the population-floor open spends from the same
+    /// safe budget, so its stake must be reserved before any drain extra. ALICE
+    /// gets only her 12-wei base, the open pass still has the 102-wei opening
+    /// stake, and the strategy stays `Running`.
+    #[tokio::test]
+    async fn fund_pass_reserves_the_population_floor_open_before_paying_a_drain_extra() -> anyhow::Result<()> {
+        let (connector, alice) = drain_scenario(HoprBalance::from(5_u32), HoprBalance::from(114_u32)).await?;
+        let mut cfg = drain_cfg(true);
+        // 34 packets × 3 hops × 1 wei = 102 wei, a whole number of 6-wei faces.
+        cfg.funding.initial_capacity = ByteSize::b(34 * 1036);
+        cfg.population.min_open_channels = 2;
+        cfg.population.target_open_channels = 2;
+        let inner = fresh_inner_with_chain(cfg, Arc::clone(&connector));
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(
+            inner.state(),
+            StrategyState::Running,
+            "the opening stake must stay available, so the open pass is not degraded"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            HoprBalance::from(17_u32),
+            "ALICE gets only her 12-wei base; the 102-wei open reserve is not spent on the extra"
         );
 
         Ok(())
