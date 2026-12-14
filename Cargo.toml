@@ -19,7 +19,7 @@ crate-type = ["rlib"]
 [[bin]]
 name              = "hopr-curvy-commit-watchdog"
 path              = "src/bin/hopr-curvy-commit-watchdog.rs"
-required-features = ["strategy-pix-curvy"]
+required-features = ["curvy-commit-watchdog"]
 
 [features]
 default       = ["runtime-tokio"]
@@ -71,11 +71,13 @@ strategy-pix-curvy = [
   "dep:curvy-types",
   "dep:reqwest",
   "dep:serde_json",
-  "dep:tracing-subscriber",
   "dep:zeroize",
   "hopr-api/types-curvy",
   "strategy-pix",
 ]
+# The standalone fallback committer for the Curvy pool. Adds the binary's `tracing` subscriber;
+# library consumers keep logging through their own subscriber.
+curvy-commit-watchdog = ["strategy-pix-curvy", "dep:tracing-subscriber"]
 
 [dependencies]
 anyhow              = { workspace = true }

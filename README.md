@@ -127,10 +127,12 @@ index forward from `head - lookback`, ages a note as `(head_block - note_block) 
 older than the grace age. A note whose status is INCLUDED is dropped and never resubmitted. It proves at most 256 notes per call, checks
 their statuses again right before signing, and submits an EIP-1559 transaction through Blokli without waiting for a receipt. A transaction
 not mined within the bump wait is re-signed with the same nonce and calldata and both fees raised by at least 12.5%, up to the fee cap. When
-the primary prover commits first the watchdog reports success and stops; after a revert it re-proves only the notes still pending.
+the primary prover commits first the watchdog reports success and stops; after a revert or a root move it re-proves only the notes still
+pending.
 
 The binary needs the Curvy proving artifacts (`CURVY_ZK_KEYS_DIR`, see above) and a dedicated EVM key that holds gas money. It never signs
-for the Safe and never touches the pool's funds. It logs through `tracing`, so `RUST_LOG` selects the level.
+for the Safe and never touches the pool's funds. Build it with `--features curvy-commit-watchdog`, which enables `strategy-pix-curvy` and
+the binary's `tracing` subscriber. It logs through `tracing`, so `RUST_LOG` selects the level.
 
 | variable                                       | default                                   | meaning                                                             |
 | ---------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------- |
@@ -144,7 +146,7 @@ for the Safe and never touches the pool's funds. It logs through `tracing`, so `
 
 Durations are whole seconds. Run it beside the node:
 
-```text copy Copy Watchdog Command
+```sh
 HOPRD_CURVY_COMMIT_WATCHDOG_PRIVATE_KEY=0x<key> hopr-curvy-commit-watchdog
 ```
 

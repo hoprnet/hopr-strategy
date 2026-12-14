@@ -1172,6 +1172,8 @@ where
 }
 
 #[cfg(test)]
+// The plain-pool tests use this constructor; a `strategy-pix-curvy`-only test build does not.
+#[allow(dead_code)]
 impl<D, N, K> PixStrategyInner<D, N, K>
 where
     D: DepositPool<K>,
