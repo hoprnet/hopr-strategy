@@ -207,7 +207,13 @@ where
         };
         futures::pin_mut!(mirror);
         match select(gated, mirror).await {
-            Either::Left((result, _)) => result,
+            Either::Left((result, _)) => {
+                // The mirror only syncs `self.state` on its own poll tick, so the inner strategy's
+                // state as of exiting (e.g. `Failed`, set just before `run` returned) might not have
+                // been folded in yet. One last sync here, now that `inner_state` is final.
+                self.state.store(Self::combined(&self.inner_state, &self.node), Ordering::Relaxed);
+                result
+            }
             // The mirror loop never ends.
             Either::Right(((), _)) => Ok(()),
         }
@@ -235,7 +241,13 @@ mod tests {
         },
     };
 
-    use super::*;
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
+
+    use super::ChainAware;
+    use crate::strategy::{AtomicStrategyState, Strategy, StrategyState};
     use crate::testing::{
         BlokliTestClient, BlokliTestStateBuilder, ChainStatusControl, FullStateEmulator, LifecycleNode,
         TestChainConnector, create_test_blokli_connector,
