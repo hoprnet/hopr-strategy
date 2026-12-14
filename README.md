@@ -122,13 +122,14 @@ Under `submission: relayer` the deployment's shared batch prover commits every p
 the prover stalls, throttles, or waits to fill a larger batch during a Gnosis gas spike, notes stay PENDING past PIX's `max_deposit_wait`
 and Sessions drop. `hopr-curvy-commit-watchdog` is a second, independent committer for those notes.
 
-The watchdog acts only on notes that have stayed pending past a grace age, so it does not race the primary prover. It pages Blokli's pending
-index forward from `head - lookback`, ages a note as `(head_block - note_block) * expected_block_time`, and checks statuses only for notes
-older than the grace age. A note whose status is INCLUDED is dropped and never resubmitted. It proves at most 256 notes per call, checks
-their statuses again right before signing, and submits an EIP-1559 transaction through Blokli without waiting for a receipt. A transaction
-not mined within the bump wait is re-signed with the same nonce and calldata and both fees raised by at least 12.5%, up to the fee cap. When
-the primary prover commits first the watchdog reports success and stops; after a revert or a root move it re-proves only the notes still
-pending.
+The watchdog acts only on notes that have stayed pending past a grace age, which reduces overlap with the primary prover but does not
+prevent the primary prover from submitting later. It pages Blokli's pending index forward from `head - lookback`, ages a note as
+`(head_block - note_block) * expected_block_time`, and checks statuses only for notes older than the grace age. A note whose status is
+INCLUDED is dropped and never resubmitted. It proves at most 256 notes per call, checks their statuses again right before signing, and
+submits an EIP-1559 transaction through Blokli without waiting for a receipt. It rechecks chain state while a transaction is pending, so a
+primary commit that lands after its final pre-sign check is still handled. A transaction not mined within the bump wait is re-signed with
+the same nonce and calldata and both fees raised by at least 12.5%, up to the fee cap. When the primary prover commits first the watchdog
+reports success and stops; after a revert or a root move it re-proves only the notes still pending.
 
 The binary needs the Curvy proving artifacts (`CURVY_ZK_KEYS_DIR`, see above) and a dedicated EVM key that holds gas money. It never signs
 for the Safe and never touches the pool's funds. Build it with `--features curvy-commit-watchdog`, which enables `strategy-pix-curvy` and
@@ -144,10 +145,10 @@ the binary's `tracing` subscriber. It logs through `tracing`, so `RUST_LOG` sele
 | `HOPRD_CURVY_COMMIT_WATCHDOG_FEE_CAP`          | `100000000000`                            | highest `maxFeePerGas`, in wei, the watchdog will sign              |
 | `HOPRD_CURVY_COMMIT_WATCHDOG_BUMP_WAIT_BLOCKS` | `2`                                       | expected block times before a pending transaction's fees are bumped |
 
-Durations are whole seconds. Run it beside the node:
+Durations are whole seconds. Run it beside the node, with the operator's secret loader filling `WATCHDOG_KEY`:
 
 ```sh
-HOPRD_CURVY_COMMIT_WATCHDOG_PRIVATE_KEY=0x<key> hopr-curvy-commit-watchdog
+HOPRD_CURVY_COMMIT_WATCHDOG_PRIVATE_KEY="$WATCHDOG_KEY" hopr-curvy-commit-watchdog
 ```
 
 ## License

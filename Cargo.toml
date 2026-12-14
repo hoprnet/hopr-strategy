@@ -77,26 +77,29 @@ strategy-pix-curvy = [
 ]
 # The standalone fallback committer for the Curvy pool. Adds the binary's `tracing` subscriber;
 # library consumers keep logging through their own subscriber.
-curvy-commit-watchdog = ["strategy-pix-curvy", "dep:tracing-subscriber"]
+curvy-commit-watchdog = ["dep:tracing-subscriber", "strategy-pix-curvy"]
 
 [dependencies]
-anyhow              = { workspace = true }
-async-trait         = { workspace = true }
-bytesize            = { workspace = true }
-dashmap             = { workspace = true, features = ["inline"] }
-futures             = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bytesize = { workspace = true }
+dashmap = { workspace = true, features = ["inline"] }
+futures = { workspace = true }
 futures-concurrency = { workspace = true }
-futures-time        = { workspace = true }
-humantime-serde     = { workspace = true }
-lazy_static         = { workspace = true }
-serde               = { workspace = true, features = ["derive"] }
-serde_with          = { workspace = true }
-smart-default       = { workspace = true }
-statrs              = { workspace = true }
-thiserror           = { workspace = true }
-tracing             = { workspace = true }
-tracing-subscriber  = { workspace = true, optional = true }
-validator           = { workspace = true, features = ["derive"] }
+futures-time = { workspace = true }
+humantime-serde = { workspace = true }
+lazy_static = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_with = { workspace = true }
+smart-default = { workspace = true }
+statrs = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true, features = [
+  "env-filter",
+  "fmt",
+] }
+validator = { workspace = true, features = ["derive"] }
 
 hopr-api = { workspace = true, features = [
   "component",
@@ -228,7 +231,7 @@ test-log             = "0.2.21"
 thiserror            = "2.0.21"
 tokio                = "1.54.1"
 tracing              = "0.1.44"
-tracing-subscriber   = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
+tracing-subscriber   = { version = "0.3.23", default-features = false }
 validator            = "0.21.0"
 zeroize              = "1.9.1"
 
