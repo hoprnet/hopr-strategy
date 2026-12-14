@@ -362,6 +362,66 @@ pub trait CommitProver: Send + Sync + 'static {
 }
 
 /// Signing, submission and transaction tracking.
+///
+/// `submit` must distinguish a definite refusal from an uncertain transport failure. Return
+/// [`SubmitError::Rejected`] only when the node refused the transaction and nothing was broadcast;
+/// return [`SubmitError::Ambiguous`] when a timeout or transport error leaves that open, because
+/// the watchdog keeps and retries those exact bytes.
+///
+/// ```no_run
+/// use async_trait::async_trait;
+/// use hopr_api::types::primitive::prelude::Address;
+/// use hopr_strategy::pix::pools::curvy::commit_watchdog::{
+///     CommitStatus, CommitSubmitter, Fees, PreparedCommit, SubmitError, SubmittedCommit,
+/// };
+///
+/// struct ToySubmitter {
+///     sender: Address,
+///     refuse: bool,
+/// }
+///
+/// enum ToyError {
+///     Refused(String),
+///     Timeout(String),
+/// }
+///
+/// async fn send(_raw: &[u8], refuse: bool) -> Result<String, ToyError> {
+///     if refuse {
+///         Err(ToyError::Refused("FEE_TOO_LOW".to_owned()))
+///     } else {
+///         Err(ToyError::Timeout("no answer from the node".to_owned()))
+///     }
+/// }
+///
+/// #[async_trait]
+/// impl CommitSubmitter for ToySubmitter {
+///     fn sender(&self) -> Address {
+///         self.sender
+///     }
+///
+///     async fn submit(
+///         &self,
+///         prepared: &PreparedCommit,
+///         _nonce: u64,
+///         _fees: Fees,
+///     ) -> Result<SubmittedCommit, SubmitError> {
+///         let raw = prepared.calldata.clone();
+///         match send(&raw, self.refuse).await {
+///             Ok(id) => Ok(SubmittedCommit { id: Some(id) }),
+///             Err(ToyError::Refused(error)) => Err(SubmitError::Rejected(error)),
+///             Err(ToyError::Timeout(error)) => Err(SubmitError::Ambiguous { error, raw }),
+///         }
+///     }
+///
+///     async fn resubmit(&self, _raw: &[u8]) -> Result<SubmittedCommit, SubmitError> {
+///         Ok(SubmittedCommit { id: None })
+///     }
+///
+///     async fn status(&self, _tx: &SubmittedCommit) -> Result<CommitStatus, String> {
+///         Ok(CommitStatus::Pending)
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait CommitSubmitter: Send + Sync + 'static {
     /// The account whose nonce orders this watchdog's transactions.
@@ -3504,15 +3564,18 @@ mod tests {
             .into()
         }
 
-        for code in ["SUBMISSION_CAPACITY_EXCEEDED", "RPC_ERROR"] {
+        for (kind, code) in [
+            ("overloaded", "SUBMISSION_CAPACITY_EXCEEDED"),
+            ("rpc error", "RPC_ERROR"),
+        ] {
             let raw = vec![1, 2, 3];
-            match classify_resubmission(Err(blokli_error("overloaded", code)), raw.clone()) {
+            match classify_resubmission(Err(blokli_error(kind, code)), raw.clone()) {
                 Err(SubmitError::Ambiguous { raw: kept, .. }) => assert_eq!(kept, raw),
                 other => panic!("expected an ambiguous resubmit, got {other:?}"),
             }
         }
         assert!(matches!(
-            classify_resubmission(Err(blokli_error("function not allowed", "FEE_TOO_LOW")), vec![1]),
+            classify_resubmission(Err(blokli_error("rpc error", "FEE_TOO_LOW")), vec![1]),
             Err(SubmitError::Rejected(_))
         ));
     }
