@@ -207,7 +207,14 @@ where
         let mut summary = TickSummary::default();
         while let Some(channel) = outgoing_channels.next().await {
             summary.due += 1;
-            match self.node.chain_api().close_channel(channel.get_id()).await {
+            // `close_channel` reports submission and confirmation separately: a submission that
+            // succeeds can still fail to confirm. Awaiting only the former would count a close
+            // that never actually lands as `submitted`, letting `last_scan` advance past it below.
+            let result = match self.node.chain_api().close_channel(channel.get_id()).await {
+                Ok(confirmation) => confirmation.await,
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(_) => {
                     summary.submitted += 1;
                     info!(%channel, "channel closure finalizer: submitted close transaction");
@@ -592,6 +599,68 @@ mod tests {
                 failed: 0
             },
             "the channel must still be reachable on the next scan and now close successfully"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, CodeRabbit): a close whose *submission* succeeds but whose
+    /// *confirmation* fails must count as failed, not submitted — `close_channel` reports the two
+    /// separately, and treating submission alone as success would advance `last_scan` past a
+    /// channel that never actually closed.
+    #[tokio::test]
+    async fn test_a_close_whose_confirmation_fails_counts_as_failed_not_submitted() -> anyhow::Result<()> {
+        let max_closure_overdue = Duration::from_millis(50);
+
+        let channel = ChannelEntry::builder()
+            .between(*ALICE, *DAVE)
+            .amount(10)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                SystemTime::now().sub(Duration::from_millis(200)),
+            ))
+            .epoch(1)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector =
+            Arc::new(create_test_blokli_connector(&ALICE_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        let faults = chain_connector.faults();
+        faults.set_confirmation(ChainOp::CloseChannel, Fault::Fail);
+
+        let cfg = ClosureFinalizerStrategyConfig { max_closure_overdue };
+        let strat = ClosureFinalizerStrategyInner {
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            cfg,
+            interval: Duration::from_secs(60),
+            last_scan: Mutex::new(Instant::now().sub(Duration::from_millis(500))),
+        };
+
+        let before_first_scan = *strat.last_scan.lock();
+        let summary = strat.on_tick().await?;
+        assert_eq!(
+            summary,
+            TickSummary {
+                due: 1,
+                submitted: 0,
+                failed: 1
+            },
+            "a submission whose confirmation fails must count as failed"
+        );
+        assert_eq!(
+            *strat.last_scan.lock(),
+            before_first_scan,
+            "last_scan must not advance past a channel whose close never confirmed"
         );
 
         Ok(())
