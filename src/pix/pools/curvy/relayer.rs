@@ -181,7 +181,7 @@ impl PaymasterInfo {
     /// priced from the low mode alone would be refused whenever the gate drew the high one. The
     /// tip is a small absolute number of wei, though, so a floor prices the whole low-gas range
     /// once: at 250 wei with the operator's 15% buffer the note is 250 × 1.15 × 1.5 ≈ 431 wei of
-    /// gas, which clears a gate reading up to about 410 wei after its 5% tolerance.
+    /// gas, which clears a gate reading up to about 453 wei after its 5% tolerance.
     ///
     /// Above the floor the headroom tapers with the gas price (see [`fee_note_headroom_bps`]):
     /// the same tip is a shrinking share of a rising base fee. At 100 gwei and above the note is
@@ -353,8 +353,8 @@ impl NetworkEnvelope {
 /// plus the chain's median tip (~113–131 wei), and the gate re-reads it when the proof arrives.
 /// The tip is a small absolute number of wei, so one floor prices the whole low-gas range: at
 /// 250 wei with a 15% client buffer the note is 250 × 1.15 × 1.5 ≈ 431 wei of gas, which clears a
-/// gate reading up to about 410 wei after its 5% tolerance — about 3x the measured high mode, for
-/// a negligible amount of xDAI. Above the floor, [`fee_note_headroom_bps`] carries the spread.
+/// gate reading up to about 453 wei after its 5% tolerance — more than 3x the measured high mode,
+/// for a negligible amount of xDAI. Above the floor, [`fee_note_headroom_bps`] carries the spread.
 pub const FEE_NOTE_MIN_GAS_PRICE_WEI: u128 = 250;
 
 /// Headroom a fee note carries over the converted quote at or below [`FEE_NOTE_TAPER_START_WEI`],
@@ -1306,7 +1306,7 @@ mod tests {
 
     /// The floor prices every low-gas quote from one number, so a quote that drew the low mode
     /// clears a gate that reads the high mode: `250 × 1.15 × 1.5 ≈ 431 wei` against the measured
-    /// high mode of up to 131 wei, with the gate's 5% tolerance leaving about 410 wei of cover.
+    /// high mode of up to 131 wei, with the gate's 5% tolerance leaving about 453 wei of cover.
     #[test]
     fn the_fee_note_covers_the_other_gas_price_mode() -> anyhow::Result<()> {
         let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
@@ -1436,34 +1436,50 @@ mod tests {
         // Measured on the prod paymaster 2026-11-12: modes at 15–26 and 113–131 wei.
         //
         // With the operator's 15% client buffer, the note is `price × 1.15 × (1 + headroom)`, and
-        // the gate accepts it down to 95% of its live gas cost. Cross-multiplied, with the live
-        // cost on the right so no division is needed.
+        // the gate accepts a note down to 95% of its live gas cost: `note >= live × 0.95`. Written
+        // without division, that is
+        // `price × 11 500 × (10 000 + headroom) >= live × 9 500 × 10 000`.
         let covers = |price: u128, live: u128, headroom_bps: u64| {
-            price * 11_500 * (10_000 + u128::from(headroom_bps)) * 9_500 >= live * 10_000 * 10_000 * 10_000
+            price * 11_500 * (10_000 + u128::from(headroom_bps)) >= live * 9_500 * 10_000
         };
         let low_headroom = fee_note_headroom_bps(FEE_NOTE_MIN_GAS_PRICE_WEI);
         assert_eq!(low_headroom, 5_000);
-        // At the 250 wei floor the note is 250 × 1.15 × 1.5 ≈ 431 wei; after the gate's 5% that
-        // covers a live price of about 409 wei, more than 3x the 131 wei high mode.
-        assert!(covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 131, low_headroom));
-        assert!(covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 409, low_headroom));
-        assert!(!covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 411, low_headroom));
+        // At the 250 wei floor the note is 250 × 1.15 × 1.5 = 431.25 wei of gas, which covers a
+        // live price up to 431.25 / 0.95 = 453.9 wei — more than 3x the 131 wei high mode.
+        assert!(covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 453, low_headroom));
+        assert!(!covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 454, low_headroom));
 
         // Above the floor the gate may read base fee plus the tip, `b + 113`. The low-gas headroom
-        // covers that from b = 177 on (1.15 × 1.5 × 0.95 = 1.639), and the taper covers it further
+        // covers that from b = 139 on (1.15 × 1.5 / 0.95 = 1.816), and the taper covers it further
         // up, where the same tip is a smaller share of the base fee.
-        assert!(covers(177, 177 + 113, 5_000));
-        assert!(!covers(176, 176 + 113, 5_000));
+        assert!(covers(139, 139 + 113, 5_000));
+        assert!(!covers(138, 138 + 113, 5_000));
         for base in [1_000_000_000_u128, 50_000_000_000, 100_000_000_000, 500_000_000_000] {
             assert!(
                 covers(base, base + 113, fee_note_headroom_bps(base)),
                 "the taper does not cover base fee {base} plus the tip"
             );
         }
-        // At 100 gwei and above the headroom is 30%: 1.15 × 1.3 × 0.95 = 1.42, so any live price
-        // at or below the quote clears.
+        // At 100 gwei and above the headroom is 30%: 1.15 × 1.3 / 0.95 = 1.574, so a live price up
+        // to 1.574x the quote clears.
         assert_eq!(fee_note_headroom_bps(500_000_000_000), 3_000);
         assert!(covers(500_000_000_000, 500_000_000_000, 3_000));
+
+        // The same bounds through the two public functions, on the staging valuations: a note
+        // priced from the floor, or from a base fee above it, clears a gate that reads that base
+        // fee plus the tip.
+        let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
+        let (native, wxhopr) = fee_note_valuations(&network, 2)?;
+        for base in [FEE_NOTE_MIN_GAS_PRICE_WEI, 300, 1_000_000_000, 50_000_000_000] {
+            let quote = paymaster("675000", &base.to_string(), 1_500);
+            let note = quote.required_fee_in_token(&native, &wxhopr)?;
+            let floor = quote.gate_floor_in_token(base + 113, &native, &wxhopr)?;
+            assert!(
+                note >= floor,
+                "a note priced at {base} wei misses a gate reading {} wei: {note} < {floor}",
+                base + 113
+            );
+        }
         Ok(())
     }
 

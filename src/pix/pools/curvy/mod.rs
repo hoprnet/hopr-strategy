@@ -478,10 +478,10 @@ pub struct CurvyDepositPoolConfig {
     /// allocation total. Default: 5 000, so the note costs at most half the allocation.
     ///
     /// The note is paid out of the same vault inputs as the allocation, so a gas spike prices it
-    /// against the client's float. A note above this share fails the allocation before anything is
-    /// built or submitted, with an error that proves the call moved no funds; the attempts of an
-    /// aggregation already pending are kept. Raise it to relay allocations whose size is close to
-    /// the note's.
+    /// against the client's float. A note above this share fails a fresh allocation before anything
+    /// is built or submitted, with an error that proves the call moved no funds. A pending
+    /// aggregation whose rebuild the cap refuses stays journalled, and resumes once the gas price
+    /// falls or this is raised. Raise it to relay allocations whose size is close to the note's.
     #[default(default_max_relay_fee_bps())]
     #[serde(default = "default_max_relay_fee_bps")]
     #[validate(range(min = 1, max = 10_000))]

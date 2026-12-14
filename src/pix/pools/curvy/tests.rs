@@ -3759,6 +3759,26 @@ fn the_vault_token_is_unset_unless_the_file_states_it() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A relayed allocation's fee note may cost at most half the allocation by default; a file may
+/// raise or lower the cap, but not to zero or above the whole allocation.
+#[test]
+fn the_relay_fee_cap_defaults_to_half_and_validation_bounds_it() -> anyhow::Result<()> {
+    assert_eq!(CurvyDepositPoolConfig::default().max_relay_fee_bps, 5_000);
+    let unstated: CurvyDepositPoolConfig = serde_json::from_str(r#"{"blokli_url":"http://127.0.0.1:8080/"}"#)?;
+    assert_eq!(unstated.max_relay_fee_bps, 5_000);
+    StrategyError::validate_config(&unstated)?;
+
+    for (bps, valid) in [(0_u32, false), (1, true), (10_000, true), (10_001, false)] {
+        let cfg: CurvyDepositPoolConfig = serde_json::from_str(&format!(r#"{{"max_relay_fee_bps":{bps}}}"#))?;
+        assert_eq!(
+            StrategyError::validate_config(&cfg).is_ok(),
+            valid,
+            "max_relay_fee_bps {bps}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn the_note_source_defaults_to_blokli_and_the_indexer_needs_its_url() -> anyhow::Result<()> {
     let cfg = CurvyDepositPoolConfig::default();

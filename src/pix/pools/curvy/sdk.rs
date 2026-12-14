@@ -643,8 +643,8 @@ impl RsSdkCurvyAdapterConfig {
     /// Refuses a relayer fee note worth more than `max_relay_fee_bps` of `allocation`, both in the
     /// vault token.
     fn check_relay_fee_cap(&self, fee: u128, allocation: u128) -> Result<(), RsSdkCurvyAdapterError> {
-        let cap = allocation.saturating_mul(u128::from(self.max_relay_fee_bps)) / 10_000;
-        if fee > cap {
+        let cap = U256::from(allocation) * U256::from(self.max_relay_fee_bps);
+        if U256::from(fee) * U256::from(10_000u32) > cap {
             return Err(RsSdkCurvyAdapterError::RelayFeeTooHigh {
                 fee,
                 allocation,
@@ -714,12 +714,13 @@ pub enum RsSdkCurvyAdapterError {
     /// The relayer's fee note is worth more than the configured share of the allocation it is
     /// paid from.
     ///
-    /// Raised before this item's aggregation is built, so it proves that item moved no funds. It
-    /// is not a drained pool: the funding may cover both amounts, and only the cap refuses the
-    /// trade.
+    /// A fresh allocation raises it before building, wrapped in [`Self::BeforeSubmission`], which
+    /// makes it fund-free. A rebuild raises it directly, because an earlier attempt may still
+    /// land, so it is not fund-free. Either way it is not a drained pool: the funding may cover
+    /// both amounts, and only the cap refuses the trade.
     #[error(
         "the Curvy relayer's fee note of {fee} base units exceeds {max_bps} bps of the {allocation}-unit allocation \
-         it is paid from; raise `max_relay_fee_bps` or allocate more"
+         it is paid from; raise `max_relay_fee_bps` or wait for gas to fall"
     )]
     RelayFeeTooHigh { fee: u128, allocation: u128, max_bps: u32 },
     /// A failure raised after an aggregation in the same call was submitted, so it does not prove
@@ -4558,13 +4559,6 @@ mod tests {
         })
         .await;
         let state = RedbCurvyDepositState::in_memory()?;
-        {
-            // Covers the allocation many times over, and the relayer's note not at all.
-            let store = RedbCurvySdkStore::new(&state)?;
-            let mut persisted = store.load()?;
-            persisted.funding = vec![StoredNote::from(&Adapter::owned_note(&fixture(1_000))?)];
-            store.save(&persisted)?;
-        }
         let adapter = test_adapter(&state, server.url.clone())?;
         let relay = adapter.relay.as_ref().expect("relayed submission");
         let network = relayer::RelayClient::network(relay, 100)
@@ -4573,10 +4567,14 @@ mod tests {
         let (native, token) = relayer::fee_note_valuations(&network, 4)?;
         let relay_fee = serde_json::from_value::<relayer::PaymasterInfo>(relayer::http_tests::paymaster_body("118"))?
             .required_fee_in_token(&native, &token)?;
-        assert!(relay_fee > 1_000, "the funding note cannot cover the relayer's note");
 
-        // One whole wxHOPR: large enough that the note is under the default 5 000 bps cap.
-        let note = fixture(1_000_000_000_000_000_000);
+        // The allocation is three times the note, well under the default 5 000 bps cap, and the
+        // funding is one base unit short of the allocation plus the note: enough for the
+        // allocation alone, which is exactly the shortfall this test is about.
+        let allocation = u64::try_from(3 * relay_fee).expect("the allocation fits a test note");
+        let funding = u64::try_from(u128::from(allocation) + relay_fee - 1).expect("the funding fits a test note");
+        adapter.state.lock().funding = vec![StoredNote::from(&Adapter::owned_note(&fixture(funding))?)];
+        let note = fixture(allocation);
         let deposits = [(
             note.deposit.id,
             note.deposit.address,
@@ -4585,7 +4583,7 @@ mod tests {
         )];
         let error = adapter.allocate_all(&deposits).await.unwrap_err();
         assert!(
-            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == 1_000_000_000_000_000_000 + relay_fee),
+            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == u128::from(allocation) + relay_fee),
             "{error}"
         );
         assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
@@ -6836,7 +6834,7 @@ mod tests {
         let error = adapter.reconcile_relay_aggregation().await.unwrap_err();
         assert!(
             matches!(
-                error,
+                &error,
                 RsSdkCurvyAdapterError::RelayFeeTooHigh {
                     allocation: 7,
                     max_bps: 5_000,
@@ -6845,6 +6843,11 @@ mod tests {
             ),
             "{error}"
         );
+        // A rebuild follows a POST that may still land, so the raw error must not read as
+        // fund-free, and a cap is not an exhausted pool.
+        let pool_error = crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into());
+        assert!(!pool_error.moved_no_funds(), "the earlier POST may still land");
+        assert!(!pool_error.is_out_of_funding(), "the cap is not an exhausted pool");
         assert_eq!(
             serde_json::to_value(adapter.store.load()?)?,
             before,
