@@ -286,6 +286,45 @@ where
         Ok(true)
     }
 
+    /// Funds `channel_id` if its *current* on-chain balance is still at or below the threshold.
+    ///
+    /// Called from a `ChannelBalanceDecreased` event, whose bundled channel snapshot may be
+    /// stale: a pause (the chain not `Ready`) leaves this strategy's event stream undrained, so a
+    /// later refill can queue behind the decrease and land first once the strategy resumes. Acting
+    /// on the event's own balance would then fund a channel that no longer needs it.
+    async fn fund_if_still_below_threshold(&self, channel_id: &ChannelId) -> crate::errors::Result<()> {
+        let Some(current) = self
+            .node
+            .chain_api()
+            .channel_by_id(channel_id)
+            .map_err(|e| StrategyError::Other(e.into()))?
+        else {
+            return Ok(());
+        };
+
+        if current.status != ChannelStatus::Open || !current.balance.le(&self.cfg.min_stake_threshold) {
+            debug!(%current, "event-driven funding skipped: channel moved on since the event was queued");
+            return Ok(());
+        }
+
+        // Guard against over-commitment: skip if the safe cannot
+        // cover even a single funding round.
+        match self.safe_balance_budget().await {
+            Ok(budget) if budget < self.cfg.funding_amount => {
+                debug!(%current, %budget, "event-driven funding skipped: safe balance below funding amount");
+            }
+            Ok(_) => {
+                if let Err(e) = self.try_fund_channel(&current) {
+                    warn!(%current, %e, "failed to fund channel on balance decrease event");
+                }
+            }
+            Err(e) => {
+                warn!(%current, %e, "event-driven funding skipped: could not fetch safe balance");
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the available safe budget, or zero if the safe is not registered.
     ///
     /// The budget is the lesser of the safe's wxHOPR balance and its wxHOPR
@@ -443,24 +482,10 @@ where
                 }
                 Event::Actionable(ev) => match *ev {
                     ActionableEvent::Chain(ChainEvent::ChannelBalanceDecreased(ch, _))
-                        if ch.direction(&me) == Some(ChannelDirection::Outgoing)
-                            && ch.balance.le(&self.cfg.min_stake_threshold)
-                            && ch.status == ChannelStatus::Open =>
+                        if ch.direction(&me) == Some(ChannelDirection::Outgoing) =>
                     {
-                        // Guard against over-commitment: skip if the safe cannot
-                        // cover even a single funding round.
-                        match self.safe_balance_budget().await {
-                            Ok(budget) if budget < self.cfg.funding_amount => {
-                                debug!(%ch, %budget, "event-driven funding skipped: safe balance below funding amount");
-                            }
-                            Ok(_) => {
-                                if let Err(e) = self.try_fund_channel(&ch) {
-                                    warn!(%ch, %e, "failed to fund channel on balance decrease event");
-                                }
-                            }
-                            Err(e) => {
-                                warn!(%ch, %e, "event-driven funding skipped: could not fetch safe balance");
-                            }
+                        if let Err(e) = self.fund_if_still_below_threshold(ch.get_id()).await {
+                            warn!(%e, "failed to handle balance-decrease event");
                         }
                     }
                     ActionableEvent::Chain(ChainEvent::ChannelBalanceIncreased(ch, _))
@@ -1164,6 +1189,134 @@ mod tests {
             !afs.in_flight.contains(c1.get_id()),
             "channel should be cleared from in-flight after balance increase"
         );
+
+        Ok(())
+    }
+
+    /// A `ChannelBalanceDecreased` event carries a snapshot taken when it was queued. If a pause
+    /// (the chain not `Ready`) leaves it buffered behind a later refill, that snapshot is stale by
+    /// the time it is handled — the handler must re-read the channel's current balance rather than
+    /// trust the event's own, or it funds a channel that no longer needs it.
+    #[test_log::test(tokio::test)]
+    async fn test_balance_decrease_event_skips_funding_once_current_balance_is_above_threshold() -> anyhow::Result<()> {
+        let stake_limit = HoprBalance::from(7_u32);
+        let fund_amount = HoprBalance::from(5_u32);
+
+        // The channel's current on-chain balance is already above the threshold (as if an
+        // external refill landed after the decrease event that reported it below).
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(10_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0_u32)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([c1])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector = create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?;
+        register_test_safe(&chain_connector, *BOB).await?;
+        let chain_connector = Arc::new(chain_connector);
+        let events = chain_connector.subscribe()?;
+
+        let cfg = AutoFundingStrategyConfig {
+            min_stake_threshold: stake_limit,
+            funding_amount: fund_amount,
+        };
+
+        let afs = AutoFundingStrategyInner {
+            cfg,
+            interval: std::time::Duration::from_secs(60),
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            in_flight: Arc::new(DashSet::new()),
+        };
+
+        // Handling the (stale) decrease event re-reads the channel and finds it already funded.
+        afs.fund_if_still_below_threshold(c1.get_id()).await?;
+
+        assert!(
+            !afs.in_flight.contains(c1.get_id()),
+            "a channel already above the threshold must not be funded again"
+        );
+        let unexpected = events
+            .filter(|event| {
+                futures::future::ready(
+                    matches!(event, ChainEvent::ChannelBalanceIncreased(c, _) if c.get_id() == c1.get_id()),
+                )
+            })
+            .next()
+            .timeout(futures_time::time::Duration::from_millis(200))
+            .await;
+        assert!(unexpected.is_err(), "no funding transaction should have been submitted");
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_balance_decrease_event_funds_when_current_balance_is_still_below_threshold() -> anyhow::Result<()> {
+        let stake_limit = HoprBalance::from(7_u32);
+        let fund_amount = HoprBalance::from(5_u32);
+
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(3_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0_u32)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([c1])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector = create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?;
+        register_test_safe(&chain_connector, *BOB).await?;
+        let chain_connector = Arc::new(chain_connector);
+        let events = chain_connector.subscribe()?;
+
+        let cfg = AutoFundingStrategyConfig {
+            min_stake_threshold: stake_limit,
+            funding_amount: fund_amount,
+        };
+
+        let afs = AutoFundingStrategyInner {
+            cfg,
+            interval: std::time::Duration::from_secs(60),
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            in_flight: Arc::new(DashSet::new()),
+        };
+
+        afs.fund_if_still_below_threshold(c1.get_id()).await?;
+
+        assert!(
+            afs.in_flight.contains(c1.get_id()),
+            "a channel still below the threshold must be funded"
+        );
+        events
+            .filter(|event| {
+                futures::future::ready(
+                    matches!(event, ChainEvent::ChannelBalanceIncreased(c, amount) if c.get_id() == c1.get_id() && amount == &fund_amount),
+                )
+            })
+            .next()
+            .timeout(futures_time::time::Duration::from_secs(2))
+            .await?;
 
         Ok(())
     }
