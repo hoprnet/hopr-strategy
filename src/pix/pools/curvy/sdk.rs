@@ -101,6 +101,9 @@ const SHIELD_OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// The default of `CurvyDepositPoolConfig::direct_shield_settle_grace`: three minutes, the
 /// operator's allowance for Gnosis finality; see there for the trade-off.
 pub(super) const DEFAULT_SHIELD_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
+/// The default of `CurvyDepositPoolConfig::max_relay_fee_bps`: the fee note may cost at most half
+/// the allocation it is paid from.
+pub(super) const DEFAULT_MAX_RELAY_FEE_BPS: u32 = 5_000;
 const MAX_NOTE_SELECTION_STEPS: usize = 1 << 16;
 /// Never evict an uncertain proof to make room: its private outputs may still be needed.
 const MAX_RELAY_AGGREGATION_ATTEMPTS: usize = 8;
@@ -550,6 +553,9 @@ pub struct RsSdkCurvyAdapterConfig {
     /// How long a direct shield whose outcome is unknown is waited for before it is sent again.
     /// See `CurvyDepositPoolConfig::direct_shield_settle_grace`.
     pub direct_shield_settle_grace: std::time::Duration,
+    /// The most a relayer fee note may be worth, in basis points of the allocation it is paid
+    /// from. See `CurvyDepositPoolConfig::max_relay_fee_bps`.
+    pub max_relay_fee_bps: u32,
 }
 
 impl RsSdkCurvyAdapterConfig {
@@ -569,7 +575,27 @@ impl RsSdkCurvyAdapterConfig {
             note_source: CurvyNoteSource::Blokli,
             curvy_indexer_url: None,
             direct_shield_settle_grace: DEFAULT_SHIELD_SETTLE_GRACE,
+            max_relay_fee_bps: DEFAULT_MAX_RELAY_FEE_BPS,
         }
+    }
+
+    /// Sets the most a relayer fee note may be worth, in basis points of the allocation it is
+    /// paid from.
+    ///
+    /// The note is paid out of the same vault inputs as the allocation, so at a gas spike it can
+    /// otherwise cost more than the allocation is worth. A note above this share is refused before
+    /// the aggregation is built. Default: 5 000, at most half the allocation.
+    ///
+    /// ```
+    /// use hopr_strategy::pix::pools::curvy::RsSdkCurvyAdapterConfig;
+    ///
+    /// let operator_key = String::new();
+    /// let config = RsSdkCurvyAdapterConfig::new(operator_key, 4).with_max_relay_fee_bps(2_500);
+    /// assert_eq!(config.max_relay_fee_bps, 2_500);
+    /// ```
+    pub fn with_max_relay_fee_bps(mut self, max_bps: u32) -> Self {
+        self.max_relay_fee_bps = max_bps;
+        self
     }
 
     /// Sets how long a direct shield of unknown outcome is waited for before it is sent again.
@@ -612,6 +638,20 @@ impl RsSdkCurvyAdapterConfig {
         self.submission = submission;
         self.relayer_url = relayer_url;
         self
+    }
+
+    /// Refuses a relayer fee note worth more than `max_relay_fee_bps` of `allocation`, both in the
+    /// vault token.
+    fn check_relay_fee_cap(&self, fee: u128, allocation: u128) -> Result<(), RsSdkCurvyAdapterError> {
+        let cap = allocation.saturating_mul(u128::from(self.max_relay_fee_bps)) / 10_000;
+        if fee > cap {
+            return Err(RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                fee,
+                allocation,
+                max_bps: self.max_relay_fee_bps,
+            });
+        }
+        Ok(())
     }
 
     fn validate_signer(&self) -> Result<(), RsSdkCurvyAdapterError> {
@@ -671,6 +711,17 @@ pub enum RsSdkCurvyAdapterError {
     /// used instead, because then the *call* moved funds even though this item did not.
     #[error("the private pool has no committed note large enough to fund {required} wei")]
     NoFunding { required: u128 },
+    /// The relayer's fee note is worth more than the configured share of the allocation it is
+    /// paid from.
+    ///
+    /// Raised before this item's aggregation is built, so it proves that item moved no funds. It
+    /// is not a drained pool: the funding may cover both amounts, and only the cap refuses the
+    /// trade.
+    #[error(
+        "the Curvy relayer's fee note of {fee} base units exceeds {max_bps} bps of the {allocation}-unit allocation \
+         it is paid from; raise `max_relay_fee_bps` or allocate more"
+    )]
+    RelayFeeTooHigh { fee: u128, allocation: u128, max_bps: u32 },
     /// A failure raised after an aggregation in the same call was submitted, so it does not prove
     /// the call moved no funds.
     ///
@@ -2469,8 +2520,9 @@ where
     ) -> Result<Option<(Identity, u128)>, RsSdkCurvyAdapterError> {
         // Drawn several times and priced from the highest: the quote is one random draw from a
         // gas-price view that flips between two modes about seven times apart, so a single draw
-        // is the low one half the time. The headroom carries a low draw over the spread measured
-        // so far; the highest of several draws guards against a wider one. See
+        // is the low one half the time. The 250 wei floor and the tapered headroom cover the
+        // measured spread at low gas prices; the highest of several draws guards a base fee the
+        // gate reads above the one that priced the note. See
         // [`RelayClient::paymaster_quote`].
         let Some(info) = relay.paymaster_quote(chain_id).await.map_err(relay_error)? else {
             return Ok(None);
@@ -2619,6 +2671,17 @@ where
             RsSdkCurvyAdapterError::InvalidValue("configure the relayer to recover the pending aggregation".to_owned())
         })?;
         let relay_fee = Self::relay_fee_recipient(relay, endpoints.chain_id, self.token().await?).await?;
+        // The rebuild carries the same cap as a fresh allocation: a note worth more than its share
+        // of the stored allocations is refused. The attempts stay journalled, so a later call can
+        // resume them once the gas price or the configuration allows it.
+        if let Some((_, fee)) = relay_fee.as_ref() {
+            let allocation = allocations.iter().try_fold(0_u128, |total, (_, amount)| {
+                total
+                    .checked_add(*amount)
+                    .ok_or_else(|| RsSdkCurvyAdapterError::InvalidValue("allocation total overflows u128".to_owned()))
+            })?;
+            self.config.check_relay_fee_cap(*fee, allocation)?;
+        }
         let fee_recipient = self.fee_recipient().await?;
         let request = off_runtime_workers(client.build_pix_aggregation(
             &self.spender,
@@ -3536,6 +3599,13 @@ where
             // alone, and the build would then fail on it with an SDK error rather than
             // `NoFunding` — so an exhausted pool would not be recognised as one.
             let relayer_amount = relay_fee.as_ref().map_or(0, |(_, amount)| *amount);
+            // The note is paid from the same inputs as the allocation, so at a gas spike it can
+            // cost more than the allocation is worth: refuse that trade before anything is built.
+            if let Some((_, fee)) = relay_fee.as_ref() {
+                self.config
+                    .check_relay_fee_cap(*fee, total)
+                    .map_err(before_submission)?;
+            }
             let minimum = client
                 .pix_minimum_input(&Fr::from(token), total, relayer_amount)
                 .await
@@ -4382,12 +4452,13 @@ mod tests {
             let draws = draws.clone();
             move |path, _| {
                 if path.starts_with("/relay/paymaster") {
-                    // Low for every draw but the last, as the prod gateway alternates.
+                    // The base fee for every draw but the last, which serves it plus the tip. Both
+                    // are above the 250 wei floor, so the draw that prices the note matters.
                     let draw = draws.fetch_add(1, Ordering::SeqCst);
                     let price = if draw + 1 < relayer::FEE_QUOTE_SAMPLES {
-                        "16"
+                        "300"
                     } else {
-                        "118"
+                        "413"
                     };
                     return Some((200, relayer::http_tests::paymaster_body(price)));
                 }
@@ -4411,7 +4482,7 @@ mod tests {
             .await?
             .expect("the paymaster prices a note");
 
-        // The same arithmetic, on the quote the gate would read: 675 000 gas at 118 wei of a $1
+        // The same arithmetic, on the quote the gate would read: 675 000 gas at 413 wei of a $1
         // native, in a $0.01069834 wxHOPR, buffered and with the headroom on top.
         let network = relayer::RelayClient::network(relay, 100)
             .await
@@ -4425,19 +4496,19 @@ mod tests {
             },
             accepted_vault_token_ids: None,
             submit_aggregation_gas_units: "675000".into(),
-            gas_price_wei: "118".into(),
+            gas_price_wei: "413".into(),
             client_buffer_bps: 1_500,
             relayer_tolerance_bps: 500,
         };
         let low = relayer::PaymasterInfo {
-            gas_price_wei: "16".into(),
+            gas_price_wei: "300".into(),
             ..high.clone()
         };
         assert_eq!(amount, high.required_fee_in_token(&native, &token)?);
         assert!(amount > low.required_fee_in_token(&native, &token)?);
         // And the headroom covers the miss on its own: had every draw come back low, the note
-        // would still clear a gate that reads the chain's median tip.
-        assert!(low.required_fee_in_token(&native, &token)? >= high.gate_floor_in_token(118, &native, &token)?);
+        // would still clear a gate that reads the chain's median tip above that base fee.
+        assert!(low.required_fee_in_token(&native, &token)? >= high.gate_floor_in_token(413, &native, &token)?);
         assert_eq!(draws.load(Ordering::SeqCst), relayer::FEE_QUOTE_SAMPLES);
         Ok(())
     }
@@ -4488,7 +4559,7 @@ mod tests {
         .await;
         let state = RedbCurvyDepositState::in_memory()?;
         {
-            // Covers the 7-unit allocation many times over, and the relayer's note not at all.
+            // Covers the allocation many times over, and the relayer's note not at all.
             let store = RedbCurvySdkStore::new(&state)?;
             let mut persisted = store.load()?;
             persisted.funding = vec![StoredNote::from(&Adapter::owned_note(&fixture(1_000))?)];
@@ -4504,7 +4575,8 @@ mod tests {
             .required_fee_in_token(&native, &token)?;
         assert!(relay_fee > 1_000, "the funding note cannot cover the relayer's note");
 
-        let note = fixture(7);
+        // One whole wxHOPR: large enough that the note is under the default 5 000 bps cap.
+        let note = fixture(1_000_000_000_000_000_000);
         let deposits = [(
             note.deposit.id,
             note.deposit.address,
@@ -4513,10 +4585,161 @@ mod tests {
         )];
         let error = adapter.allocate_all(&deposits).await.unwrap_err();
         assert!(
-            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == 7 + relay_fee),
+            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == 1_000_000_000_000_000_000 + relay_fee),
             "{error}"
         );
         assert!(crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        Ok(())
+    }
+
+    /// A relayer whose paymaster quotes `gas_price_wei`, with wxHOPR as vault token 4 and no vault,
+    /// protocol or aggregator fees. Anything the adapter asks beyond those is an unexpected
+    /// request, so a test that reaches past the cap check fails on it rather than silently
+    /// proceeding.
+    async fn paymaster_only_server(gas_price_wei: &'static str) -> relayer::http_tests::Server {
+        relayer::http_tests::Server::new(move |path, body| {
+            Some(if path.starts_with("/relay/paymaster") {
+                (200, relayer::http_tests::paymaster_body(gas_price_wei))
+            } else if path == "/networks/100" {
+                (
+                    200,
+                    serde_json::json!({"data":{
+                        "slug":"gnosis","chainId":"100","currencies":[
+                            {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
+                            {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
+                             "vaultTokenId":"4","nativeCurrency":false}
+                        ]},"error":null}),
+                )
+            } else if path == "/protocol" {
+                (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if path == "/graphql" && body["query"].as_str().unwrap_or_default().contains("curvyVaultFees") {
+                // No protocol or gas fee, so the minimum is the allocation plus the relayer's note.
+                (
+                    200,
+                    serde_json::json!({ "data": {
+                        "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                        "curvyAggregatorFees": {
+                            "__typename": "CurvyAggregatorFees",
+                            "protocolFeePerThousand": "0",
+                            "commitmentFeeRoot": "0x01",
+                            "feeNotePublicKey": ["1", "2"],
+                        },
+                        "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": "0" },
+                    }}),
+                )
+            } else {
+                (
+                    500,
+                    serde_json::json!({"error": format!("unexpected request to {path}")}),
+                )
+            })
+        })
+        .await
+    }
+
+    /// The fee note the adapter's relayer prices at `gas_price_wei`, in vault token 4.
+    async fn relay_fee_at(adapter: &Adapter, gas_price_wei: &str) -> anyhow::Result<u128> {
+        let relay = adapter.relay.as_ref().expect("relayed submission");
+        let network = relayer::RelayClient::network(relay, 100)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let (native, token) = relayer::fee_note_valuations(&network, 4)?;
+        Ok(
+            serde_json::from_value::<relayer::PaymasterInfo>(relayer::http_tests::paymaster_body(gas_price_wei))?
+                .required_fee_in_token(&native, &token)?,
+        )
+    }
+
+    /// The fee note is paid out of the client's float, so a note worth more than
+    /// `max_relay_fee_bps` of the allocation is refused before the aggregation is built. At 500
+    /// gwei the note is worth far more than a 7-unit allocation, and the refusal proves the call
+    /// moved no funds and did not drain the pool.
+    #[tokio::test]
+    async fn a_relay_fee_above_the_allocation_cap_is_refused_before_submission() -> anyhow::Result<()> {
+        let server = paymaster_only_server("500000000000").await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let relay_fee = relay_fee_at(&adapter, "500000000000").await?;
+        assert!(relay_fee > 7 * 5_000 / 10_000, "the note dwarfs the allocation");
+
+        let note = fixture(7);
+        let deposits = [(
+            note.deposit.id,
+            note.deposit.address,
+            scan_key("07", "0b")?,
+            note.deposit.amount,
+        )];
+        let error = adapter.allocate_all(&deposits).await.unwrap_err();
+        let RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding } = &error else {
+            panic!("the cap is refused before submission, got {error}");
+        };
+        assert!(!*out_of_funding, "a cap is not a drained pool");
+        let refused = source
+            .downcast_ref::<RsSdkCurvyAdapterError>()
+            .expect("the cap error is kept as the source");
+        assert!(
+            matches!(
+                refused,
+                RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                    fee,
+                    allocation: 7,
+                    max_bps: 5_000,
+                } if *fee == relay_fee
+            ),
+            "{refused}"
+        );
+        // The refusal precedes the build and the submission: nothing was journalled.
+        assert!(adapter.state.lock().relay_aggregations.is_empty());
+        let pool_error = crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into());
+        assert!(pool_error.moved_no_funds(), "the cap is a fund-free refusal");
+        assert!(!pool_error.is_out_of_funding(), "the cap is not an exhausted pool");
+        Ok(())
+    }
+
+    /// The cap is a refusal above it, not at it: a note worth exactly the allocation passes when
+    /// `max_relay_fee_bps` is 10 000, and the allocation then fails for lack of funding instead.
+    /// One basis point lower, the same note is over the cap.
+    #[tokio::test]
+    async fn a_relay_fee_exactly_at_the_allocation_cap_passes() -> anyhow::Result<()> {
+        let server = paymaster_only_server("10000000000").await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        let relay_fee = relay_fee_at(&adapter, "10000000000").await?;
+        let allocation = u64::try_from(relay_fee).expect("the note fits a test allocation");
+        let note = fixture(allocation);
+        let deposits = [(
+            note.deposit.id,
+            note.deposit.address,
+            scan_key("07", "0b")?,
+            note.deposit.amount,
+        )];
+
+        let mut at_cap = test_adapter(&state, server.url.clone())?;
+        at_cap.config.max_relay_fee_bps = 10_000;
+        let error = at_cap.allocate_all(&deposits).await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::NoFunding { required } if required == 2 * relay_fee),
+            "a note exactly at the cap passes it and fails for funding instead: {error}"
+        );
+
+        let mut below_cap = test_adapter(&state, server.url.clone())?;
+        below_cap.config.max_relay_fee_bps = 9_999;
+        let error = below_cap.allocate_all(&deposits).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding: false }
+                    if matches!(
+                        source.downcast_ref::<RsSdkCurvyAdapterError>(),
+                        Some(RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                            fee,
+                            allocation,
+                            max_bps: 9_999,
+                        }) if *fee == relay_fee && *allocation == relay_fee
+                    )
+            ),
+            "{error}"
+        );
         Ok(())
     }
 
@@ -6569,6 +6792,64 @@ mod tests {
             Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Transport(_)))
         ));
         assert_eq!(serde_json::to_value(adapter.store.load()?)?, before);
+        Ok(())
+    }
+
+    /// The rebuild of a pending aggregation enforces the same cap as a fresh allocation. The
+    /// re-quoted note is above its share of the stored allocations, so the rebuild is refused and
+    /// the attempt stays journalled: a later call, at a lower gas price, can still resume it.
+    #[tokio::test]
+    async fn a_relay_fee_above_the_allocation_cap_refuses_the_rebuild_and_keeps_the_attempt() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some(if path == "/graphql" {
+                note_status_response(false)
+            } else if path.starts_with("/relay/paymaster") {
+                (200, relayer::http_tests::paymaster_body("500000000000"))
+            } else if path == "/networks/100" {
+                (
+                    200,
+                    serde_json::json!({"data":{
+                        "slug":"gnosis","chainId":"100","currencies":[
+                            {"symbol":"XDAI","price":"1","decimals":18,"vaultTokenId":"1","nativeCurrency":true},
+                            {"symbol":"WXHOPR","price":"0.010698345713752304","decimals":18,
+                             "vaultTokenId":"4","nativeCurrency":false}
+                        ]},"error":null}),
+                )
+            } else {
+                (
+                    500,
+                    serde_json::json!({"error": format!("unexpected request to {path}")}),
+                )
+            })
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        prepare_recovery_fixture(&adapter)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[0].attempted = true;
+            current.relay_aggregations[0].rebuild = true;
+            adapter.store.save(&current)?;
+        }
+        let before = serde_json::to_value(adapter.store.load()?)?;
+        let error = adapter.reconcile_relay_aggregation().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                    allocation: 7,
+                    max_bps: 5_000,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            serde_json::to_value(adapter.store.load()?)?,
+            before,
+            "the refused attempt is retained"
+        );
         Ok(())
     }
 

@@ -26,7 +26,9 @@
 //! ### Fees
 //!
 //! An aggregation must carry an output note addressed to the relayer's operator, worth at least
-//! its live gas quote — [`RelayClient::paymaster_quote`] is what prices it. A withdrawal carries none:
+//! its live gas quote — [`RelayClient::paymaster_quote`] is what prices it. The note is priced
+//! from a gas-price floor and a tapered headroom, so a low-gas quote still clears the gate without
+//! overpaying a spike; see [`PaymasterInfo::required_fee_in_token`]. A withdrawal carries none:
 //! the vault reimburses the submitter on chain, so the relayer does not gate withdrawals on a
 //! quote at all.
 
@@ -141,14 +143,24 @@ impl PaymasterInfo {
     /// # Ok::<(), hopr_strategy::errors::StrategyError>(())
     /// ```
     pub fn required_fee(&self) -> Result<u128, StrategyError> {
+        self.buffered_fee(self.quoted_gas_price_wei()?)
+    }
+
+    /// The gas price the operator quoted, in wei.
+    fn quoted_gas_price_wei(&self) -> Result<u128, StrategyError> {
+        self.gas_price_wei
+            .parse()
+            .map_err(|error| StrategyError::other(anyhow::anyhow!("relayer quoted an unparseable gas price: {error}")))
+    }
+
+    /// [`Self::required_fee`] at `gas_price_wei`: the gas units times that price, plus the
+    /// operator's client buffer.
+    fn buffered_fee(&self, gas_price_wei: u128) -> Result<u128, StrategyError> {
         let units: u128 = self.submit_aggregation_gas_units.parse().map_err(|error| {
             StrategyError::other(anyhow::anyhow!("relayer quoted an unparseable gas unit count: {error}"))
         })?;
-        let price: u128 = self.gas_price_wei.parse().map_err(|error| {
-            StrategyError::other(anyhow::anyhow!("relayer quoted an unparseable gas price: {error}"))
-        })?;
         let base = units
-            .checked_mul(price)
+            .checked_mul(gas_price_wei)
             .ok_or_else(|| StrategyError::other(anyhow::anyhow!("the relayer's gas quote overflows")))?;
         let buffered = base
             .checked_mul(10_000u128.saturating_add(self.client_buffer_bps as u128))
@@ -157,51 +169,24 @@ impl PaymasterInfo {
         Ok(buffered)
     }
 
-    /// The fee note's value in the vault token it is paid in: [`Self::required_fee`], which is
-    /// native gas, converted at the two USD prices the way the relayer's `gasCostInToken` does
+    /// The fee note's value in the vault token it is paid in: [`Self::required_fee`] at the gas
+    /// price it prices from — the quote, or [`FEE_NOTE_MIN_GAS_PRICE_WEI`] if the quote is lower —
+    /// converted at the two USD prices the way the relayer's `gasCostInToken` does
     /// (`ceil(native_wei * native_usd * 10^token_decimals / (10^native_decimals * token_usd))`),
-    /// so the note clears the gate's threshold by the client buffer rather than by luck.
+    /// plus [`fee_note_headroom_bps`] of headroom.
     ///
-    /// Carries [`FEE_NOTE_HEADROOM_BPS`] on top of the operator's own buffer. The gate re-reads
-    /// the gas price and the prices when the proof arrives, tolerating only 5% of drift. That
-    /// would be harmless if the quote were one number that drifted; on Gnosis it is not. The
-    /// paymaster's `gasPriceWei` alternates between two modes roughly seven times apart — base
-    /// fee alone (~15–25 wei) and base fee plus the chain's median tip (~113–125 wei) — and
-    /// flips between them on consecutive requests, so the gate draws its own value from the
-    /// same distribution the quote came from. A note sized to the quote plus a few percent is
-    /// therefore rejected whenever the client drew the low mode and the gate the high one, which
-    /// is about one first submission in four. The headroom covers the widest spread measured
-    /// with a margin of about 1.3x — enough, but not several times over (see
-    /// [`FEE_NOTE_HEADROOM_BPS`]); the note is worth a fraction of a cent, and its excess is the
-    /// operator's, so erring far high is the cheap side of a re-proof.
-    pub fn required_fee_in_token(
-        &self,
-        native: &TokenValuation,
-        token: &TokenValuation,
-    ) -> Result<u128, StrategyError> {
-        let native_wei = self.required_fee()?;
-        let converted = convert_token_amount(native_wei, native, token)?;
-        converted
-            .checked_mul(10_000u128 + FEE_NOTE_HEADROOM_BPS as u128)
-            .map(|scaled| scaled.div_ceil(10_000))
-            .ok_or_else(|| StrategyError::other(anyhow::anyhow!("the fee note headroom overflows")))
-    }
-
-    /// The lowest fee note the gate accepts if the proof arrives at `live_gas_price_wei`.
+    /// The floor covers the low gas-price mode. The gate re-reads the gas price when the proof
+    /// arrives, tolerating only 5% of drift, and the paymaster's `gasPriceWei` alternates between
+    /// base fee alone (~15–25 wei) and base fee plus the chain's median tip (~113–131 wei). A note
+    /// priced from the low mode alone would be refused whenever the gate drew the high one. The
+    /// tip is a small absolute number of wei, though, so a floor prices the whole low-gas range
+    /// once: at 250 wei with the operator's 15% buffer the note is 250 × 1.15 × 1.5 ≈ 431 wei of
+    /// gas, which clears a gate reading up to about 410 wei after its 5% tolerance.
     ///
-    /// The gate re-reads the gas price when the proof arrives and applies its own
-    /// `relayer_tolerance_bps` downward. A note below this floor is refused outright, so this is
-    /// what [`Self::required_fee_in_token`] has to clear — including the gas-price mode the
-    /// quote did not land on.
-    ///
-    /// A model, not an oracle: the conversion rounds up here while the gate's own rounding is
-    /// unknown, so this can over-estimate the threshold by less than one token unit. Against a
-    /// note carrying nine times the quote that is irrelevant, but a caller should not treat a
-    /// one-unit shortfall as a real rejection.
-    ///
-    /// It is also what the note has to clear, not what sizes it: production prices the note from
-    /// [`FEE_NOTE_HEADROOM_BPS`] alone and never compares the two, which is why the constant has
-    /// to be justified against the measured spread rather than against this function.
+    /// Above the floor the headroom tapers with the gas price (see [`fee_note_headroom_bps`]):
+    /// the same tip is a shrinking share of a rising base fee. At 100 gwei and above the note is
+    /// 1.15 × 1.3 = 1.495x the base gas cost; the fixed 800% headroom this replaced priced every
+    /// gas price at 10.35x, so a spike overpaid about tenfold.
     ///
     /// ```
     /// # use hopr_strategy::pix::pools::curvy::relayer::{CurvyPublicKeys, PaymasterInfo, TokenValuation, parse_usd_price};
@@ -227,10 +212,66 @@ impl PaymasterInfo {
     ///     decimals: 18,
     /// };
     /// let note = quote.required_fee_in_token(&xdai, &wxhopr)?;
-    /// // The note still clears a gate that reads the high mode when the proof arrives...
-    /// assert!(note >= quote.gate_floor_in_token(125, &xdai, &wxhopr)?);
-    /// // ...but its cover is finite: 1.15 × 9 / 0.95 is under eleven times the quote.
-    /// assert!(note < quote.gate_floor_in_token(11 * 15, &xdai, &wxhopr)?);
+    /// // The note clears a gate that reads the high mode when the proof arrives...
+    /// assert!(note >= quote.gate_floor_in_token(131, &xdai, &wxhopr)?);
+    /// // ...and it is priced as if the quote were the 250 wei floor, not from the draw itself.
+    /// let at_floor = PaymasterInfo {
+    ///     gas_price_wei: "250".into(),
+    ///     ..quote.clone()
+    /// };
+    /// assert_eq!(note, at_floor.required_fee_in_token(&xdai, &wxhopr)?);
+    /// # Ok::<(), hopr_strategy::errors::StrategyError>(())
+    /// ```
+    pub fn required_fee_in_token(
+        &self,
+        native: &TokenValuation,
+        token: &TokenValuation,
+    ) -> Result<u128, StrategyError> {
+        let gas_price_wei = self.quoted_gas_price_wei()?.max(FEE_NOTE_MIN_GAS_PRICE_WEI);
+        let native_wei = self.buffered_fee(gas_price_wei)?;
+        let converted = convert_token_amount(native_wei, native, token)?;
+        converted
+            .checked_mul(10_000u128 + u128::from(fee_note_headroom_bps(gas_price_wei)))
+            .map(|scaled| scaled.div_ceil(10_000))
+            .ok_or_else(|| StrategyError::other(anyhow::anyhow!("the fee note headroom overflows")))
+    }
+
+    /// The lowest fee note the gate accepts if the proof arrives at `live_gas_price_wei`.
+    ///
+    /// The gate re-reads the gas price when the proof arrives and applies its own
+    /// `relayer_tolerance_bps` downward. A note below this floor is refused outright, so this is
+    /// what [`Self::required_fee_in_token`] has to clear — including the gas-price mode the
+    /// quote did not land on.
+    ///
+    /// A model, not an oracle: the conversion rounds up here while the gate's own rounding is
+    /// unknown, so this can over-estimate the threshold by less than one token unit. The note is
+    /// priced from [`FEE_NOTE_MIN_GAS_PRICE_WEI`] and [`fee_note_headroom_bps`], which clear this
+    /// with margin at every measured gas price, so a caller should not treat a one-unit shortfall
+    /// as a real rejection.
+    ///
+    /// ```
+    /// # use hopr_strategy::pix::pools::curvy::relayer::{CurvyPublicKeys, PaymasterInfo, TokenValuation, parse_usd_price};
+    /// // A quote that drew the low gas-price mode on Gnosis.
+    /// let quote = PaymasterInfo {
+    ///     operator: CurvyPublicKeys {
+    ///         spend_public_key: "1.2".into(),
+    ///         view_public_key: "3.4".into(),
+    ///         bjj_public_key: "5.6".into(),
+    ///     },
+    ///     accepted_vault_token_ids: None,
+    ///     submit_aggregation_gas_units: "675000".into(),
+    ///     gas_price_wei: "15".into(),
+    ///     client_buffer_bps: 1_500,
+    ///     relayer_tolerance_bps: 500,
+    /// };
+    /// let xdai = TokenValuation {
+    ///     usd: parse_usd_price("1")?,
+    ///     decimals: 18,
+    /// };
+    /// // A gate that reads 131 wei accepts 95% of 675 000 gas at that price.
+    /// assert_eq!(quote.gate_floor_in_token(131, &xdai, &xdai)?, 84_003_750);
+    /// // The note, priced from the 250 wei floor, clears it.
+    /// assert!(quote.required_fee_in_token(&xdai, &xdai)? >= quote.gate_floor_in_token(131, &xdai, &xdai)?);
     /// # Ok::<(), hopr_strategy::errors::StrategyError>(())
     /// ```
     pub fn gate_floor_in_token(
@@ -306,35 +347,67 @@ impl NetworkEnvelope {
     }
 }
 
-/// Headroom a relayer fee note carries over the converted quote, in basis points.
+/// The lowest gas price a fee note is priced from, in wei.
 ///
-/// The quote is drawn from the paymaster's gas-price view, which on Gnosis alternates between
-/// two modes about seven times apart on consecutive requests (see
-/// [`PaymasterInfo::required_fee_in_token`]); the gate then draws its own value from the same
-/// distribution. The gate accepts a note down to `1 - tolerance` of its live gas cost, so a note
-/// worth `m` times the quoted gas cost covers a live price up to `m / (1 - tolerance)` times the
-/// quote. The widest spread measured is 8.33x (125 against 15 wei), which needs `m` of at least
-/// `8.33 × 0.95 = 7.92`; the blocks of the four rejected submissions ranged 3.75x to 6.50x.
-/// Doubling gave `m = 1.15 × 2 = 2.3` and covered only 2.42x, which is why roughly one first
-/// submission in four was refused. 800% over the client buffer gives `m = 1.15 × 9 = 10.35`,
-/// covering 10.89x after the gate's 5% allowance — a margin of about 1.3x over the worst case
-/// (`10.89 / 8.33`), not a generous one.
-pub const FEE_NOTE_HEADROOM_BPS: u64 = 80_000;
+/// The paymaster's quote on Gnosis alternates between base fee alone (~15–25 wei) and base fee
+/// plus the chain's median tip (~113–131 wei), and the gate re-reads it when the proof arrives.
+/// The tip is a small absolute number of wei, so one floor prices the whole low-gas range: at
+/// 250 wei with a 15% client buffer the note is 250 × 1.15 × 1.5 ≈ 431 wei of gas, which clears a
+/// gate reading up to about 410 wei after its 5% tolerance — about 3x the measured high mode, for
+/// a negligible amount of xDAI. Above the floor, [`fee_note_headroom_bps`] carries the spread.
+pub const FEE_NOTE_MIN_GAS_PRICE_WEI: u128 = 250;
+
+/// Headroom a fee note carries over the converted quote at or below [`FEE_NOTE_TAPER_START_WEI`],
+/// in basis points: 50%.
+pub const FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS: u64 = 5_000;
+
+/// Headroom a fee note carries over the converted quote at or above [`FEE_NOTE_TAPER_END_WEI`], in
+/// basis points: 30%.
+pub const FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS: u64 = 3_000;
+
+/// The gas price at and below which a fee note carries
+/// [`FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS`]: 1 gwei.
+pub const FEE_NOTE_TAPER_START_WEI: u128 = 1_000_000_000;
+
+/// The gas price at and above which a fee note carries
+/// [`FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS`]: 100 gwei.
+pub const FEE_NOTE_TAPER_END_WEI: u128 = 100_000_000_000;
+
+/// Headroom a fee note carries over the converted quote at `gas_price_wei`, in basis points.
+///
+/// [`FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS`] at or below 1 gwei, [`FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS`]
+/// at or above 100 gwei, and linear in the gas price between the two. The paymaster's two modes
+/// differ by an absolute tip of about 113 wei, which is most of a low gas price and a rounding
+/// error at 100 gwei: a fixed 800% headroom made every gas price 10.35x the base gas cost, while
+/// 30% over the client buffer leaves the note at 1.15 × 1.3 = 1.495x at a spike. Below
+/// [`FEE_NOTE_MIN_GAS_PRICE_WEI`] the floor has already covered the tip, so 50% is generous
+/// there and costs a fraction of a cent.
+pub fn fee_note_headroom_bps(gas_price_wei: u128) -> u64 {
+    if gas_price_wei <= FEE_NOTE_TAPER_START_WEI {
+        return FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS;
+    }
+    if gas_price_wei >= FEE_NOTE_TAPER_END_WEI {
+        return FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS;
+    }
+    let taper = u128::from(FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS - FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS);
+    let elapsed = gas_price_wei - FEE_NOTE_TAPER_START_WEI;
+    let span = FEE_NOTE_TAPER_END_WEI - FEE_NOTE_TAPER_START_WEI;
+    FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS - (taper * elapsed / span) as u64
+}
 
 /// How many paymaster quotes to draw, keeping the highest, when pricing a fee note.
 ///
-/// The quote is not a signed price, and [`FEE_NOTE_HEADROOM_BPS`] only covers the spread measured
-/// so far: a note priced from the low mode clears the high mode's floor with a margin of about
-/// 1.3x, and a wider spread would refuse it again. Keeping the highest of several draws makes
-/// pricing from the low mode unlikely in the first place: the high mode comes up about half the
-/// time, so four *independent* draws miss it with probability `2^-4`. Independence is not
-/// something the client controls — a gateway that answers identical requests from one cached or
-/// coalesced upstream read hands every draw the same mode — so the draws ask caches not to
-/// answer them and start [`FEE_QUOTE_DRAW_SPACING`] apart rather than at the same instant. They
-/// still overlap, so the call costs one round trip plus the spacing. Once one has quoted, the
-/// rest are waited on for at most [`FEE_QUOTE_STRAGGLER_GRACE`], so a draw that hangs costs that
-/// grace rather than a request timeout; only a gateway that answers no draw at all costs a
-/// request timeout, and then one rather than one per draw.
+/// The quote is not a signed price. [`FEE_NOTE_MIN_GAS_PRICE_WEI`] and [`fee_note_headroom_bps`]
+/// cover the spread measured so far, but a draw whose base fee the gate later reads above still
+/// prices a note the gate can refuse. Keeping the highest of several draws makes that unlikely in
+/// the first place: the high mode comes up about half the time, so four *independent* draws miss
+/// it with probability `2^-4`. Independence is not something the client controls — a gateway that
+/// answers identical requests from one cached or coalesced upstream read hands every draw the same
+/// mode — so the draws ask caches not to answer them and start [`FEE_QUOTE_DRAW_SPACING`] apart
+/// rather than at the same instant. They still overlap, so the call costs one round trip plus the
+/// spacing. Once one has quoted, the rest are waited on for at most [`FEE_QUOTE_STRAGGLER_GRACE`],
+/// so a draw that hangs costs that grace rather than a request timeout; only a gateway that
+/// answers no draw at all costs a request timeout, and then one rather than one per draw.
 pub const FEE_QUOTE_SAMPLES: usize = 4;
 
 /// How long after the previous paymaster draw the next one starts.
@@ -353,9 +426,9 @@ pub const FEE_QUOTE_DRAW_SPACING: Duration = Duration::from_millis(200);
 /// request timeout (30 s in the Curvy pool, against a default deposit budget of a minute) with
 /// good quotes already in hand. The draws still out at the cutoff are dropped, counted in the
 /// warning, and the note is priced from those that answered. That only raises the chance of
-/// missing the high gas-price mode, and [`FEE_NOTE_HEADROOM_BPS`] covers the measured spread even
-/// from a low draw. Every draw gets at least this long after it was sent, well over a healthy
-/// round trip.
+/// missing the higher gas-price mode, which [`FEE_NOTE_MIN_GAS_PRICE_WEI`] and
+/// [`fee_note_headroom_bps`] cover at the measured prices. Every draw gets at least this long
+/// after it was sent, well over a healthy round trip.
 pub const FEE_QUOTE_STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 
 /// Decimal places the relayer scales USD prices to before integer arithmetic (`PRICE_DECIMALS`).
@@ -693,13 +766,12 @@ impl RelayClient {
     ///
     /// The endpoint is not a signed quote — the gate re-prices when the proof arrives — and on
     /// Gnosis its gas price alternates between two modes about seven times apart on consecutive
-    /// requests. One draw therefore lands low about half the time. Under the old doubled
-    /// headroom, the note built from it was under the gate's floor whenever the gate then drew
-    /// high, and the first submission was refused with `operator note does not cover the gas
-    /// cost`. [`FEE_NOTE_HEADROOM_BPS`] now carries a low draw over the measured spread, with a
-    /// margin of about 1.3x; keeping the highest of several draws is what protects a spread
-    /// wider than that, by making a low-mode price a `2^-FEE_QUOTE_SAMPLES` event rather than a
-    /// coin flip, as far as the draws are independent (see [`FEE_QUOTE_SAMPLES`]).
+    /// requests. One draw therefore lands low about half the time. [`FEE_NOTE_MIN_GAS_PRICE_WEI`]
+    /// prices the low-gas range from one floor and [`fee_note_headroom_bps`] tapers the headroom
+    /// above it, which covers the measured spread; keeping the highest of several draws guards a
+    /// base fee the gate reads above the one that priced the note, by making a low-mode price a
+    /// `2^-FEE_QUOTE_SAMPLES` event rather than a coin flip, as far as the draws are independent
+    /// (see [`FEE_QUOTE_SAMPLES`]).
     ///
     /// A draw that fails does not fail the call: any draw that returns a quote prices the note,
     /// and a warning counts the draws that did not, or were cut short. A deployment without a
@@ -1207,38 +1279,41 @@ mod tests {
             usd: parse_usd_price("0.5")?,
             decimals: 6,
         };
-        // ... and the note carries FEE_NOTE_HEADROOM_BPS on top: 1350 * 9.
+        // ... and the note carries the 50% low-gas headroom on top: 1350 * 1.5.
         assert_eq!(
             paymaster("675000", "1000000000", 0).required_fee_in_token(&native, &cheap)?,
-            12_150
+            2_025
         );
-        // Rounded up: one unit short would be refused by the gate.
+        // Rounded up: one unit short would be refused by the gate. The 1 wei quote is priced at
+        // the 250 wei floor, which still converts to a fraction of one unit.
         let odd = TokenValuation {
             usd: parse_usd_price("0.3")?,
             decimals: 6,
         };
-        assert_eq!(paymaster("1", "1", 0).required_fee_in_token(&native, &odd)?, 9);
-        // Staging's Gnosis numbers: the wxHOPR note is about 84x the native gas cost, times the
-        // headroom.
+        assert_eq!(paymaster("1", "1", 0).required_fee_in_token(&native, &odd)?, 2);
+        // Staging's Gnosis numbers: wxHOPR is worth about 1/84 of xDAI, so the converted quote
+        // is about 84x the native gas cost, and the note adds the 50% low-gas headroom.
         let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
         let (native, wxhopr) = fee_note_valuations(&network, 2)?;
         let staging_quote = 56637019634166807_u128;
         assert_eq!(
             paymaster("675000", "1000000000", 0).required_fee_in_token(&native, &wxhopr)?,
-            9 * staging_quote
+            84_955_529_451_250_211,
+            "ceil({staging_quote} * 1.5)"
         );
         Ok(())
     }
 
-    /// The note covers the gas-price mode the quote missed, which is what the old doubling was
-    /// short of on Gnosis: `1.15 × (1 + headroom)` against a mode ratio of up to 8.33x (125
-    /// against 15 wei).
+    /// The floor prices every low-gas quote from one number, so a quote that drew the low mode
+    /// clears a gate that reads the high mode: `250 × 1.15 × 1.5 ≈ 431 wei` against the measured
+    /// high mode of up to 131 wei, with the gate's 5% tolerance leaving about 410 wei of cover.
     #[test]
     fn the_fee_note_covers_the_other_gas_price_mode() -> anyhow::Result<()> {
         let network = serde_json::from_str::<NetworkEnvelope>(STAGING_NETWORK)?.into_network(100)?;
         let (native, wxhopr) = fee_note_valuations(&network, 2)?;
-        // The lowest quote the prod paymaster was observed to serve, and the highest the chain
+        // The lowest quotes the prod paymaster was observed to serve, and the highest the chain
         // was paying at the same moment.
+        let mut notes = Vec::new();
         for (quote, live) in [(15_u128, 125_u128), (16, 118), (19, 114), (21, 120), (32, 131)] {
             let info = paymaster("675000", &quote.to_string(), 1_500);
             let note = info.required_fee_in_token(&native, &wxhopr)?;
@@ -1247,18 +1322,86 @@ mod tests {
                 note >= floor,
                 "a quote of {quote} wei cannot pay a gate that reads {live} wei: note {note} < floor {floor}"
             );
+            notes.push(note);
         }
-        // And the coverage is a property of the constants, not of the token: the note is
-        // 1.15 * (1 + headroom) the quoted gas cost. Held in hundredths so the truncation does
-        // not hide the 10.35x behind a 10.
-        let cover_hundredths = 11_500_u128 * (10_000 + FEE_NOTE_HEADROOM_BPS as u128) / 10_000 / 100;
+        // Every one of those quotes is below the floor, so they all price the same note.
+        let at_floor = paymaster("675000", &FEE_NOTE_MIN_GAS_PRICE_WEI.to_string(), 1_500)
+            .required_fee_in_token(&native, &wxhopr)?;
+        let expected = vec![at_floor; notes.len()];
+        assert_eq!(notes, expected, "priced from the floor, not the draw");
+        Ok(())
+    }
+
+    /// The headroom tapers with the gas price instead of covering a fixed multiple: the
+    /// paymaster's two modes differ by an absolute tip of about 113 wei, which the floor covers
+    /// at low gas and which is a rounding error at 100 gwei.
+    #[test]
+    fn the_fee_note_headroom_tapers_with_the_gas_price() -> anyhow::Result<()> {
+        // 5 000 bps at or below 1 gwei, 3 000 bps at or above 100 gwei, and linear in wei
+        // between: `5 000 - 2 000 × (price - 1 gwei) / 99 gwei`, floored.
+        assert_eq!(fee_note_headroom_bps(0), 5_000);
+        assert_eq!(fee_note_headroom_bps(FEE_NOTE_TAPER_START_WEI), 5_000);
+        // 50 gwei: 2 000 × 49 / 99 = 989.9, floored to 989 off 5 000.
+        assert_eq!(fee_note_headroom_bps(50_000_000_000), 4_011);
+        assert_eq!(fee_note_headroom_bps(FEE_NOTE_TAPER_END_WEI), 3_000);
+        assert_eq!(fee_note_headroom_bps(u128::MAX), 3_000);
+
+        // 675 000 gas with a 15% client buffer, priced in a $1 native and a $1 token, so the
+        // conversion is one-for-one: `675 000 × price × 1.15 × (1 + headroom)`, rounded up.
+        let native = TokenValuation {
+            usd: parse_usd_price("1")?,
+            decimals: 18,
+        };
+        let token = TokenValuation {
+            usd: parse_usd_price("1")?,
+            decimals: 18,
+        };
+        let note = |price: u128| paymaster("675000", &price.to_string(), 1_500).required_fee_in_token(&native, &token);
+        // 675 000e9 × 1.15 × 1.5 = 1.164375e15.
+        assert_eq!(note(1_000_000_000)?, 1_164_375_000_000_000);
+        // 10 gwei at 4 819 bps: 7.7625e15 × 1.4819 = 1.150324875e16.
+        assert_eq!(note(10_000_000_000)?, 11_503_248_750_000_000);
+        // 50 gwei at 4 011 bps: 3.88125e16 × 1.4011 = 5.438019375e16.
+        assert_eq!(note(50_000_000_000)?, 54_380_193_750_000_000);
+        // 100 gwei at 3 000 bps: 7.7625e16 × 1.3 = 1.009125e17.
+        assert_eq!(note(100_000_000_000)?, 100_912_500_000_000_000);
+        // 500 gwei: 3.88125e17 × 1.3 = 5.045625e17.
+        assert_eq!(note(500_000_000_000)?, 504_562_500_000_000_000);
+
+        // A quote below the floor is priced as the floor, not from the draw.
+        assert_eq!(note(0)?, note(FEE_NOTE_MIN_GAS_PRICE_WEI)?);
+        assert_eq!(note(15)?, note(FEE_NOTE_MIN_GAS_PRICE_WEI)?);
+        assert_eq!(note(249)?, note(FEE_NOTE_MIN_GAS_PRICE_WEI)?);
+
+        // Above the floor the note is at most 1.15 × 1.5 = 1.725x the base gas cost, and exactly
+        // 1.15 × 1.3 = 1.495x at 100 gwei and above. Cross-multiplied, no division.
+        for price in [
+            1_000_000_000_u128,
+            10_000_000_000,
+            50_000_000_000,
+            100_000_000_000,
+            500_000_000_000,
+        ] {
+            let base = 675_000 * price;
+            assert!(
+                note(price)? * 10_000 <= base * 17_250,
+                "the note exceeds 1.725x the base gas cost at {price} wei"
+            );
+        }
+        for price in [100_000_000_000_u128, 500_000_000_000] {
+            assert_eq!(
+                note(price)? * 10_000,
+                675_000 * price * 14_950,
+                "the note is 1.495x the base gas cost at {price} wei"
+            );
+        }
+        // The fixed 800% headroom this replaced priced 500 gwei at 1.15 × 9 = 10.35x; the taper
+        // prices it at 1.495x.
+        let base = 675_000 * 500_000_000_000_u128;
         assert!(
-            cover_hundredths >= 1_000,
-            "covers {}.{:02}x the quoted gas cost",
-            cover_hundredths / 100,
-            cover_hundredths % 100
+            note(500_000_000_000)? * 10_000 < base * 103_500,
+            "the old 10.35x is gone"
         );
-        assert_eq!(cover_hundredths, 1_035, "1.15 x 9");
         Ok(())
     }
 
@@ -1280,34 +1423,47 @@ mod tests {
         assert_eq!(info.gate_floor_in_token(0, &native, &token)?, 0);
         assert_eq!(
             paymaster("1000", "1", 0).required_fee_in_token(&native, &token)?,
-            9_000,
-            "the note is the quote times the headroom, with no client buffer"
+            375_000,
+            "the 1 wei quote is priced at the 250 wei floor, times the 50% headroom, with no client buffer"
         );
         Ok(())
     }
 
+    /// The floor and the taper cover the measured gas-price spread, which the fixed headroom
+    /// this replaced covered only by overpaying about tenfold at every price.
     #[test]
-    fn the_covered_ratio_is_above_the_measured_gas_price_spread() -> anyhow::Result<()> {
-        // Measured on the prod paymaster 2026-11-12: modes at 15-26 and 113-125 wei, a ratio of
-        // 125/15 = 8.33. The gate accepts a note down to 95% of its live cost, so a note priced
-        // at 15 wei must be worth at least 125 * 0.95 / 15 = 7.92x the quoted gas cost.
-        let (quoted_wei, live_wei, tolerance_bps) = (15_u128, 125_u128, 500_u128);
-        // In basis points of the quoted gas cost.
-        let note_over_quote = |buffer_bps: u64, headroom_bps: u64| {
-            (10_000 + buffer_bps) as u128 * (10_000 + headroom_bps) as u128 / 10_000
+    fn the_floor_and_the_taper_cover_the_measured_gas_price_spread() -> anyhow::Result<()> {
+        // Measured on the prod paymaster 2026-11-12: modes at 15–26 and 113–131 wei.
+        //
+        // With the operator's 15% client buffer, the note is `price × 1.15 × (1 + headroom)`, and
+        // the gate accepts it down to 95% of its live gas cost. Cross-multiplied, with the live
+        // cost on the right so no division is needed.
+        let covers = |price: u128, live: u128, headroom_bps: u64| {
+            price * 11_500 * (10_000 + u128::from(headroom_bps)) * 9_500 >= live * 10_000 * 10_000 * 10_000
         };
-        // `note >= floor`, with both sides in basis points of one wei of gas and no division.
-        let clears = |note_bps: u128| note_bps * quoted_wei >= live_wei * (10_000 - tolerance_bps);
-        assert_eq!(note_over_quote(1_500, FEE_NOTE_HEADROOM_BPS), 103_500, "1.15 x 9");
-        assert!(clears(note_over_quote(1_500, FEE_NOTE_HEADROOM_BPS)));
-        // The margin is the covered ratio over the measured one: 10.35 / 0.95 = 10.89x against
-        // 8.33x, about 1.3x. Held in hundredths of the measured ratio.
-        let margin_hundredths =
-            note_over_quote(1_500, FEE_NOTE_HEADROOM_BPS) * quoted_wei * 100 / (live_wei * (10_000 - tolerance_bps));
-        assert_eq!(margin_hundredths, 130, "about 1.3x over the widest spread measured");
-        // The doubling this replaced did not: 2.3 / 0.95 = 2.42 < 8.33, so it only covered the
-        // spread if the gate happened to draw a mode at most 2.42x the one that priced the note.
-        assert!(!clears(note_over_quote(1_500, 10_000)));
+        let low_headroom = fee_note_headroom_bps(FEE_NOTE_MIN_GAS_PRICE_WEI);
+        assert_eq!(low_headroom, 5_000);
+        // At the 250 wei floor the note is 250 × 1.15 × 1.5 ≈ 431 wei; after the gate's 5% that
+        // covers a live price of about 409 wei, more than 3x the 131 wei high mode.
+        assert!(covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 131, low_headroom));
+        assert!(covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 409, low_headroom));
+        assert!(!covers(FEE_NOTE_MIN_GAS_PRICE_WEI, 411, low_headroom));
+
+        // Above the floor the gate may read base fee plus the tip, `b + 113`. The low-gas headroom
+        // covers that from b = 177 on (1.15 × 1.5 × 0.95 = 1.639), and the taper covers it further
+        // up, where the same tip is a smaller share of the base fee.
+        assert!(covers(177, 177 + 113, 5_000));
+        assert!(!covers(176, 176 + 113, 5_000));
+        for base in [1_000_000_000_u128, 50_000_000_000, 100_000_000_000, 500_000_000_000] {
+            assert!(
+                covers(base, base + 113, fee_note_headroom_bps(base)),
+                "the taper does not cover base fee {base} plus the tip"
+            );
+        }
+        // At 100 gwei and above the headroom is 30%: 1.15 × 1.3 × 0.95 = 1.42, so any live price
+        // at or below the quote clears.
+        assert_eq!(fee_note_headroom_bps(500_000_000_000), 3_000);
+        assert!(covers(500_000_000_000, 500_000_000_000, 3_000));
         Ok(())
     }
 
@@ -1599,28 +1755,29 @@ pub(super) mod http_tests {
     }
 
     /// The quote comes from one random draw of the paymaster's two-mode gas price, so a single
-    /// draw is the low mode half the time, and the note built from it is left with only the
-    /// headroom's margin over the high mode. Sampling must keep the highest of the draws instead.
+    /// draw is the low mode half the time. At low gas the floor prices both modes the same, but a
+    /// base fee above it is only covered by pricing from the higher draw. Sampling must keep the
+    /// highest of the draws instead.
     #[tokio::test]
     async fn the_fee_quote_keeps_the_highest_of_several_draws() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // One high draw among three low ones, in whatever order the concurrent draws land: only
-        // keeping the highest prices the note at 118. A single draw would be 16 three times in
-        // four.
+        // keeping the highest prices the note at 413 wei, the base fee plus the tip. A single draw
+        // would be 300 wei three times in four.
         let draws = Arc::new(AtomicUsize::new(0));
         let server = Server::new({
             let draws = draws.clone();
             move |path, _| {
                 assert_eq!(path, "/relay/paymaster?chainId=100");
                 let draw = draws.fetch_add(1, Ordering::SeqCst);
-                let price = if draw + 1 == FEE_QUOTE_SAMPLES { "118" } else { "16" };
+                let price = if draw + 1 == FEE_QUOTE_SAMPLES { "413" } else { "300" };
                 Some((200, paymaster_body(price)))
             }
         })
         .await;
         let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
         let info = client.paymaster_quote(100).await?.expect("a paymaster is served");
-        assert_eq!(info.gas_price_wei, "118", "the highest draw prices the note");
+        assert_eq!(info.gas_price_wei, "413", "the highest draw prices the note");
         assert_eq!(draws.load(Ordering::SeqCst), FEE_QUOTE_SAMPLES);
         Ok(())
     }
