@@ -293,19 +293,27 @@ where
     /// later refill can queue behind the decrease and land first once the strategy resumes. Acting
     /// on the event's own balance would then fund a channel that no longer needs it.
     async fn fund_if_still_below_threshold(&self, channel_id: &ChannelId) -> crate::errors::Result<()> {
-        let Some(current) = self
-            .node
-            .chain_api()
-            .channel_by_id(channel_id)
-            .map_err(|e| StrategyError::Other(e.into()))?
-        else {
-            return Ok(());
+        // Re-read fresh each time it's called: a stale snapshot is exactly what this function
+        // exists to avoid acting on, below and after the budget check's own await.
+        let read_if_still_eligible = || -> crate::errors::Result<Option<ChannelEntry>> {
+            let Some(current) = self
+                .node
+                .chain_api()
+                .channel_by_id(channel_id)
+                .map_err(|e| StrategyError::Other(e.into()))?
+            else {
+                return Ok(None);
+            };
+            Ok(
+                (current.status == ChannelStatus::Open && current.balance.le(&self.cfg.min_stake_threshold))
+                    .then_some(current),
+            )
         };
 
-        if current.status != ChannelStatus::Open || !current.balance.le(&self.cfg.min_stake_threshold) {
-            debug!(%current, "event-driven funding skipped: channel moved on since the event was queued");
+        let Some(current) = read_if_still_eligible()? else {
+            debug!(%channel_id, "event-driven funding skipped: channel moved on since the event was queued");
             return Ok(());
-        }
+        };
 
         // Guard against over-commitment: skip if the safe cannot
         // cover even a single funding round.
@@ -314,6 +322,13 @@ where
                 debug!(%current, %budget, "event-driven funding skipped: safe balance below funding amount");
             }
             Ok(_) => {
+                // Re-read again, now that the budget check's own await has given a pause
+                // another chance to land a buffered event ahead of this one: the balance this
+                // dispatch actually acts on must be no older than the decision to dispatch it.
+                let Some(current) = read_if_still_eligible()? else {
+                    debug!(%channel_id, "event-driven funding skipped: channel moved on while awaiting the safe budget");
+                    return Ok(());
+                };
                 if let Err(e) = self.try_fund_channel(&current) {
                     warn!(%current, %e, "failed to fund channel on balance decrease event");
                 }
