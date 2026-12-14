@@ -16,6 +16,11 @@ version      = "12.1.1"
 [lib]
 crate-type = ["rlib"]
 
+[[bin]]
+name              = "hopr-curvy-commit-watchdog"
+path              = "src/bin/hopr-curvy-commit-watchdog.rs"
+required-features = ["strategy-pix-curvy"]
+
 [features]
 default       = ["runtime-tokio"]
 runtime-tokio = ["hopr-utils/runtime-tokio"]
@@ -66,6 +71,7 @@ strategy-pix-curvy = [
   "dep:curvy-types",
   "dep:reqwest",
   "dep:serde_json",
+  "dep:tracing-subscriber",
   "dep:zeroize",
   "hopr-api/types-curvy",
   "strategy-pix",
@@ -87,6 +93,7 @@ smart-default       = { workspace = true }
 statrs              = { workspace = true }
 thiserror           = { workspace = true }
 tracing             = { workspace = true }
+tracing-subscriber  = { workspace = true, optional = true }
 validator           = { workspace = true, features = ["derive"] }
 
 hopr-api = { workspace = true, features = [
@@ -219,6 +226,7 @@ test-log             = "0.2.21"
 thiserror            = "2.0.21"
 tokio                = "1.54.1"
 tracing              = "0.1.44"
+tracing-subscriber   = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
 validator            = "0.21.0"
 zeroize              = "1.9.1"
 

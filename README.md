@@ -116,6 +116,38 @@ recommendation — above it a cycle can take a second top-up, and no more than t
 
 Enabling `strategy-pix` alone gives the engine without a pool, for a consumer supplying its own.
 
+#### Curvy commit watchdog
+
+Under `submission: relayer` the deployment's shared batch prover commits every pending Curvy note, and the pool leaves that work to it. If
+the prover stalls, throttles, or waits to fill a larger batch during a Gnosis gas spike, notes stay PENDING past PIX's `max_deposit_wait`
+and Sessions drop. `hopr-curvy-commit-watchdog` is a second, independent committer for those notes.
+
+The watchdog acts only on notes that have stayed pending past a grace age, so it does not race the primary prover. It pages Blokli's pending
+index forward from `head - lookback`, ages a note as `(head_block - note_block) * expected_block_time`, and checks statuses only for notes
+older than the grace age. A note whose status is INCLUDED is dropped and never resubmitted. It proves at most 256 notes per call, checks
+their statuses again right before signing, and submits an EIP-1559 transaction through Blokli without waiting for a receipt. A transaction
+not mined within the bump wait is re-signed with the same nonce and calldata and both fees raised by at least 12.5%, up to the fee cap. When
+the primary prover commits first the watchdog reports success and stops; after a revert it re-proves only the notes still pending.
+
+The binary needs the Curvy proving artifacts (`CURVY_ZK_KEYS_DIR`, see above) and a dedicated EVM key that holds gas money. It never signs
+for the Safe and never touches the pool's funds. It logs through `tracing`, so `RUST_LOG` selects the level.
+
+| variable                                       | default                                   | meaning                                                             |
+| ---------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------- |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_BLOKLI_URL`       | `http://localhost:8080/`                  | Blokli endpoint for notes, fees, nonces and submissions             |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_SIGNER_KEY_ENV`   | `HOPRD_CURVY_COMMIT_WATCHDOG_PRIVATE_KEY` | name of the variable that holds the signer key                      |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_GRACE_AGE`        | `30`                                      | seconds a note must stay pending before the watchdog may commit it  |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_POLL_INTERVAL`    | `5`                                       | seconds between ticks                                               |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_LOOKBACK`         | `300`                                     | blocks before the indexed head where discovery starts               |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_FEE_CAP`          | `100000000000`                            | highest `maxFeePerGas`, in wei, the watchdog will sign              |
+| `HOPRD_CURVY_COMMIT_WATCHDOG_BUMP_WAIT_BLOCKS` | `2`                                       | expected block times before a pending transaction's fees are bumped |
+
+Durations are whole seconds. Run it beside the node:
+
+```text copy Copy Watchdog Command
+HOPRD_CURVY_COMMIT_WATCHDOG_PRIVATE_KEY=0x<key> hopr-curvy-commit-watchdog
+```
+
 ## License
 
 GPL-3.0-only
