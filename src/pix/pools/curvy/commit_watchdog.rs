@@ -3700,6 +3700,137 @@ mod tests {
     }
 
     #[test]
+    fn numeric_and_address_helpers_cover_their_error_paths() {
+        assert_eq!(parse_wei("42"), Ok(42));
+        assert_eq!(parse_wei(" 0x2a "), Ok(42));
+        assert!(parse_wei("0xzz").is_err());
+        assert!(parse_wei("not a number").is_err());
+
+        assert_eq!(strip_hex_prefix("0xabc"), "abc");
+        assert_eq!(strip_hex_prefix("0Xabc"), "abc");
+        assert_eq!(strip_hex_prefix("abc"), "abc");
+
+        let address = decode_address("0x0000000000000000000000000000000000000001").expect("address");
+        assert_eq!(address[19], 1);
+        assert!(decode_address("0x01").is_err());
+        assert!(decode_address("0xzz").is_err());
+
+        let field =
+            note_field("0x0000000000000000000000000000000000000000000000000000000000000001").expect("field element");
+        assert_eq!(fr_to_dec(&field), "1");
+        assert!(note_field("0x01").is_err());
+        assert!(note_field("0xzz").is_err());
+    }
+
+    #[test]
+    fn fee_and_poll_helpers_cover_cap_and_overflow_paths() {
+        let missing = CommitChainInfo {
+            block_number: 0,
+            expected_block_time: Duration::from_secs(1),
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+        };
+        assert!(Fees::from_chain(&missing).is_err());
+
+        let suggested = CommitChainInfo {
+            max_fee_per_gas: Some(100),
+            max_priority_fee_per_gas: Some(200),
+            ..missing
+        };
+        assert_eq!(
+            Fees::from_chain(&suggested).expect("fees"),
+            Fees {
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 100,
+            }
+        );
+
+        assert_eq!(bump(8), Some(9));
+        assert_eq!(bump(u128::MAX), None);
+        assert_eq!(
+            bump_fees(Fees {
+                max_fee_per_gas: u128::MAX,
+                max_priority_fee_per_gas: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            max_fees(
+                Fees {
+                    max_fee_per_gas: 10,
+                    max_priority_fee_per_gas: 9,
+                },
+                Fees {
+                    max_fee_per_gas: 5,
+                    max_priority_fee_per_gas: 20,
+                }
+            ),
+            Fees {
+                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: 10,
+            }
+        );
+        assert_eq!(status_poll(Duration::ZERO), MIN_STATUS_POLL);
+        assert_eq!(status_poll(Duration::from_secs(100)), MAX_STATUS_POLL);
+    }
+
+    #[test]
+    fn cursor_and_candidate_helpers_cover_validation() {
+        let mut note = pending_note(1, 10, 0);
+        let candidate = Candidate::from_note(&note).expect("candidate");
+        assert_eq!(candidate.block, 10);
+        assert_eq!(candidate.position, (10, 0, 0, 0));
+
+        let cursor = cursor_of(&note.position);
+        assert_eq!(cursor.block.0, "10");
+        assert!(clamp_cursor(None, 5).expect("none cursor").is_none());
+        assert!(
+            clamp_cursor(Some(CurvyEventCursor::new(4, 0, 0, 0)), 5)
+                .expect("below floor")
+                .is_none()
+        );
+        let at_floor = CurvyEventCursor::new(5, 0, 0, 0);
+        assert_eq!(
+            clamp_cursor(Some(at_floor.clone()), 5).expect("at floor"),
+            Some(at_floor)
+        );
+        let mut invalid = cursor;
+        invalid.block.0 = "not a block".to_owned();
+        assert!(clamp_cursor(Some(invalid), 0).is_err());
+
+        note.position.block.0 = "not a block".to_owned();
+        assert!(Candidate::from_note(&note).is_err());
+        note.position.block.0 = "10".to_owned();
+        note.position.transaction_index.0 = "not an index".to_owned();
+        assert!(Candidate::from_note(&note).is_err());
+        note.position.transaction_index.0 = "0".to_owned();
+        note.position.log_index.0 = "not a log".to_owned();
+        assert!(Candidate::from_note(&note).is_err());
+        note.position.log_index.0 = "0".to_owned();
+        note.position.event_item_index.0 = "not an item".to_owned();
+        assert!(Candidate::from_note(&note).is_err());
+    }
+
+    #[test]
+    fn config_validation_rejects_zero_values() {
+        let config = CommitWatchdogConfig {
+            poll_interval: Duration::ZERO,
+            ..CommitWatchdogConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let config = CommitWatchdogConfig {
+            bump_wait_blocks: 0,
+            ..CommitWatchdogConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let config = CommitWatchdogConfig {
+            fee_cap: 0,
+            ..CommitWatchdogConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn zero_committed_by_others_is_nothing_due() {
         assert_eq!(
             BatchOutcome::CommittedByOthers(0).into_outcome(),
