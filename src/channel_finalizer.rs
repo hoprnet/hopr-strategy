@@ -460,8 +460,8 @@ mod tests {
     /// `max_closure_overdue`. `last_scan` starting at the construction instant would otherwise act
     /// as a floor the widened window can never look earlier than.
     #[tokio::test]
-    async fn test_a_channel_overdue_before_construction_is_still_finalized_after_a_degraded_start()
-    -> anyhow::Result<()> {
+    async fn test_a_channel_overdue_before_construction_is_still_finalized_after_a_degraded_start() -> anyhow::Result<()>
+    {
         let max_closure_overdue = Duration::from_millis(200);
 
         // Overdue, but by less than max_closure_overdue, at the moment of construction: on its

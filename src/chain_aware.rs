@@ -211,7 +211,8 @@ where
                 // The mirror only syncs `self.state` on its own poll tick, so the inner strategy's
                 // state as of exiting (e.g. `Failed`, set just before `run` returned) might not have
                 // been folded in yet. One last sync here, now that `inner_state` is final.
-                self.state.store(Self::combined(&self.inner_state, &self.node), Ordering::Relaxed);
+                self.state
+                    .store(Self::combined(&self.inner_state, &self.node), Ordering::Relaxed);
                 result
             }
             // The mirror loop never ends.
@@ -230,7 +231,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use hex_literal::hex;
     use hopr_api::{
@@ -241,16 +248,13 @@ mod tests {
         },
     };
 
-    use std::{
-        sync::{Arc, atomic::Ordering},
-        time::Duration,
-    };
-
     use super::ChainAware;
-    use crate::strategy::{AtomicStrategyState, Strategy, StrategyState};
-    use crate::testing::{
-        BlokliTestClient, BlokliTestStateBuilder, ChainStatusControl, FullStateEmulator, LifecycleNode,
-        TestChainConnector, create_test_blokli_connector,
+    use crate::{
+        strategy::{AtomicStrategyState, Strategy, StrategyState},
+        testing::{
+            BlokliTestClient, BlokliTestStateBuilder, ChainStatusControl, FullStateEmulator, LifecycleNode,
+            TestChainConnector, create_test_blokli_connector,
+        },
     };
 
     const POLL: Duration = Duration::from_millis(20);

@@ -29,6 +29,10 @@ use std::{
 };
 
 use futures::{SinkExt, StreamExt};
+// Only the builders behind these two features bound `N: HasChainApi` (to wrap with `ChainAware`);
+// `build_with_pool`, the one builder bare `strategy-pix` alone still exposes, does not.
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+use hopr_api::node::HasChainApi;
 use hopr_api::{
     chain::{DepositPool, PixDepositAddress, PixDepositSecret},
     node::{ActionableEventDiscriminant, ActionableEventSource, PixAddressId, PixDepositDataRequest, PixEvent},
@@ -43,10 +47,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use validator::Validate;
 
-// Only the builders behind these two features bound `N: HasChainApi` (to wrap with `ChainAware`);
-// `build_with_pool`, the one builder bare `strategy-pix` alone still exposes, does not.
-#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
-use hopr_api::node::HasChainApi;
 #[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
 use crate::chain_aware::wrap_boxed;
 use crate::{
