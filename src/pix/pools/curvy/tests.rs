@@ -3369,6 +3369,16 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayAttemptLimit.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityPending.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityUnavailable("rpc".into()).into()),
+        // A rebuild refused by the fee cap waits for lower gas or a higher cap, like the other
+        // pending classes.
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                fee: 20,
+                allocation: 10,
+                max_bps: 5_000,
+            }
+            .into(),
+        ),
     ] {
         assert!(pending.is_reconciliation_pending(), "{pending}");
         // The class survives the conversion into `StrategyError`, which is what the flush sees.

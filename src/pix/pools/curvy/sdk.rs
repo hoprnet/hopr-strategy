@@ -665,6 +665,18 @@ impl RsSdkCurvyAdapterConfig {
         Ok(())
     }
 
+    /// Refuses a cap outside the range the pool's configuration validation allows, so a caller
+    /// that sets [`Self::max_relay_fee_bps`] directly cannot bypass it.
+    fn validate_max_relay_fee_bps(&self) -> Result<(), RsSdkCurvyAdapterError> {
+        if !(1..=10_000).contains(&self.max_relay_fee_bps) {
+            return Err(RsSdkCurvyAdapterError::InvalidValue(format!(
+                "max_relay_fee_bps must be between 1 and 10_000, got {}",
+                self.max_relay_fee_bps
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether this node commits its own pending notes.
     ///
     /// Only when it submits its own proofs. Under [`CurvySubmission::Relayer`] the deployment's
@@ -716,8 +728,9 @@ pub enum RsSdkCurvyAdapterError {
     ///
     /// A fresh allocation raises it before building, wrapped in [`Self::BeforeSubmission`], which
     /// makes it fund-free. A rebuild raises it directly, because an earlier attempt may still
-    /// land, so it is not fund-free. Either way it is not a drained pool: the funding may cover
-    /// both amounts, and only the cap refuses the trade.
+    /// land, so it is not fund-free; it reads as reconciliation pending, so later deposits wait
+    /// and retry once the gas price falls or the cap is raised. Either way it is not a drained
+    /// pool: the funding may cover both amounts, and only the cap refuses the trade.
     #[error(
         "the Curvy relayer's fee note of {fee} base units exceeds {max_bps} bps of the {allocation}-unit allocation \
          it is paid from; raise `max_relay_fee_bps` or wait for gas to fall"
@@ -1606,6 +1619,7 @@ where
         state: &RedbCurvyDepositState,
     ) -> Result<Self, RsSdkCurvyAdapterError> {
         config.validate_signer()?;
+        config.validate_max_relay_fee_bps()?;
         let store = RedbCurvySdkStore::new(state)?;
         let mut persisted = store.load()?;
         let spender = match store.spender(&persisted)? {
@@ -6844,10 +6858,20 @@ mod tests {
             "{error}"
         );
         // A rebuild follows a POST that may still land, so the raw error must not read as
-        // fund-free, and a cap is not an exhausted pool.
+        // fund-free, and a cap is not an exhausted pool. It does read as reconciliation pending:
+        // later deposits wait and retry once the gas price falls or the cap is raised.
         let pool_error = crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into());
         assert!(!pool_error.moved_no_funds(), "the earlier POST may still land");
         assert!(!pool_error.is_out_of_funding(), "the cap is not an exhausted pool");
+        assert!(
+            pool_error.is_reconciliation_pending(),
+            "later deposits must wait and retry"
+        );
+        let strategy_error: crate::errors::StrategyError = pool_error.into();
+        assert!(
+            crate::pix::pools::curvy::clone_error(&strategy_error).is_reconciliation_pending(),
+            "a batched flush must keep the pending class per item"
+        );
         assert_eq!(
             serde_json::to_value(adapter.store.load()?)?,
             before,
@@ -7455,6 +7479,49 @@ mod tests {
                 assert!(cfg.validate_signer().is_ok());
             }
         }
+    }
+
+    /// A cap set directly on the config is refused when the adapter is built, before the state is
+    /// opened, so a caller cannot bypass the pool's configuration validation.
+    #[tokio::test]
+    async fn the_adapter_refuses_a_cap_outside_the_allowed_range() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|_, _| panic!("no network needed")).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        for (max_bps, valid) in [(0_u32, false), (1, true), (10_000, true), (10_001, false)] {
+            let config = RsSdkCurvyAdapterConfig::new(String::new(), 4)
+                .with_modes(
+                    CurvyShielding::Direct,
+                    CurvySubmission::Relayer,
+                    Some(server.url.clone()),
+                )
+                .with_max_relay_fee_bps(max_bps);
+            let built = Adapter::new(
+                Arc::new(blokli_client::BlokliClient::new(server.url.clone(), Default::default())),
+                server.url.to_string(),
+                config,
+                Arc::new(|_, _| Box::pin(async { panic!("unexpected funding call") })),
+                None,
+                Some(Arc::new(RelayClient::new(
+                    server.url.clone(),
+                    std::time::Duration::from_secs(2),
+                )?)),
+                &state,
+            );
+            match built {
+                Ok(_) => assert!(valid, "max_relay_fee_bps {max_bps} must be refused"),
+                Err(error) => {
+                    assert!(!valid, "max_relay_fee_bps {max_bps} must be accepted");
+                    assert!(
+                        matches!(
+                            &error,
+                            RsSdkCurvyAdapterError::InvalidValue(message) if message.contains("max_relay_fee_bps")
+                        ),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -382,6 +382,25 @@ pub const FEE_NOTE_TAPER_END_WEI: u128 = 100_000_000_000;
 /// 30% over the client buffer leaves the note at 1.15 × 1.3 = 1.495x at a spike. Below
 /// [`FEE_NOTE_MIN_GAS_PRICE_WEI`] the floor has already covered the tip, so 50% is generous
 /// there and costs a fraction of a cent.
+///
+/// ```
+/// # use hopr_strategy::pix::pools::curvy::relayer::{
+/// #     FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS, FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS, FEE_NOTE_TAPER_END_WEI,
+/// #     FEE_NOTE_TAPER_START_WEI, fee_note_headroom_bps,
+/// # };
+/// // 50% at and below 1 gwei.
+/// assert_eq!(
+///     fee_note_headroom_bps(FEE_NOTE_TAPER_START_WEI),
+///     FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS
+/// );
+/// // Linear in wei between the endpoints: 2 000 × 49 / 99 = 989.9 bps off 5 000, floored.
+/// assert_eq!(fee_note_headroom_bps(50_000_000_000), 4_011);
+/// // 30% at and above 100 gwei.
+/// assert_eq!(
+///     fee_note_headroom_bps(FEE_NOTE_TAPER_END_WEI),
+///     FEE_NOTE_HEADROOM_BPS_AT_HIGH_GAS
+/// );
+/// ```
 pub fn fee_note_headroom_bps(gas_price_wei: u128) -> u64 {
     if gas_price_wei <= FEE_NOTE_TAPER_START_WEI {
         return FEE_NOTE_HEADROOM_BPS_AT_LOW_GAS;

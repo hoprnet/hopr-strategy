@@ -480,8 +480,9 @@ pub struct CurvyDepositPoolConfig {
     /// The note is paid out of the same vault inputs as the allocation, so a gas spike prices it
     /// against the client's float. A note above this share fails a fresh allocation before anything
     /// is built or submitted, with an error that proves the call moved no funds. A pending
-    /// aggregation whose rebuild the cap refuses stays journalled, and resumes once the gas price
-    /// falls or this is raised. Raise it to relay allocations whose size is close to the note's.
+    /// aggregation whose rebuild the cap refuses stays journalled and reads as reconciliation
+    /// pending: later deposits wait and retry once the gas price falls or this is raised. Raise it
+    /// to relay allocations whose size is close to the note's.
     #[default(default_max_relay_fee_bps())]
     #[serde(default = "default_max_relay_fee_bps")]
     #[validate(range(min = 1, max = 10_000))]
@@ -788,6 +789,7 @@ impl CurvyDepositPoolError {
                         | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityPending
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(_)
+                        | sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh { .. }
                 )
             ),
             _ => false,
@@ -959,6 +961,18 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             }
             Some(sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason)) => CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason.clone()).into(),
+            ),
+            Some(sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                fee,
+                allocation,
+                max_bps,
+            }) => CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                    fee: *fee,
+                    allocation: *allocation,
+                    max_bps: *max_bps,
+                }
+                .into(),
             ),
             _ => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{error}")),
         },
