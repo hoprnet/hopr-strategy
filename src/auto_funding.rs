@@ -22,7 +22,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use futures::StreamExt;
 use hopr_api::{
     chain::{
@@ -149,6 +149,7 @@ impl AutoFundingStrategy {
                 interval: self.interval,
                 node: node.clone(),
                 in_flight: Arc::new(DashSet::new()),
+                dispatch_balance: Arc::new(DashMap::new()),
             },
             node,
         )))
@@ -214,6 +215,13 @@ struct AutoFundingStrategyInner<N: HasChainApi> {
     interval: Duration,
     /// Channels with in-flight funding transactions.
     in_flight: Arc<DashSet<ChannelId>>,
+    /// The balance observed at the moment a fund was dispatched for each channel in `in_flight`.
+    ///
+    /// Lets a later `ChannelBalanceIncreased` event tell "this specific attempt landed" (the
+    /// current balance has risen by at least `funding_amount` since dispatch) apart from "the
+    /// configured threshold still isn't met", which a single top-up round may legitimately not
+    /// clear — clearing on the latter alone would trap the channel in `in_flight` forever.
+    dispatch_balance: Arc<DashMap<ChannelId, HoprBalance>>,
 }
 
 impl<N> AutoFundingStrategyInner<N>
@@ -241,6 +249,7 @@ where
             trace!(%channel, "skipping channel with in-flight funding");
             return Ok(false);
         }
+        self.dispatch_balance.insert(channel_id, channel.balance);
 
         debug!(
             %channel,
@@ -252,6 +261,7 @@ where
         let chain = self.node.chain_api().clone();
         let funding_amount = self.cfg.funding_amount;
         let in_flight = Arc::clone(&self.in_flight);
+        let dispatch_balance = Arc::clone(&self.dispatch_balance);
         let destination = channel.destination;
 
         let funding = async move {
@@ -265,6 +275,7 @@ where
                     if let Err(e) = confirmation.await {
                         warn!(%channel_id, error = %e, "funding transaction failed");
                         in_flight.remove(&channel_id);
+                        dispatch_balance.remove(&channel_id);
 
                         #[cfg(all(feature = "telemetry", not(test)))]
                         METRIC_COUNT_AUTO_FUNDING_FAILURES.increment();
@@ -274,6 +285,7 @@ where
                 Err(e) => {
                     warn!(%channel_id, error = %e, "failed to enqueue funding transaction");
                     in_flight.remove(&channel_id);
+                    dispatch_balance.remove(&channel_id);
 
                     #[cfg(all(feature = "telemetry", not(test)))]
                     METRIC_COUNT_AUTO_FUNDING_FAILURES.increment();
@@ -340,27 +352,38 @@ where
         Ok(())
     }
 
-    /// Clears the in-flight marker for `channel_id` once it no longer needs funding: closed, or
-    /// its *current* on-chain balance is above the threshold.
+    /// Clears the in-flight marker for `channel_id` once the funding attempt it was set for has
+    /// actually completed: the channel no longer exists, or its *current* on-chain balance has
+    /// risen by at least `funding_amount` since the fund was dispatched.
     ///
     /// Called from a `ChannelBalanceIncreased` event, whose bundled channel snapshot may be stale
     /// the same way a `ChannelBalanceDecreased` event's can: a pause lets events queue out of
-    /// order, so an older buffered increase can arrive after a newer funding attempt — for the
-    /// same channel — has already started. Clearing on the event alone, without checking whether
-    /// the channel is still actually below the threshold, would drop that newer attempt's marker
-    /// and let a later, still-queued decrease event start a duplicate fund.
+    /// order, so an older buffered increase — reporting a bump that happened before this attempt
+    /// was even dispatched — can arrive after a newer funding attempt has already started.
+    /// Clearing on the event alone would drop that newer attempt's marker and let a later,
+    /// still-queued decrease event start a duplicate fund.
+    ///
+    /// Checking "is the channel still below the configured threshold" instead, as the decrease
+    /// side does, is not equivalent here: a single top-up round can legitimately leave the balance
+    /// still below threshold (more top-ups are needed), and that check would then never clear a
+    /// completed attempt's marker, trapping the channel in `in_flight` forever.
     fn clear_in_flight_if_no_longer_needed(&self, channel_id: &ChannelId) {
-        let still_needs_funding = self
+        let Some(dispatch_balance) = self.dispatch_balance.get(channel_id).map(|entry| *entry.value()) else {
+            // Nothing recorded as in flight for this channel: no attempt for this event to confirm.
+            return;
+        };
+        let completed = self
             .node
             .chain_api()
             .channel_by_id(channel_id)
             .ok()
             .flatten()
-            .is_some_and(|c| c.status == ChannelStatus::Open && c.balance.le(&self.cfg.min_stake_threshold));
-        if still_needs_funding {
-            debug!(%channel_id, "balance-increase event is stale: the channel still needs funding");
+            .is_none_or(|c| c.balance.ge(&(dispatch_balance + self.cfg.funding_amount)));
+        if !completed {
+            debug!(%channel_id, "balance-increase event is stale: this funding attempt has not landed yet");
             return;
         }
+        self.dispatch_balance.remove(channel_id);
         if self.in_flight.remove(channel_id).is_some() {
             debug!(%channel_id, "cleared in-flight funding state after balance increase");
         }
@@ -689,6 +712,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         afs.on_own_channel_changed_balance(&c1, ChannelDirection::Outgoing, HoprBalance::zero(), c1.balance)
@@ -811,6 +835,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         let summary = afs.on_tick().await?;
@@ -876,6 +901,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         let summary = afs.on_tick().await?;
@@ -977,6 +1003,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         // Pins down the actual fix directly: without it, this budget would be the
@@ -1069,6 +1096,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         let summary = afs.on_tick().await?;
@@ -1147,6 +1175,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         afs.on_own_channel_changed_balance(&c1, ChannelDirection::Outgoing, HoprBalance::from(10_u32), c1.balance)
@@ -1209,6 +1238,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         afs.on_own_channel_changed_balance(&c1, ChannelDirection::Outgoing, HoprBalance::from(10_u32), c1.balance)
@@ -1277,6 +1307,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         // Handling the (stale) decrease event re-reads the channel and finds it already funded.
@@ -1339,6 +1370,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         afs.fund_if_still_below_threshold(c1.get_id()).await?;
@@ -1363,15 +1395,17 @@ mod tests {
     /// Regression (review, @NumberFour8): a `ChannelBalanceIncreased` event carries a snapshot
     /// taken when it was queued, same as the decrease side above. If a pause leaves it buffered
     /// behind a later funding attempt, clearing `in_flight` on the event alone — rather than on
-    /// the channel's *current* balance — would drop that newer attempt's marker and let a
-    /// still-queued decrease event start a duplicate fund.
+    /// whether the dispatched attempt has actually landed — would drop that newer attempt's marker
+    /// and let a still-queued decrease event start a duplicate fund.
     #[test_log::test(tokio::test)]
-    async fn test_balance_increase_event_does_not_clear_in_flight_while_still_below_threshold() -> anyhow::Result<()> {
+    async fn test_balance_increase_event_does_not_clear_in_flight_before_the_dispatched_attempt_lands()
+    -> anyhow::Result<()> {
         let stake_limit = HoprBalance::from(7_u32);
         let fund_amount = HoprBalance::from(5_u32);
 
-        // Current on-chain balance is still at or below the threshold, as if a later decrease
-        // landed after this (stale, buffered) increase event was queued.
+        // Current on-chain balance is unchanged from the dispatch baseline: the dispatched fund
+        // has not landed, so this increase event can only be a stale, buffered one reporting some
+        // earlier bump.
         let c1 = ChannelEntry::builder()
             .between(*BOB, *CHRIS)
             .amount(3_u32)
@@ -1405,27 +1439,34 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
         afs.in_flight.insert(*c1.get_id());
+        afs.dispatch_balance.insert(*c1.get_id(), c1.balance);
 
         afs.clear_in_flight_if_no_longer_needed(c1.get_id());
 
         assert!(
             afs.in_flight.contains(c1.get_id()),
-            "a stale increase event must not clear the marker for a channel still below threshold"
+            "a stale increase event must not clear the marker before the dispatched attempt lands"
         );
 
         Ok(())
     }
 
+    /// Regression (review, CodeRabbit): a completed funding round that still leaves the balance at
+    /// or below the configured threshold must still clear `in_flight` — checking "is the channel
+    /// still below threshold" instead of "has this dispatched attempt landed" would otherwise trap
+    /// the channel in `in_flight` forever once a single top-up isn't enough on its own.
     #[test_log::test(tokio::test)]
-    async fn test_balance_increase_event_clears_in_flight_once_above_threshold() -> anyhow::Result<()> {
+    async fn test_balance_increase_event_clears_in_flight_once_the_dispatched_attempt_lands() -> anyhow::Result<()> {
         let stake_limit = HoprBalance::from(7_u32);
         let fund_amount = HoprBalance::from(5_u32);
 
+        // Dispatched at balance 1, landed at 1 + 5 = 6 — still at or below the threshold of 7.
         let c1 = ChannelEntry::builder()
             .between(*BOB, *CHRIS)
-            .amount(10_u32)
+            .amount(6_u32)
             .ticket_index(0)
             .status(ChannelStatus::Open)
             .epoch(0_u32)
@@ -1456,14 +1497,16 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
         afs.in_flight.insert(*c1.get_id());
+        afs.dispatch_balance.insert(*c1.get_id(), HoprBalance::from(1_u32));
 
         afs.clear_in_flight_if_no_longer_needed(c1.get_id());
 
         assert!(
             !afs.in_flight.contains(c1.get_id()),
-            "a channel genuinely above the threshold must have its marker cleared"
+            "a completed attempt must clear the marker even if the balance is still at or below threshold"
         );
 
         Ok(())
@@ -1508,6 +1551,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         afs.on_own_channel_changed_balance(&c1, ChannelDirection::Outgoing, HoprBalance::from(10_u32), c1.balance)
@@ -1566,6 +1610,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::new(chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         // Incoming direction: should be a no-op regardless of balance.
@@ -1609,6 +1654,7 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             node: Arc::new(ChainNode(Arc::new(chain_connector))),
             in_flight: Arc::new(DashSet::new()),
+            dispatch_balance: Arc::new(DashMap::new()),
         };
 
         // Balance (10) > min_stake_threshold (7): no funding should be triggered.
