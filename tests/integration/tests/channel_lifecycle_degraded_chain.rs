@@ -124,8 +124,11 @@ impl Running {
 /// Starts the strategy on a node with `channels` already open and `peers` to open to. The chain reports `status`
 /// from before the first tick, and `submit_fault` applies to every open and top-up.
 ///
-/// `Fault::Hang` stands in for the production silence: the real connector returns a tracking timeout after its own
-/// limit, which the strategy treats the same way, as an outcome that frees the slot.
+/// `Fault::Hang` models an RPC that neither answers nor times out: the submitted task stays parked
+/// forever, so only the lease sweeper ever frees its slot. This exercises lease expiry only, not the
+/// production timeout: a real tracking timeout completes the future with an error and frees the slot
+/// through the ordinary confirmation path instead, the moment it happens rather than only once the
+/// lease sweeper next runs.
 async fn start(
     fixture: &IntegrationFixture,
     source: &TestAccount,
@@ -344,6 +347,21 @@ async fn strategy_should_stop_submitting_once_the_chain_reports_that_its_writes_
     // Several lease periods pass; every lease expires at least once.
     tokio::time::sleep(LEASE * LEASE_PERIODS).await;
 
+    // Proof the strategy is still actively ticking at this point, not merely that its last known
+    // output (no new writes) has not changed: a runner parked forever right after its first degraded
+    // tick would show exactly the same "no new writes" result while already dead in all but name.
+    let reads_after_lease_periods = running.status.reads();
+    poll_until(
+        "a tick observed after every lease period elapsed",
+        timeouts.action,
+        TICK,
+        || {
+            let status = running.status.clone();
+            async move { Ok((status.reads() > reads_after_lease_periods).then_some(())) }
+        },
+    )
+    .await?;
+
     assert_eq!(
         running.writes(),
         submitted,
@@ -351,6 +369,105 @@ async fn strategy_should_stop_submitting_once_the_chain_reports_that_its_writes_
         running.writes() - submitted
     );
     assert_eq!(running.state(), StrategyState::Degraded);
+
+    anyhow::ensure!(
+        !running.handle.is_finished(),
+        "channel-lifecycle strategy exited unexpectedly"
+    );
+    running.handle.stop().await;
+    Ok(())
+}
+
+/// Combined regression (review, @NumberFour8): the other tests above each start a fresh node and
+/// exercise one pass (open/top-up here, finalize in the crate's own unit tests, which also each start
+/// fresh and run a single tick), so a finalize dispatch left refused but with its lease stranded across
+/// a degraded-to-ready transition could slip through. Here the same channel, on the same node, crosses
+/// that transition: closed into its notice period while the chain is healthy, held through a degraded
+/// spell with zero finalize calls, then actually finalized once the chain is ready again — which it
+/// could not be if the earlier refusal had left its lease stranded.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn strategy_should_finalize_the_same_channel_across_a_degraded_to_ready_transition(
+    fixture: IntegrationFixture,
+) -> Result<()> {
+    let timeouts = fixture.timeouts();
+    let [source, destination] = fixture.claim_accounts::<2>();
+
+    let mut cfg = degraded_chain_config();
+    // Nothing to keep open and nothing to open: only close and finalize run.
+    cfg.population.min_open_channels = 0;
+    cfg.population.target_open_channels = 0;
+    cfg.restart.startup_observation_period = Duration::ZERO;
+    cfg.restart.startup_close_grace_period = Duration::ZERO;
+    cfg.closure.close_when_drained_below = "2 wxHOPR".parse()?;
+    // Unaffordable, so the fund pass skips this channel instead of competing with the close pass for
+    // its lease.
+    cfg.funding.topup_capacity = ByteSize::b(u64::MAX);
+    cfg.finalizer.enabled = true;
+    cfg.finalizer.max_closure_overdue = Duration::from_secs(600);
+
+    let running = start(
+        &fixture,
+        &source,
+        &[(&destination, "1 wxHOPR".parse()?)],
+        &[],
+        cfg,
+        Fault::None,
+        ComponentStatus::Ready,
+    )
+    .await?;
+    let connector = running.scenario.connector.clone();
+
+    // The chain is still healthy: the close pass runs normally and the channel enters its notice
+    // period.
+    poll_until("channel enters its notice period", timeouts.action, TICK, || {
+        let connector = connector.clone();
+        async move {
+            Ok(connector
+                .channel_by_parties(&source.address, &destination.address)?
+                .is_some_and(|c| matches!(c.status, ChannelStatus::PendingToClose(_)))
+                .then_some(()))
+        }
+    })
+    .await?;
+
+    let faults = running.faults();
+    let closes_before_degraded = faults.calls(ChainOp::CloseChannel);
+
+    running.status.set(degraded());
+    let state = running.state.clone();
+    poll_until("strategy reports degraded", timeouts.action, TICK, || {
+        let state = state.clone();
+        async move { Ok((state.load(Ordering::Relaxed) == StrategyState::Degraded).then_some(())) }
+    })
+    .await?;
+
+    tokio::time::sleep(TICK * 20).await;
+    assert_eq!(
+        faults.calls(ChainOp::CloseChannel),
+        closes_before_degraded,
+        "no finalize close may be submitted while the chain reports degraded"
+    );
+
+    running.status.reset();
+
+    // Only possible if the finalize lease the degraded ticks refused to use was actually left free,
+    // not stranded, across the transition.
+    poll_until(
+        "the channel is closed once the chain is ready again",
+        timeouts.action,
+        TICK,
+        || {
+            let connector = connector.clone();
+            async move {
+                Ok(connector
+                    .channel_by_parties(&source.address, &destination.address)?
+                    .is_some_and(|c| c.status == ChannelStatus::Closed)
+                    .then_some(()))
+            }
+        },
+    )
+    .await?;
 
     anyhow::ensure!(
         !running.handle.is_finished(),

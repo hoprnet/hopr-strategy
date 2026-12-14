@@ -128,21 +128,41 @@ pub struct LifecycleNode<C, G = EmptyGraph, V = EmptyNetworkView> {
 /// out, so a test of the strategy can assume the chain reports it and check what the strategy does about
 /// it. Clones share the same setting.
 #[derive(Clone, Debug, Default)]
-pub struct ChainStatusControl(std::sync::Arc<std::sync::Mutex<Option<ComponentStatus>>>);
+pub struct ChainStatusControl(std::sync::Arc<ChainStatusState>);
+
+#[derive(Debug, Default)]
+struct ChainStatusState {
+    status: std::sync::Mutex<Option<ComponentStatus>>,
+    /// How many times [`HasChainApi::status`] has read through this override — lets a test prove a
+    /// strategy is still actively ticking (and so still reading live status) throughout a wait,
+    /// rather than inferring liveness from its last-known output not having changed, which a
+    /// strategy that silently stopped ticking partway through would show just the same.
+    reads: std::sync::atomic::AtomicUsize,
+}
 
 impl ChainStatusControl {
     /// Makes the node report `status` until [`ChainStatusControl::reset`].
     pub fn set(&self, status: ComponentStatus) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
+        *self.0.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
     }
 
     /// Makes the node report the chain's own status again.
     pub fn reset(&self) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.0.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// How many times the status has been read since this handle (or a clone of it) was created.
+    pub fn reads(&self) -> usize {
+        self.0.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn get(&self) -> Option<ComponentStatus> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.0.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
