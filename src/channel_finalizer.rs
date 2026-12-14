@@ -112,7 +112,17 @@ impl ClosureFinalizerStrategy {
                 node: node.clone(),
                 cfg: self.cfg,
                 interval: self.interval,
-                last_scan: Mutex::new(Instant::now()),
+                // One `max_closure_overdue` before now, not now: a channel already overdue for
+                // closure before this strategy was even constructed must still be reachable by
+                // the first scan's window, the same reach a steady-state scan already has via the
+                // plain (non-widened) term below. `last_scan` is a floor on the widened window
+                // (it can never look earlier than its own value), so starting it at "now" would
+                // make that floor exclude anything already overdue at construction.
+                last_scan: Mutex::new(
+                    Instant::now()
+                        .checked_sub(self.cfg.max_closure_overdue)
+                        .unwrap_or_else(Instant::now),
+                ),
             },
             node,
         )))
@@ -212,10 +222,15 @@ where
             }
         }
 
-        // Only now, having actually scanned: a read failure above returns before this, leaving
-        // the window wide for the retry instead of wrongly marking the gap as covered. The
-        // stored value is when the scan started, not now — see `scan_started_at` above.
-        *self.last_scan.lock() = scan_started_at;
+        // Only on a fully clean scan: `last_scan` is a floor under the widened window (it can
+        // never look earlier than its own value), so advancing it past a channel this scan found
+        // but failed to close would put that channel beyond every later scan's reach, even though
+        // it is supposed to be retried until `max_closure_overdue`. Also skipped on a read failure
+        // above, which returns before this, for the same reason. The stored value is when the
+        // scan started, not now — see `scan_started_at` above.
+        if summary.failed == 0 {
+            *self.last_scan.lock() = scan_started_at;
+        }
         summary.log(self.cfg.max_closure_overdue);
         Ok(summary)
     }
@@ -277,7 +292,7 @@ mod tests {
     use lazy_static::lazy_static;
 
     use super::*;
-    use crate::testing::{BlokliTestStateBuilder, ChainNode, create_test_blokli_connector};
+    use crate::testing::{BlokliTestStateBuilder, ChainNode, ChainOp, Fault, create_test_blokli_connector};
 
     lazy_static! {
         static ref ALICE_KP: ChainKeypair = ChainKeypair::from_secret(&hex!(
@@ -434,6 +449,147 @@ mod tests {
                 failed: 0
             },
             "a channel due since the last scan must be finalized even once older than max_closure_overdue"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): a channel already overdue for closure *before* the
+    /// strategy was even constructed must still be reachable by the first scan that runs once the
+    /// chain is ready, even if construction was followed by a degraded spell at least as long as
+    /// `max_closure_overdue`. `last_scan` starting at the construction instant would otherwise act
+    /// as a floor the widened window can never look earlier than.
+    #[tokio::test]
+    async fn test_a_channel_overdue_before_construction_is_still_finalized_after_a_degraded_start()
+    -> anyhow::Result<()> {
+        let max_closure_overdue = Duration::from_millis(50);
+
+        // Already overdue by more than max_closure_overdue at the moment of construction.
+        let channel = ChannelEntry::builder()
+            .between(*ALICE, *DAVE)
+            .amount(10)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                SystemTime::now().sub(Duration::from_millis(80)),
+            ))
+            .epoch(1)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector =
+            Arc::new(create_test_blokli_connector(&ALICE_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+
+        let cfg = ClosureFinalizerStrategyConfig { max_closure_overdue };
+        let strat = ClosureFinalizerStrategyInner {
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            cfg,
+            interval: Duration::from_secs(60),
+            last_scan: Mutex::new(
+                Instant::now()
+                    .checked_sub(max_closure_overdue)
+                    .unwrap_or_else(Instant::now),
+            ),
+        };
+
+        // A degraded spell at least as long as max_closure_overdue, as `ChainAware` holding the
+        // strategy paused before its first tick ever runs would produce.
+        tokio::time::sleep(max_closure_overdue).await;
+
+        let summary = strat.on_tick().await?;
+        assert_eq!(
+            summary,
+            TickSummary {
+                due: 1,
+                submitted: 1,
+                failed: 0
+            },
+            "a channel already overdue at construction must still be finalized once the first scan runs"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): a scan that finds a channel but fails to close it must
+    /// not advance the watermark past that channel's own due time. `last_scan` is a floor under
+    /// the widened window, so advancing it past an unclosed channel would put that channel beyond
+    /// every later scan's reach, even though it is supposed to be retried until `max_closure_overdue`.
+    #[tokio::test]
+    async fn test_last_scan_does_not_advance_past_a_channel_that_failed_to_close() -> anyhow::Result<()> {
+        let max_closure_overdue = Duration::from_millis(50);
+
+        // Already older than max_closure_overdue, so only a `last_scan` predating it keeps it
+        // reachable — same setup as the pause regression above.
+        let channel = ChannelEntry::builder()
+            .between(*ALICE, *DAVE)
+            .amount(10)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                SystemTime::now().sub(Duration::from_millis(200)),
+            ))
+            .epoch(1)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector =
+            Arc::new(create_test_blokli_connector(&ALICE_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        let faults = chain_connector.faults();
+
+        let cfg = ClosureFinalizerStrategyConfig { max_closure_overdue };
+        let strat = ClosureFinalizerStrategyInner {
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            cfg,
+            interval: Duration::from_secs(60),
+            last_scan: Mutex::new(Instant::now().sub(Duration::from_millis(500))),
+        };
+
+        faults.set(ChainOp::CloseChannel, Fault::Fail);
+        let before_first_scan = *strat.last_scan.lock();
+        let summary = strat.on_tick().await?;
+        assert_eq!(
+            summary,
+            TickSummary {
+                due: 1,
+                submitted: 0,
+                failed: 1
+            },
+            "the close attempt must fail as injected"
+        );
+        assert_eq!(
+            *strat.last_scan.lock(),
+            before_first_scan,
+            "last_scan must not advance past a channel this scan failed to close"
+        );
+
+        faults.set(ChainOp::CloseChannel, Fault::None);
+        let summary = strat.on_tick().await?;
+        assert_eq!(
+            summary,
+            TickSummary {
+                due: 1,
+                submitted: 1,
+                failed: 0
+            },
+            "the channel must still be reachable on the next scan and now close successfully"
         );
 
         Ok(())
