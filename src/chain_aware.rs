@@ -96,7 +96,7 @@ impl Strategy for Boxed {
 }
 
 /// A reporting-only [`ChainAware`] for a strategy that is already boxed.
-#[cfg(feature = "strategy-pix")]
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
 pub(crate) fn wrap_boxed<N>(inner: Box<dyn Strategy + Send>, node: Arc<N>) -> Box<dyn Strategy + Send>
 where
     N: HasChainApi + Send + Sync + 'static,

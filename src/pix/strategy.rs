@@ -45,8 +45,9 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use validator::Validate;
 
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+use crate::chain_aware::wrap_boxed;
 use crate::{
-    chain_aware::wrap_boxed,
     errors::{Result, StrategyError},
     pix::recovery_store::PixRecoveryStore,
     strategy::Strategy as StrategyTrait,

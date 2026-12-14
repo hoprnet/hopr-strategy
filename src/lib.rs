@@ -46,7 +46,8 @@ pub mod auto_redeeming;
     feature = "strategy-auto-funding",
     feature = "strategy-auto-redeeming",
     feature = "strategy-closure-finalizer",
-    feature = "strategy-pix"
+    feature = "strategy-pix-test",
+    feature = "strategy-pix-curvy"
 ))]
 mod chain_aware;
 #[cfg(feature = "strategy-closure-finalizer")]
