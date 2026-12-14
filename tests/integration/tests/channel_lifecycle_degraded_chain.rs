@@ -265,6 +265,14 @@ async fn strategy_should_resume_writing_when_the_chain_reports_ready_again(fixtu
     // out of it and reports `Degraded` for that reason, which would hide the state this test looks for.
     let mut cfg = degraded_chain_config();
     cfg.population.target_open_channels = 1;
+    // `degraded_chain_config` only shrinks `initial_capacity`; `lower_capacity_threshold` stays at its
+    // (far larger) production default, so the channel this test opens reads as below it on the very next
+    // tick. The fund pass then chases the also-default, far larger `topup_capacity`, which this Safe can
+    // never afford, and reports `Degraded` again for that unrelated reason — racing this test's own
+    // poll for "resumed". Zero disables the fund pass's lower-threshold check entirely (a zero capacity
+    // resolves to a zero balance, which nothing can read as still needing a top-up), so this test is left
+    // to observe only the recovery it names.
+    cfg.funding.lower_capacity_threshold = ByteSize::b(0);
     let running = start(&fixture, &source, &[], &relays, cfg, Fault::None, degraded()).await?;
 
     tokio::time::sleep(TICK * 10).await;
@@ -287,7 +295,7 @@ async fn strategy_should_resume_writing_when_the_chain_reports_ready_again(fixtu
     let state = running.state.clone();
     poll_until("strategy reports running again", timeouts.action, TICK, || {
         let state = state.clone();
-        async move { Ok((state.load(Ordering::Relaxed) != StrategyState::Degraded).then_some(())) }
+        async move { Ok((state.load(Ordering::Relaxed) == StrategyState::Running).then_some(())) }
     })
     .await?;
 
