@@ -18,10 +18,7 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -47,20 +44,27 @@ fn state_for(status: &ComponentStatus) -> StrategyState {
     }
 }
 
-/// Polls `fut` only while `open` is set, and is woken through `waker` when it opens.
-struct Gated<'a> {
+/// Polls `fut` only while the chain reports `Ready` (or `pauses` is off), reading that status
+/// fresh on every poll rather than trusting a periodic sample. [`ChainAware::run`]'s mirror loop
+/// only owns the 1-second-stale view a sampled flag would give `Gated`: a balance-decrease event
+/// delivered between two samples would otherwise be admitted on a status already superseded by a
+/// degraded one. The mirror still wakes a blocked `Gated` through `waker` once it observes
+/// recovery, for the case where nothing else would.
+struct Gated<'a, N> {
     fut: Pin<Box<dyn Future<Output = crate::errors::Result<()>> + Send + 'a>>,
-    open: Arc<AtomicBool>,
+    node: Arc<N>,
+    pauses: bool,
     waker: Arc<AtomicWaker>,
 }
 
-impl Future for Gated<'_> {
+impl<N: HasChainApi> Future for Gated<'_, N> {
     type Output = crate::errors::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Registered before the flag is read, so an opening between the two cannot be missed.
+        // Registered before the status is read, so a recovery between the two cannot be missed:
+        // the mirror loop's next sample still wakes this task to retry the now-live check.
         self.waker.register(cx.waker());
-        if !self.open.load(Ordering::Acquire) {
+        if self.pauses && !HasChainApi::status(&*self.node).is_ready() {
             return Poll::Pending;
         }
         self.fut.as_mut().poll(cx)
@@ -162,13 +166,15 @@ where
 {
     async fn run(&mut self) -> crate::errors::Result<()> {
         let pauses = self.pauses;
-        let open = Arc::new(AtomicBool::new(!pauses || HasChainApi::status(&*self.node).is_ready()));
         let waker = Arc::new(AtomicWaker::new());
 
         let mirror = {
             let (node, state, inner_state) = (self.node.clone(), self.state.clone(), self.inner_state.clone());
-            let (open, waker) = (open.clone(), waker.clone());
+            let waker = waker.clone();
             let poll_interval = self.poll_interval;
+            // Local to this loop, not shared with `Gated`: tracks only whether to log a
+            // transition and wake a blocked `Gated`, never whether to admit work.
+            let mut was_running = !pauses || HasChainApi::status(&*node).is_ready();
             async move {
                 let mut ticks = futures_time::stream::interval(poll_interval.into());
                 while ticks.next().await.is_some() {
@@ -180,7 +186,8 @@ where
                         Ordering::Relaxed,
                     );
 
-                    if open.swap(runs, Ordering::AcqRel) != runs {
+                    if was_running != runs {
+                        was_running = runs;
                         if runs {
                             tracing::info!("chain is ready again; resuming the strategy");
                             waker.wake();
@@ -194,7 +201,8 @@ where
 
         let gated = Gated {
             fut: self.inner.run(),
-            open,
+            node: self.node.clone(),
+            pauses,
             waker,
         };
         futures::pin_mut!(mirror);
@@ -254,6 +262,34 @@ mod tests {
                 self.steps.fetch_add(1, Ordering::Relaxed);
                 futures_time::task::sleep(Duration::from_millis(5).into()).await;
             }
+        }
+
+        fn state_handle(&self) -> Arc<AtomicStrategyState> {
+            self.state.clone()
+        }
+    }
+
+    /// Does one step of work each time `tx` wakes it, independently of the mirror's own poll
+    /// tick — so a test can simulate an event arriving between two status samples.
+    struct EventDriven {
+        rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        steps: Arc<AtomicUsize>,
+        state: Arc<AtomicStrategyState>,
+    }
+
+    impl std::fmt::Display for EventDriven {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "EventDriven")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Strategy for EventDriven {
+        async fn run(&mut self) -> crate::errors::Result<()> {
+            while self.rx.recv().await.is_some() {
+                self.steps.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
         }
 
         fn state_handle(&self) -> Arc<AtomicStrategyState> {
@@ -418,6 +454,68 @@ mod tests {
             StrategyState::Failed,
             "a ready chain must not hide the strategy's own state"
         );
+        task.abort();
+        Ok(())
+    }
+
+    /// A sampled `open` flag can be up to one `poll_interval` stale: new work (an event) arriving
+    /// just after the chain degrades, but before the next sample, must still be refused.
+    #[tokio::test]
+    async fn chain_aware_should_read_live_status_before_admitting_new_work() -> anyhow::Result<()> {
+        let keys = ChainKeypair::from_secret(&hex!(
+            "492057cf93e99b31d2a85bc5e98a9c3aa0021feec52c227cc8170e8f7d047775"
+        ))?;
+        let module = Address::from([7u8; 20]);
+        let client = BlokliTestStateBuilder::default()
+            .with_hopr_network_chain_info("piz-palu-staging")
+            .build_dynamic_client(module);
+        let connector = Arc::new(create_test_blokli_connector(&keys, client, module).await?);
+        let node = Arc::new(LifecycleNode::new(connector));
+        let status = node.chain_status();
+        status.set(ComponentStatus::Ready);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let inner_state = Arc::new(AtomicStrategyState::new(StrategyState::Running));
+        let mut strategy = ChainAware::new(
+            EventDriven {
+                rx,
+                steps: steps.clone(),
+                state: inner_state,
+            },
+            node,
+        )
+        .with_poll_interval(POLL);
+
+        let task = tokio::spawn(async move {
+            let _ = strategy.run().await;
+        });
+
+        // Let the strategy admit and park waiting on `rx` while the chain is still ready.
+        tokio::time::sleep(POLL / 2).await;
+
+        // The chain degrades, then (well inside the sampling window) an event arrives that
+        // would have been safe to admit a moment ago.
+        status.set(degraded());
+        tx.send(())?;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        assert_eq!(
+            steps.load(Ordering::Relaxed),
+            0,
+            "a live status read must refuse work queued right after the chain degrades, \
+             not the last sampled one"
+        );
+
+        // Recovery: the queued event is still there, and the timer wakes the runner to retry.
+        status.reset();
+        tokio::time::sleep(POLL * 5).await;
+        assert_eq!(
+            steps.load(Ordering::Relaxed),
+            1,
+            "the buffered work runs once the chain is ready again"
+        );
+
         task.abort();
         Ok(())
     }
