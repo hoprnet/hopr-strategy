@@ -170,6 +170,11 @@ where
     /// Logs one summary line for the tick and returns it.
     #[tracing::instrument(name = "closure_finalizer::tick", level = "debug", skip_all)]
     async fn on_tick(&self) -> errors::Result<TickSummary> {
+        // Captured once, here: the scan can await a close for a while (and `ChainAware` can
+        // pause it mid-scan), so the watermark this tick records must be when its query started,
+        // not whenever it happens to finish — recording the later time would retire a channel
+        // that became due during that gap before the next scan's widened window could catch it.
+        let scan_started_at = Instant::now();
         let now = Utc::now();
         let since_last_scan = self.last_scan.lock().elapsed();
         // Widened by however long it has been since the last scan actually ran, so a gap (a
@@ -208,8 +213,9 @@ where
         }
 
         // Only now, having actually scanned: a read failure above returns before this, leaving
-        // the window wide for the retry instead of wrongly marking the gap as covered.
-        *self.last_scan.lock() = Instant::now();
+        // the window wide for the retry instead of wrongly marking the gap as covered. The
+        // stored value is when the scan started, not now — see `scan_started_at` above.
+        *self.last_scan.lock() = scan_started_at;
         summary.log(self.cfg.max_closure_overdue);
         Ok(summary)
     }
@@ -428,6 +434,58 @@ mod tests {
                 failed: 0
             },
             "a channel due since the last scan must be finalized even once older than max_closure_overdue"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, CodeRabbit): the watermark a scan records must be when its own query
+    /// started, not whenever the scan happens to finish — a scan can await a close for a while,
+    /// and recording the later time would let a channel that became due during that wait fall
+    /// outside every later scan's widened window before this strategy ever got a chance at it.
+    #[tokio::test]
+    async fn test_last_scan_records_when_the_scan_started_not_when_it_finished() -> anyhow::Result<()> {
+        let channel = ChannelEntry::builder()
+            .between(*ALICE, *DAVE)
+            .amount(10)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                SystemTime::now().sub(Duration::from_millis(50)),
+            ))
+            .epoch(1)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            // The close this scan submits takes a while to confirm, simulating a scan that awaits
+            // for a measurable stretch of real time before it finishes.
+            .with_tx_simulation_delay(Duration::from_millis(300));
+
+        let chain_connector =
+            Arc::new(create_test_blokli_connector(&ALICE_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+
+        let strat = ClosureFinalizerStrategyInner {
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            cfg: ClosureFinalizerStrategyConfig::default(),
+            interval: Duration::from_secs(60),
+            last_scan: Mutex::new(Instant::now()),
+        };
+
+        let before = Instant::now();
+        strat.on_tick().await?;
+        let recorded = *strat.last_scan.lock();
+
+        assert!(
+            recorded.duration_since(before) < Duration::from_millis(150),
+            "last_scan must record when the scan started ({:?} after it began), not its ~300ms-slow close finishing",
+            recorded.duration_since(before)
         );
 
         Ok(())
