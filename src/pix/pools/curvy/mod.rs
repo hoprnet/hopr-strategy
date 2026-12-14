@@ -1559,6 +1559,17 @@ where
         pool.start_reconciliation();
         Ok(pool)
     }
+
+    /// The pool's own Blokli client as a
+    /// [`SweepGasPriceSource`](crate::pix::strategy::SweepGasPriceSource), for a gas-aware sweep
+    /// deferral ([`PixStrategyConfig::sweep_gas_deferral`](crate::pix::strategy::PixStrategyConfig::sweep_gas_deferral)).
+    ///
+    /// Wraps the very client the pool reads and submits through, so the price comes from the same
+    /// endpoint — and through the same DNS override — rather than from a second connection that
+    /// might see a different chain.
+    pub fn sweep_gas_price_source(&self) -> Arc<dyn crate::pix::strategy::SweepGasPriceSource> {
+        self.adapter.sweep_gas_price_source()
+    }
 }
 
 impl<N, I, A, S> CurvyDepositPool<N, I, A, S>

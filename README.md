@@ -122,6 +122,30 @@ so the first deposit does not wait for a shield and a commitment round. The plai
 threshold when `min_available ≤ top_up − fee`; keep it at or below half of `top_up` for that to hold for any fee under half of `top_up` (a
 recommendation — above it a cycle can take a second top-up, and no more than two).
 
+### Deferring sweeps while gas is expensive
+
+A recovered deposit is swept to the Exit's Safe whenever its buffer period ends. That is not urgent, and on Gnosis a gas spike can make a
+sweep cost more than it is worth, so an Exit may hold it back until gas falls:
+
+```yaml
+sweep_gas_deferral:
+  max_gas_price_gwei: 30 # defer while gas is strictly above this; required
+  max_deferral: 30m # the longest the oldest held-back key waits (default 30m)
+  max_batch: 10 # hold back at most this many keys (default 10)
+  recheck_period: 60s # how often the price is re-read (default 60s, never above max_deferral)
+```
+
+The price is read from Blokli every `recheck_period` by a task of its own, so the event loop never waits on it, and a reading at or below
+the threshold ends the wait immediately. An unreadable price sweeps: an endpoint outage must not hold funds. `max_batch` caps how many keys
+are held back — a sweep sends one transaction per key, so the key that reaches the limit is swept at whatever gas costs — and `max_deferral`
+bounds how long a quiet Exit waits. Only a newly recovered key re-arms the debounce, so a busy event stream cannot postpone either limit.
+Shutdown always sweeps everything.
+
+The stanza needs `pix_recovery_db_path`: a held-back key lives in memory until gas falls, and only the recovery store brings it back after a
+restart. It is refused without one, and refused by a builder that has no client to read the price from — `build_curvy` and
+`build_non_anonymous_with_client` supply one from their own client, and a pool passed to `build_with_pool` needs
+`with_sweep_gas_price_source`.
+
 Enabling `strategy-pix` alone gives the engine without a pool, for a consumer supplying its own.
 
 ## License

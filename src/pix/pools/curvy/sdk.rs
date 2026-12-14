@@ -1596,6 +1596,15 @@ impl<C> RsSdkCurvyAdapter<C>
 where
     C: BlokliQueryClient + Send + Sync + 'static,
 {
+    /// This adapter's Blokli client as a
+    /// [`SweepGasPriceSource`](crate::pix::strategy::SweepGasPriceSource).
+    ///
+    /// The same `Arc` the rest of the adapter reads through, so a gas-aware sweep deferral sees the
+    /// price over the pool's own endpoint and DNS override rather than a second connection.
+    pub(super) fn sweep_gas_price_source(&self) -> Arc<dyn crate::pix::strategy::SweepGasPriceSource> {
+        Arc::new(crate::pix::strategy::BlokliSweepGasPrice::new(Arc::clone(&self.blokli)))
+    }
+
     /// Creates the bridge, loading — or generating and persisting — the node's Curvy identity.
     pub fn new(
         blokli: Arc<C>,
