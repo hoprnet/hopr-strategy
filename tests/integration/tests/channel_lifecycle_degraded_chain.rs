@@ -404,7 +404,8 @@ async fn strategy_should_finalize_the_same_channel_across_a_degraded_to_ready_tr
     // its lease.
     cfg.funding.topup_capacity = ByteSize::b(u64::MAX);
     cfg.finalizer.enabled = true;
-    cfg.finalizer.max_closure_overdue = Duration::from_secs(600);
+    // Finalize as soon as the notice period's own deadline passes, with no further wait.
+    cfg.finalizer.max_closure_overdue = Duration::ZERO;
 
     let running = start(
         &fixture,
