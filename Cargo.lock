@@ -4207,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "12.1.1"
+version = "13.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

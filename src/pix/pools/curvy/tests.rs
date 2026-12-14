@@ -3369,6 +3369,16 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayAttemptLimit.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityPending.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityUnavailable("rpc".into()).into()),
+        // A rebuild refused by the fee cap waits for lower gas or a higher cap, like the other
+        // pending classes.
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                fee: 20,
+                allocation: 10,
+                max_bps: 5_000,
+            }
+            .into(),
+        ),
     ] {
         assert!(pending.is_reconciliation_pending(), "{pending}");
         // The class survives the conversion into `StrategyError`, which is what the flush sees.
@@ -3756,6 +3766,26 @@ fn the_vault_token_is_unset_unless_the_file_states_it() -> anyhow::Result<()> {
     // Ids start at 1 (the vault's native currency), so 0 names nothing.
     let zero: CurvyDepositPoolConfig = serde_json::from_str(r#"{"token":0}"#)?;
     assert!(StrategyError::validate_config(&zero).is_err());
+    Ok(())
+}
+
+/// A relayed allocation's fee note may cost at most half the allocation by default; a file may
+/// raise or lower the cap, but not to zero or above the whole allocation.
+#[test]
+fn the_relay_fee_cap_defaults_to_half_and_validation_bounds_it() -> anyhow::Result<()> {
+    assert_eq!(CurvyDepositPoolConfig::default().max_relay_fee_bps, 5_000);
+    let unstated: CurvyDepositPoolConfig = serde_json::from_str(r#"{"blokli_url":"http://127.0.0.1:8080/"}"#)?;
+    assert_eq!(unstated.max_relay_fee_bps, 5_000);
+    StrategyError::validate_config(&unstated)?;
+
+    for (bps, valid) in [(0_u32, false), (1, true), (10_000, true), (10_001, false)] {
+        let cfg: CurvyDepositPoolConfig = serde_json::from_str(&format!(r#"{{"max_relay_fee_bps":{bps}}}"#))?;
+        assert_eq!(
+            StrategyError::validate_config(&cfg).is_ok(),
+            valid,
+            "max_relay_fee_bps {bps}"
+        );
+    }
     Ok(())
 }
 

@@ -342,6 +342,10 @@ fn default_direct_shield_settle_grace() -> Duration {
     sdk::DEFAULT_SHIELD_SETTLE_GRACE
 }
 
+fn default_max_relay_fee_bps() -> u32 {
+    sdk::DEFAULT_MAX_RELAY_FEE_BPS
+}
+
 fn default_operator_key_env() -> String {
     "HOPRD_CURVY_OPERATOR_PRIVATE_KEY".to_owned()
 }
@@ -469,6 +473,20 @@ pub struct CurvyDepositPoolConfig {
     #[serde(with = "humantime_serde", default = "default_direct_shield_settle_grace")]
     #[validate(custom(function = "validate_min_1sec"))]
     pub direct_shield_settle_grace: Duration,
+
+    /// The most a relayed allocation's relayer fee note may be worth, in basis points of the
+    /// allocation total. Default: 5 000, so the note costs at most half the allocation.
+    ///
+    /// The note is paid out of the same vault inputs as the allocation, so a gas spike prices it
+    /// against the client's float. A note above this share fails a fresh allocation before anything
+    /// is built or submitted, with an error that proves the call moved no funds. A pending
+    /// aggregation whose rebuild the cap refuses stays journalled and reads as reconciliation
+    /// pending: later deposits wait and retry once the gas price falls or this is raised. Raise it
+    /// to relay allocations whose size is close to the note's.
+    #[default(default_max_relay_fee_bps())]
+    #[serde(default = "default_max_relay_fee_bps")]
+    #[validate(range(min = 1, max = 10_000))]
+    pub max_relay_fee_bps: u32,
 
     /// The Curvy vault token id of wxHOPR. Default: unset, and the pool resolves it through
     /// Blokli. Overridden by [`TOKEN_ENV`].
@@ -771,6 +789,7 @@ impl CurvyDepositPoolError {
                         | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityPending
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(_)
+                        | sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh { .. }
                 )
             ),
             _ => false,
@@ -942,6 +961,18 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             }
             Some(sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason)) => CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason.clone()).into(),
+            ),
+            Some(sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                fee,
+                allocation,
+                max_bps,
+            }) => CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::RelayFeeTooHigh {
+                    fee: *fee,
+                    allocation: *allocation,
+                    max_bps: *max_bps,
+                }
+                .into(),
             ),
             _ => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{error}")),
         },
@@ -1379,7 +1410,8 @@ where
             RsSdkCurvyAdapterConfig::new(operator_key, token.clone())
                 .with_modes(cfg.shielding, cfg.submission, cfg.relayer_url.clone())
                 .with_note_source(cfg.note_source, cfg.curvy_indexer_url.clone())
-                .with_direct_shield_settle_grace(cfg.direct_shield_settle_grace),
+                .with_direct_shield_settle_grace(cfg.direct_shield_settle_grace)
+                .with_max_relay_fee_bps(cfg.max_relay_fee_bps),
             safe_funder(node.chain_api().clone()),
             match cfg.shielding {
                 CurvyShielding::Direct => Some(safe_direct_shielder(node.chain_api().clone())),
