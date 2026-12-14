@@ -4046,8 +4046,8 @@ mod tests {
 
         assert!(
             inner.close_in_flight.is_empty(),
-            "the pause must not let a stale pre-pause streak combine with one post-recovery \
-             disconnect to close a channel whose peer was connected the whole time it was paused"
+            "the pause must not let a stale pre-pause streak combine with one post-recovery disconnect to close a \
+             channel whose peer was connected the whole time it was paused"
         );
         Ok(())
     }

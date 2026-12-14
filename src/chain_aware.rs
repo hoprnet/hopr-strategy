@@ -503,8 +503,7 @@ mod tests {
         assert_eq!(
             steps.load(Ordering::Relaxed),
             0,
-            "a live status read must refuse work queued right after the chain degrades, \
-             not the last sampled one"
+            "a live status read must refuse work queued right after the chain degrades, not the last sampled one"
         );
 
         // Recovery: the queued event is still there, and the timer wakes the runner to retry.
