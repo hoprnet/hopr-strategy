@@ -719,11 +719,12 @@ impl PixStrategy {
     /// sent.
     ///
     /// The pool needs one more thing the config cannot carry: a Blokli endpoint that exposes the
-    /// Curvy deployment (`pool_cfg.blokli_url`). Under `submission: operator` it additionally
-    /// needs the Curvy operator key, read from the environment variable named by
-    /// `pool_cfg.operator_key_env` and checked here, so a build that would fail at the first
-    /// deposit fails at startup instead. A relayed node needs no such key. See
-    /// [`crate::pix::pools::curvy`] for the rest of the runtime requirements.
+    /// Curvy deployment (`pool_cfg.blokli_url`). Under `submission: operator`, or with
+    /// `withdrawal_submission: operator`, it additionally needs the Curvy operator key, read from
+    /// the environment variable named by `pool_cfg.operator_key_env` and checked here, so a build
+    /// that would fail at the first deposit fails at startup instead. A node that relays both
+    /// needs no such key. See [`crate::pix::pools::curvy`] for the rest of the runtime
+    /// requirements.
     ///
     /// # Examples
     ///

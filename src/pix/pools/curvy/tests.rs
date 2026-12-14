@@ -3687,6 +3687,162 @@ fn relaying_requires_a_relayer_url_and_self_submission_does_not() -> anyhow::Res
         ..Default::default()
     };
     validate_mode_requirements(&self_submitted)?;
+
+    // A withdrawal-only mode counts too, in both directions: a pool whose allocations are
+    // self-submitted still needs somewhere to relay its withdrawals, and one whose withdrawals
+    // are self-submitted still relays its allocations.
+    let entry_with_relayed_withdrawals = CurvyDepositPoolConfig {
+        submission: CurvySubmission::Operator,
+        withdrawal_submission: Some(CurvySubmission::Relayer),
+        ..Default::default()
+    };
+    let error = validate_mode_requirements(&entry_with_relayed_withdrawals)
+        .expect_err("a relayed withdrawal needs a URL as much as a relayed allocation");
+    assert!(error.to_string().contains("relayer_url"), "{error}");
+
+    let exit_with_relayed_allocations = CurvyDepositPoolConfig {
+        relayer_url: Some("https://api.curvy.box".parse()?),
+        withdrawal_submission: Some(CurvySubmission::Operator),
+        ..Default::default()
+    };
+    validate_mode_requirements(&exit_with_relayed_allocations)?;
+
+    // Nothing relayed at all: no URL needed, whichever way round the two modes are set.
+    let fully_self_submitted = CurvyDepositPoolConfig {
+        submission: CurvySubmission::Operator,
+        withdrawal_submission: Some(CurvySubmission::Operator),
+        ..Default::default()
+    };
+    validate_mode_requirements(&fully_self_submitted)?;
+    Ok(())
+}
+
+/// The withdrawal-only mode is unset unless the file (or the environment) says otherwise, and
+/// unset means "follow `submission`" — an existing configuration keeps its behaviour exactly.
+#[test]
+fn the_withdrawal_mode_is_unset_unless_stated_and_then_inherits_submission() -> anyhow::Result<()> {
+    assert_eq!(CurvyDepositPoolConfig::default().withdrawal_submission, None);
+
+    let unstated: CurvyDepositPoolConfig = serde_json::from_str(r#"{"blokli_url":"http://127.0.0.1:8080/"}"#)?;
+    assert_eq!(unstated.withdrawal_submission, None);
+    assert_eq!(
+        unstated.effective_withdrawal_submission(),
+        unstated.submission,
+        "unset inherits"
+    );
+    StrategyError::validate_config(&unstated)?;
+
+    let exit: CurvyDepositPoolConfig = serde_json::from_str(r#"{"withdrawal_submission":"operator"}"#)?;
+    assert_eq!(exit.withdrawal_submission, Some(CurvySubmission::Operator));
+    assert_eq!(
+        exit.submission,
+        CurvySubmission::Relayer,
+        "allocations keep their own mode"
+    );
+    assert_eq!(exit.effective_withdrawal_submission(), CurvySubmission::Operator);
+    assert_eq!(
+        serde_json::from_str::<CurvyDepositPoolConfig>(&serde_json::to_string(&exit)?)?,
+        exit,
+        "a stated mode survives a round trip"
+    );
+    assert!(
+        serde_json::from_str::<CurvyDepositPoolConfig>(r#"{"withdrawal_submission":"relayed"}"#).is_err(),
+        "an unknown mode is refused"
+    );
+    Ok(())
+}
+
+/// `HOPRD_CURVY_WITHDRAWAL_SUBMISSION` sets the mode the same way the file does, which is what a
+/// harness that can only write the plain pool's stanza relies on.
+///
+/// The lookup is injected rather than read from the process environment — the same reason
+/// `PixStrategyConfig::pix_recovery_password_with` exists: a test that writes `HOPRD_CURVY_*` is a
+/// test every other test building a pool runs against too.
+#[test]
+fn the_withdrawal_mode_can_be_set_from_the_environment() -> anyhow::Result<()> {
+    assert_eq!(super::WITHDRAWAL_SUBMISSION_ENV, "HOPRD_CURVY_WITHDRAWAL_SUBMISSION");
+
+    let mut cfg = CurvyDepositPoolConfig::default();
+    super::apply_withdrawal_submission_override(&mut cfg, Some("operator"))?;
+    assert_eq!(cfg.withdrawal_submission, Some(CurvySubmission::Operator));
+    assert_eq!(cfg.effective_withdrawal_submission(), CurvySubmission::Operator);
+    assert_eq!(cfg.submission, CurvySubmission::Relayer, "the other mode is untouched");
+
+    // Unset leaves whatever the file said.
+    super::apply_withdrawal_submission_override(&mut cfg, None)?;
+    assert_eq!(cfg.withdrawal_submission, Some(CurvySubmission::Operator));
+
+    // An unusable value is refused rather than ignored.
+    let mut fresh = CurvyDepositPoolConfig::default();
+    assert!(super::apply_withdrawal_submission_override(&mut fresh, Some("relayed")).is_err());
+    assert_eq!(fresh.withdrawal_submission, None);
+    Ok(())
+}
+
+/// The operator key is required by the withdrawal mode too: an Exit that relays its allocations
+/// and self-submits its withdrawals signs them with that key, so a pool built without it would
+/// fail its first sweep instead of its startup.
+#[tokio::test]
+async fn an_exit_that_self_submits_withdrawals_needs_the_operator_key() -> anyhow::Result<()> {
+    let state = tempfile::tempdir()?;
+    let cfg = CurvyDepositPoolConfig {
+        relayer_url: Some("http://127.0.0.1:1/".parse()?),
+        withdrawal_submission: Some(CurvySubmission::Operator),
+        // Nothing sets this one, and nothing should: the test asserts the refusal names it.
+        operator_key_env: "HOPRD_TEST_UNSET_CURVY_OPERATOR_KEY".to_owned(),
+        state_path: Some(state.path().join("curvy.redb")),
+        token: Some(2),
+        ..Default::default()
+    };
+    let error = match CurvyDepositPool::new(test_node().await?, cfg, TEST_PASSWORD) {
+        Ok(_) => panic!("a self-submitted withdrawal without the operator key must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("HOPRD_TEST_UNSET_CURVY_OPERATOR_KEY"),
+        "the refusal has to name the variable: {error}"
+    );
+    Ok(())
+}
+
+/// The withdrawal mode reaches the adapter, and the relayer client is built for it alone.
+///
+/// `submission: operator` with a relayed withdrawal is the one combination where the client
+/// exists for withdrawals only, so a pool built this way proves the wiring either way round.
+#[test_log::test(tokio::test)]
+async fn a_pool_built_for_an_exit_wires_its_withdrawal_mode_and_relayer() -> anyhow::Result<()> {
+    // The key requirement is on the environment; the build takes its environment as a lookup, so
+    // this test supplies one instead of writing a process-global variable other tests would see.
+    const KEY_ENV: &str = "HOPRD_TEST_CURVY_EXIT_WIRING_KEY";
+    let key = format!("0x{}", "11".repeat(32));
+    let state = tempfile::tempdir()?;
+    let cfg = CurvyDepositPoolConfig {
+        submission: CurvySubmission::Operator,
+        withdrawal_submission: Some(CurvySubmission::Relayer),
+        relayer_url: Some("http://127.0.0.1:1/".parse()?),
+        operator_key_env: KEY_ENV.to_owned(),
+        state_path: Some(state.path().join("curvy.redb")),
+        token: Some(2),
+        ..Default::default()
+    };
+    let pool = CurvyDepositPool::build(test_node().await?, cfg, TEST_PASSWORD, None, |name| {
+        (name == KEY_ENV).then(|| key.clone())
+    })?;
+
+    assert_eq!(pool.adapter.config.submission, CurvySubmission::Operator);
+    assert_eq!(
+        pool.adapter.config.effective_withdrawal_submission(),
+        CurvySubmission::Relayer,
+        "the withdrawal mode reaches the adapter"
+    );
+    assert!(
+        pool.adapter.config.commits_locally(),
+        "commitments follow `submission`, not the withdrawal mode"
+    );
+    assert!(
+        pool.adapter.relay.is_some(),
+        "a relayed withdrawal needs the client even when allocations are self-submitted"
+    );
     Ok(())
 }
 

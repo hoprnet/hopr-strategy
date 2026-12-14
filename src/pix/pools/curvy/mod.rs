@@ -25,7 +25,7 @@
 //! | `DepositAddressReceived` | Exit | watches Blokli's note index with `v` until the allocation is committed and final |
 //! | `PrivateKeyRecovered` | Exit | withdraws the committed notes with the reconstructed key, to the Safe |
 //!
-//! ### Two independent choices
+//! ### Three independent choices
 //!
 //! How the float enters the pool and how proofs reach the chain are separate settings, because
 //! the Curvy relayer never handles deposits — a shield is a self-signed transaction either way.
@@ -34,10 +34,23 @@
 //! |---|---|---|
 //! | [`CurvyDepositPoolConfig::shielding`] | `direct` — the Safe shields through the shield router, no portal | `portal` — fund a deterministic entry portal, then deploy and shield it |
 //! | [`CurvyDepositPoolConfig::submission`] | `relayer` — hand proofs to Curvy's off-chain relayer | `operator` — sign and submit them here |
+//! | [`CurvyDepositPoolConfig::withdrawal_submission`] | unset — a withdrawal follows `submission` | `operator` (or `relayer`) — withdrawals only, set apart from allocations |
 //! | [`CurvyDepositPoolConfig::note_source`] | `blokli` — notes from Blokli's own Curvy index | `curvy_indexer` — notes from Curvy's shared indexer (`/sync`), see [`indexer`] |
 //!
 //! Both defaults describe a production deployment. The localcluster runs
 //! `submission: operator`, since it has no off-chain Curvy infrastructure at all.
+//!
+//! **An Exit should run `withdrawal_submission: operator`.** A withdrawal gains nothing from the
+//! relayer: the Exit is a public party, its destination is its own Safe, and after delivery it is
+//! not latency-sensitive. What it does gain is independence from the relayer's reimbursement. The
+//! vault pays a flat, admin-set `withdrawal` gas fee per token id, so a gas spike makes every
+//! relayed withdrawal a loss for the relayer — which then stops relaying them. A self-submitted
+//! withdrawal pays whatever the chain charges, out of the Exit's own xDAI, and cannot be starved
+//! by a relayer that has stopped. Allocations keep following [`CurvyDepositPoolConfig::submission`]
+//! and stay relayed: a self-submitted allocation pays gas from an account linkable to this node,
+//! which is exactly the correlation the shielded pool exists to prevent. Commitments also keep
+//! following `submission` (see below), and the operator key must be funded with xDAI when the
+//! effective withdrawal mode is `operator`.
 //!
 //! **A direct shield moves the float from the Safe straight into the vault.** The Safe, through its
 //! permission module, ERC-777-`send`s it to Curvy's shield router, whose `tokensReceived` hook
@@ -63,18 +76,18 @@
 //! * A **Blokli endpoint** ([`CurvyDepositPoolConfig::blokli_url`]) whose `chain_info` names the Curvy deployment
 //!   (`curvy_aggregator`, `curvy_vault`, `token`, `curvy_shield_router` for direct shielding, and
 //!   `curvy_portal_factory` where one exists) and that indexes Curvy notes. Reads go through it, and so do submissions
-//!   under `submission: operator`. It also answers which vault token id the Safe's token has, unless
-//!   [`CurvyDepositPoolConfig::token`] states it.
+//!   under `submission: operator` or `withdrawal_submission: operator`. It also answers which vault token id the Safe's
+//!   token has, unless [`CurvyDepositPoolConfig::token`] states it.
 //! * A **Curvy indexer endpoint** ([`CurvyDepositPoolConfig::curvy_indexer_url`]) under `note_source: curvy_indexer` —
 //!   the same gateway host as the relayer. Only notes are read from it; Blokli still serves everything else, and need
 //!   not have indexed Curvy at all.
-//! * A **relayer endpoint** ([`CurvyDepositPoolConfig::relayer_url`]) under `submission: relayer` — `https://api.curvy.box`
+//! * A **relayer endpoint** ([`CurvyDepositPoolConfig::relayer_url`]) when either effective mode is `relayer` — `https://api.curvy.box`
 //!   in production, `https://api.curvy.dev` for staging. No default: pointing a misconfigured node at a production
 //!   relayer is worse than refusing to start.
 //! * The **Curvy operator key**, from the environment variable named by [`CurvyDepositPoolConfig::operator_key_env`] —
-//!   **under `submission: operator` or `shielding: portal`**: portal deployment is always self-signed. A relayed node
-//!   using direct shielding needs no additional EVM key: the relayer submits, the batch-prover commits, and the shield
-//!   is signed by the node's existing chain key.
+//!   **under `submission: operator`, `withdrawal_submission: operator`, or `shielding: portal`**: portal deployment is
+//!   always self-signed. A node that relays everything and uses direct shielding needs no additional EVM key: the
+//!   relayer submits, the batch-prover commits, and the shield is signed by the node's existing chain key.
 //! * The Curvy **proving artifacts**: every allocation, commitment and withdrawal is a Groth16 proof made in-process,
 //!   and the SDK loads each circuit's zkey and witness graph from `CURVY_ZK_KEYS_DIR` (flat, one zkey and one
 //!   `*.signet.zst` graph per circuit, digest-checked; a `CURVY_*_ZKEY` / `CURVY_*_GRAPH` pair per circuit overrides
@@ -209,6 +222,13 @@ pub const INITIAL_FUNDING_ENV: &str = "HOPRD_CURVY_INITIAL_FUNDING";
 ///
 /// Accepts `relayer` or `operator`.
 pub const SUBMISSION_ENV: &str = "HOPRD_CURVY_SUBMISSION";
+
+/// Environment variable that overrides [`CurvyDepositPoolConfig::withdrawal_submission`].
+///
+/// Accepts `relayer` or `operator`. Present for the same reason as [`SUBMISSION_ENV`]: the
+/// localcluster harness writes the *plain* pool's config, so a Curvy-only YAML key is unreachable
+/// from there. Setting it to the empty string is refused like any other unknown value.
+pub const WITHDRAWAL_SUBMISSION_ENV: &str = "HOPRD_CURVY_WITHDRAWAL_SUBMISSION";
 
 /// Environment variable that overrides [`CurvyDepositPoolConfig::relayer_url`].
 pub const RELAYER_URL_ENV: &str = "HOPRD_CURVY_RELAYER_URL";
@@ -357,7 +377,7 @@ fn default_safe_multisend_address() -> Address {
     Address::from(SAFE_MULTI_SEND_ADDRESS)
 }
 
-/// Cross-field validation: relayed submission needs somewhere to submit to.
+/// Cross-field validation: every effective mode has what it needs to run.
 ///
 /// Deliberately **not** a `#[validate(schema(...))]` on the config struct, and this is load-
 /// bearing rather than stylistic. `hoprd` validates its whole configuration as it parses the
@@ -371,10 +391,16 @@ fn default_safe_multisend_address() -> Address {
 /// Called from `new` instead, once the overrides are in, so it judges the configuration the pool
 /// will actually run with rather than the one on disk.
 fn validate_mode_requirements(cfg: &CurvyDepositPoolConfig) -> Result<(), StrategyError> {
-    if cfg.submission == CurvySubmission::Relayer && cfg.relayer_url.is_none() {
+    // Either mode can put a proof in the relayer's hands: allocations and commitments through
+    // `submission`, withdrawals through `withdrawal_submission`. Both need somewhere to send it.
+    let withdrawal = cfg.effective_withdrawal_submission();
+    if (cfg.submission == CurvySubmission::Relayer || withdrawal == CurvySubmission::Relayer)
+        && cfg.relayer_url.is_none()
+    {
         return Err(StrategyError::InvalidConfiguration(format!(
-            "`submission: relayer` needs `relayer_url`; set it, or select `submission: operator` (or \
-             {SUBMISSION_ENV}=operator) to sign and submit from this node"
+            "`submission: relayer` or `withdrawal_submission: relayer` needs `relayer_url`; set it, or select \
+             `operator` for both (or {SUBMISSION_ENV}=operator and {WITHDRAWAL_SUBMISSION_ENV}=operator) to sign and \
+             submit from this node"
         )));
     }
     if cfg.note_source == CurvyNoteSource::CurvyIndexer && cfg.curvy_indexer_url.is_none() {
@@ -389,6 +415,22 @@ fn validate_mode_requirements(cfg: &CurvyDepositPoolConfig) -> Result<(), Strate
 fn validate_min_1sec(duration: &Duration) -> Result<(), validator::ValidationError> {
     if duration.as_secs() < 1 {
         return Err(validator::ValidationError::new("must be at least 1 second"));
+    }
+    Ok(())
+}
+
+/// Applies [`WITHDRAWAL_SUBMISSION_ENV`]'s value to `cfg`: `Some(raw)` sets the mode, `None`
+/// leaves it as the file stated.
+///
+/// Takes the value rather than reading the environment itself so the override is testable without
+/// mutating the process environment, which every other test building a pool would then see — the
+/// same reason `PixStrategyConfig::pix_recovery_password_with` takes its lookup.
+fn apply_withdrawal_submission_override(
+    cfg: &mut CurvyDepositPoolConfig,
+    raw: Option<&str>,
+) -> Result<(), StrategyError> {
+    if let Some(raw) = raw {
+        cfg.withdrawal_submission = Some(raw.parse()?);
     }
     Ok(())
 }
@@ -516,14 +558,33 @@ pub struct CurvyDepositPoolConfig {
     /// [`CurvySubmission::Operator`] is what a deployment without Curvy's off-chain services
     /// uses, the localcluster included; it is also what makes [`Self::operator_key_env`]
     /// mandatory.
+    ///
+    /// Governs allocations and the commitment of pending notes. Withdrawals follow it only when
+    /// [`Self::withdrawal_submission`] is unset.
     #[serde(default)]
     pub submission: CurvySubmission,
+
+    /// How withdrawals alone reach the chain. Default: unset, and a withdrawal follows
+    /// [`Self::submission`]. Overridden by [`WITHDRAWAL_SUBMISSION_ENV`].
+    ///
+    /// Set it to [`CurvySubmission::Operator`] on an Exit. A PIX withdrawal is public — the Exit
+    /// asks for it and its destination is the Exit's own Safe — so relaying buys no privacy, and
+    /// the vault's flat, admin-set gas reimbursement makes a relayed withdrawal a loss for the
+    /// relayer during a gas spike. Self-submitting pays the chain's price out of the operator
+    /// account's xDAI instead, which is why [`Self::operator_key_env`] becomes mandatory.
+    ///
+    /// Allocations and commitments are unaffected: they keep following [`Self::submission`], so
+    /// an Entry stays fully relayed with `withdrawal_submission: operator` and an Exit stays
+    /// relayed for its allocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal_submission: Option<CurvySubmission>,
 
     /// Base URL of the Curvy relayer — `https://api.curvy.box` in production,
     /// `https://api.curvy.dev` for staging. The service sits behind the gateway's `/relay`
     /// prefix, which the client appends; give the host only.
     ///
-    /// Required when [`Self::submission`] is [`CurvySubmission::Relayer`], and deliberately
+    /// Required when [`Self::submission`] or the effective
+    /// [`Self::withdrawal_submission`] is [`CurvySubmission::Relayer`], and deliberately
     /// without a default: silently pointing a misconfigured node at a production relayer is worse
     /// than refusing to start. Overridden by [`RELAYER_URL_ENV`].
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -556,6 +617,31 @@ pub struct CurvyDepositPoolConfig {
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_funding: Option<HoprBalance>,
+}
+
+impl CurvyDepositPoolConfig {
+    /// The mode that submits withdrawals: [`Self::withdrawal_submission`] when set, else
+    /// [`Self::submission`].
+    ///
+    /// The one place that answers the question, so that the pool's wiring and the adapter's
+    /// withdrawal path cannot disagree about it.
+    ///
+    /// ```
+    /// use hopr_strategy::pix::pools::curvy::{CurvyDepositPoolConfig, CurvySubmission};
+    ///
+    /// let inherited = CurvyDepositPoolConfig::default();
+    /// assert_eq!(inherited.effective_withdrawal_submission(), CurvySubmission::Relayer);
+    ///
+    /// let exit = CurvyDepositPoolConfig {
+    ///     withdrawal_submission: Some(CurvySubmission::Operator),
+    ///     ..Default::default()
+    /// };
+    /// assert_eq!(exit.effective_withdrawal_submission(), CurvySubmission::Operator);
+    /// assert_eq!(exit.submission, CurvySubmission::Relayer, "allocations stay relayed");
+    /// ```
+    pub fn effective_withdrawal_submission(&self) -> CurvySubmission {
+        self.withdrawal_submission.unwrap_or(self.submission)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,7 +1313,7 @@ where
     /// }
     /// ```
     pub fn new(node: Arc<N>, cfg: CurvyDepositPoolConfig, state_password: &str) -> Result<Self, StrategyError> {
-        Self::build(node, cfg, state_password, None)
+        Self::build(node, cfg, state_password, None, |name| std::env::var(name).ok())
     }
 
     /// Stops a closed Session's allocations before submission; without it a cancelled deposit runs to its end.
@@ -1281,14 +1367,18 @@ where
         state_password: &str,
         http: reqwest::Client,
     ) -> Result<Self, StrategyError> {
-        Self::build(node, cfg, state_password, Some(http))
+        Self::build(node, cfg, state_password, Some(http), |name| std::env::var(name).ok())
     }
 
+    /// [`Self::new`] and [`Self::with_http_client`] with the environment behind `env`, so a test
+    /// can supply an override without mutating the process environment — the same reason
+    /// `PixStrategyConfig::pix_recovery_password_with` takes its lookup.
     fn build(
         node: Arc<N>,
         mut cfg: CurvyDepositPoolConfig,
         state_password: &str,
         http: Option<reqwest::Client>,
+        env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, StrategyError> {
         // The pool never funds itself any more. Without `deny_unknown_fields` (see the config
         // docs) a leftover setting would be ignored without a word, and the first deposit would
@@ -1303,7 +1393,7 @@ where
         }
         #[allow(deprecated)]
         let leftover_env = INITIAL_FUNDING_ENV;
-        if std::env::var_os(leftover_env).is_some() {
+        if env(leftover_env).is_some() {
             tracing::warn!(
                 "{leftover_env} is no longer read: the pool never funds itself; configure the strategy's `funding` \
                  policy or fund the pool through the node API"
@@ -1311,26 +1401,27 @@ where
         }
         // Environment overrides are applied before validation, so an override that contradicts
         // the file is caught here rather than at the first deposit.
-        if let Ok(raw) = std::env::var(SHIELDING_ENV) {
+        if let Some(raw) = env(SHIELDING_ENV) {
             cfg.shielding = raw.parse()?;
         }
-        if let Ok(raw) = std::env::var(SUBMISSION_ENV) {
+        if let Some(raw) = env(SUBMISSION_ENV) {
             cfg.submission = raw.parse()?;
         }
-        if let Ok(raw) = std::env::var(RELAYER_URL_ENV) {
+        apply_withdrawal_submission_override(&mut cfg, env(WITHDRAWAL_SUBMISSION_ENV).as_deref())?;
+        if let Some(raw) = env(RELAYER_URL_ENV) {
             cfg.relayer_url = Some(Url::parse(&raw).map_err(|error| {
                 StrategyError::InvalidConfiguration(format!("{RELAYER_URL_ENV} must be a URL: {error}"))
             })?);
         }
-        if let Ok(raw) = std::env::var(NOTE_SOURCE_ENV) {
+        if let Some(raw) = env(NOTE_SOURCE_ENV) {
             cfg.note_source = raw.parse()?;
         }
-        if let Ok(raw) = std::env::var(INDEXER_URL_ENV) {
+        if let Some(raw) = env(INDEXER_URL_ENV) {
             cfg.curvy_indexer_url = Some(Url::parse(&raw).map_err(|error| {
                 StrategyError::InvalidConfiguration(format!("{INDEXER_URL_ENV} must be a URL: {error}"))
             })?);
         }
-        if let Ok(raw) = std::env::var(TOKEN_ENV) {
+        if let Some(raw) = env(TOKEN_ENV) {
             cfg.token = Some(raw.trim().parse().map_err(|error| {
                 StrategyError::InvalidConfiguration(format!("{TOKEN_ENV} must be a vault token id: {error}"))
             })?);
@@ -1339,12 +1430,17 @@ where
         // After the overrides, so an env-selected mode is judged rather than the file's default.
         validate_mode_requirements(&cfg)?;
 
-        // Portal deployment is self-signed even when proofs go through the relayer.
-        let operator_key = if cfg.submission == CurvySubmission::Operator || cfg.shielding == CurvyShielding::Portal {
-            std::env::var(&cfg.operator_key_env).map_err(|_| {
+        // Portal deployment is self-signed even when proofs go through the relayer, and a
+        // self-submitted withdrawal signs with the same key.
+        let withdrawal = cfg.effective_withdrawal_submission();
+        let operator_key = if cfg.submission == CurvySubmission::Operator
+            || withdrawal == CurvySubmission::Operator
+            || cfg.shielding == CurvyShielding::Portal
+        {
+            env(&cfg.operator_key_env).ok_or_else(|| {
                 StrategyError::InvalidConfiguration(format!(
-                    "environment variable {} must hold a valid Curvy signing key for operator submission or portal \
-                     shielding",
+                    "environment variable {} must hold a valid Curvy signing key for operator submission, \
+                     withdrawal_submission: operator, or portal shielding",
                     cfg.operator_key_env
                 ))
             })?
@@ -1373,11 +1469,27 @@ where
             Some(id) => VaultToken::configured(id),
             None => VaultToken::from_blokli(Arc::clone(&blokli)),
         };
+        // Built when either effective mode relays: `withdraw_notes` needs the client under a
+        // relayed withdrawal even when allocations are self-submitted, and allocations need it
+        // under a relayed `submission` even when withdrawals are not.
+        let relay = if cfg.submission == CurvySubmission::Relayer || withdrawal == CurvySubmission::Relayer {
+            let url = cfg
+                .relayer_url
+                .clone()
+                .expect("validated: `relayer_url` is required for relayed submission");
+            Some(Arc::new(match &http {
+                Some(http) => relayer::RelayClient::with_http_client(url, http.clone(), RELAYER_REQUEST_TIMEOUT),
+                None => relayer::RelayClient::new(url, RELAYER_REQUEST_TIMEOUT)?,
+            }))
+        } else {
+            None
+        };
         let mut adapter = RsSdkCurvyAdapter::new(
             Arc::clone(&blokli),
             cfg.blokli_url.to_string(),
             RsSdkCurvyAdapterConfig::new(operator_key, token.clone())
                 .with_modes(cfg.shielding, cfg.submission, cfg.relayer_url.clone())
+                .with_withdrawal_submission(cfg.withdrawal_submission)
                 .with_note_source(cfg.note_source, cfg.curvy_indexer_url.clone())
                 .with_direct_shield_settle_grace(cfg.direct_shield_settle_grace),
             safe_funder(node.chain_api().clone()),
@@ -1385,21 +1497,7 @@ where
                 CurvyShielding::Direct => Some(safe_direct_shielder(node.chain_api().clone())),
                 CurvyShielding::Portal => None,
             },
-            match cfg.submission {
-                CurvySubmission::Relayer => {
-                    let url = cfg
-                        .relayer_url
-                        .clone()
-                        .expect("validated: `relayer_url` is required for relayed submission");
-                    Some(Arc::new(match &http {
-                        Some(http) => {
-                            relayer::RelayClient::with_http_client(url, http.clone(), RELAYER_REQUEST_TIMEOUT)
-                        }
-                        None => relayer::RelayClient::new(url, RELAYER_REQUEST_TIMEOUT)?,
-                    }))
-                }
-                CurvySubmission::Operator => None,
-            },
+            relay,
             &state,
         )
         .map_err(StrategyError::other)?
@@ -1416,6 +1514,7 @@ where
             %token,
             shielding = ?cfg.shielding,
             submission = ?cfg.submission,
+            withdrawal_submission = ?withdrawal,
             relayer = cfg.relayer_url.as_ref().map(|url| url.to_string()),
             note_source = ?cfg.note_source,
             curvy_indexer = cfg.curvy_indexer_url.as_ref().map(|url| url.to_string()),
