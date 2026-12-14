@@ -9,7 +9,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
     ops::Sub,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::StreamExt;
@@ -18,6 +18,7 @@ use hopr_api::{
     node::HasChainApi,
     types::{internal::prelude::ChannelStatusDiscriminants, primitive::prelude::Utc},
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use validator::Validate;
@@ -111,6 +112,7 @@ impl ClosureFinalizerStrategy {
                 node: node.clone(),
                 cfg: self.cfg,
                 interval: self.interval,
+                last_scan: Mutex::new(Instant::now()),
             },
             node,
         )))
@@ -149,6 +151,11 @@ struct ClosureFinalizerStrategyInner<N: HasChainApi> {
     node: Arc<N>,
     cfg: ClosureFinalizerStrategyConfig,
     interval: Duration,
+    /// When a scan last actually ran. The window's lower bound never sits earlier than `now`
+    /// minus this elapsed time: a gap since (for example `ChainAware` pausing every tick while
+    /// the chain is not `Ready`) must not let a channel that became due for finalization during
+    /// it age out of every later scan before this strategy gets a chance to act on it.
+    last_scan: Mutex<Instant>,
 }
 
 impl<N> ClosureFinalizerStrategyInner<N>
@@ -164,13 +171,21 @@ where
     #[tracing::instrument(name = "closure_finalizer::tick", level = "debug", skip_all)]
     async fn on_tick(&self) -> errors::Result<TickSummary> {
         let now = Utc::now();
+        let since_last_scan = self.last_scan.lock().elapsed();
+        // Widened by however long it has been since the last scan actually ran, so a gap (a
+        // pause, a missed tick) cannot retire a channel's eligibility window before this
+        // strategy gets to look at it. Never narrower than the configured
+        // `max_closure_overdue`, so a channel the configured window alone would still catch
+        // isn't affected.
+        let window_start = now.sub(self.cfg.max_closure_overdue).min(now.sub(since_last_scan));
+
         let chain = self.node.chain_api();
         let mut outgoing_channels = chain
             .stream_channels(
                 ChannelSelector::default()
                     .with_source(*chain.me())
                     .with_allowed_states(&[ChannelStatusDiscriminants::PendingToClose])
-                    .with_closure_time_range(now.sub(self.cfg.max_closure_overdue)..=now),
+                    .with_closure_time_range(window_start..=now),
             )
             .map_err(|e| errors::StrategyError::Other(e.into()))?;
 
@@ -192,6 +207,9 @@ where
             }
         }
 
+        // Only now, having actually scanned: a read failure above returns before this, leaving
+        // the window wide for the retry instead of wrongly marking the gap as covered.
+        *self.last_scan.lock() = Instant::now();
         summary.log(self.cfg.max_closure_overdue);
         Ok(summary)
     }
@@ -329,6 +347,7 @@ mod tests {
             node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
             cfg,
             interval: Duration::from_secs(60),
+            last_scan: Mutex::new(Instant::now()),
         };
         let summary = strat.on_tick().await?;
         assert_eq!(
@@ -350,6 +369,66 @@ mod tests {
             .next()
             .timeout(futures_time::time::Duration::from_secs(2))
             .await?;
+
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): a closure that became due while the strategy
+    /// wasn't scanning (a pause, a missed tick) must not fall out of the window before the
+    /// next scan gets to see it. A channel whose closure time is already older than
+    /// `max_closure_overdue` by the time of the catch-up scan must still be finalized, as
+    /// long as it became due after the last scan that actually ran.
+    #[tokio::test]
+    async fn test_closure_due_since_the_last_scan_is_finalized_even_if_now_older_than_max_closure_overdue()
+    -> anyhow::Result<()> {
+        let max_closure_overdue = Duration::from_millis(50);
+
+        // Older than `max_closure_overdue`, so the unwidened window alone would exclude it.
+        let channel_to_be_closed = ChannelEntry::builder()
+            .between(*ALICE, *DAVE)
+            .amount(10)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                SystemTime::now().sub(Duration::from_millis(200)),
+            ))
+            .epoch(1)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*DAVE],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel_to_be_closed])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let chain_connector =
+            Arc::new(create_test_blokli_connector(&ALICE_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+
+        let cfg = ClosureFinalizerStrategyConfig { max_closure_overdue };
+
+        let strat = ClosureFinalizerStrategyInner {
+            node: Arc::new(ChainNode(Arc::clone(&chain_connector))),
+            cfg,
+            interval: Duration::from_secs(60),
+            // Predates the channel's closure time: nothing has been scanned since before it
+            // became due, as if a pause spanned the whole gap.
+            last_scan: Mutex::new(Instant::now().sub(Duration::from_millis(500))),
+        };
+
+        let summary = strat.on_tick().await?;
+        assert_eq!(
+            summary,
+            TickSummary {
+                due: 1,
+                submitted: 1,
+                failed: 0
+            },
+            "a channel due since the last scan must be finalized even once older than max_closure_overdue"
+        );
 
         Ok(())
     }
