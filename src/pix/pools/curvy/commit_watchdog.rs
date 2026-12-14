@@ -388,9 +388,9 @@ pub struct PreparedCommit {
 /// Why [`CommitProver::prepare`] did not return a proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrepareError {
-    /// At least one requested note is already in the committed tree. The batch is stale: re-check
+    /// The requested notes that are already in the committed tree. The batch is stale: re-check
     /// the note statuses and re-prove only what is still pending.
-    Stale,
+    Stale(Vec<String>),
     /// The proof could not be made.
     Failed(String),
 }
@@ -398,7 +398,7 @@ pub enum PrepareError {
 impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stale => write!(f, "the requested batch is already in the notes tree"),
+            Self::Stale(notes) => write!(f, "{} requested note(s) are already in the notes tree", notes.len()),
             Self::Failed(error) => write!(f, "{error}"),
         }
     }
@@ -707,8 +707,15 @@ where
         // commitment would fail on the duplicate leaf; report a stale batch so the caller can
         // drop it and re-prove the remainder.
         let requested = fields.iter().cloned().collect::<HashSet<_>>();
-        if leaves.iter().any(|leaf| requested.contains(leaf)) {
-            return Err(PrepareError::Stale);
+        let committed = leaves.iter().cloned().collect::<HashSet<_>>();
+        let stale = note_ids
+            .iter()
+            .zip(&fields)
+            .filter(|(_, field)| requested.contains(field) && committed.contains(field))
+            .map(|(note_id, _)| note_id.clone())
+            .collect::<Vec<_>>();
+        if !stale.is_empty() {
+            return Err(PrepareError::Stale(stale));
         }
         let cache = Arc::clone(&self.cache);
         // The tree rebuild and Groth16 proof are both CPU-heavy; one blocking worker keeps the
@@ -895,6 +902,10 @@ struct ActiveCommit {
     nonce: u64,
     fees: Fees,
     tx: SubmittedCommit,
+    /// Whether a transaction was ever broadcast or left ambiguous at `nonce` before this one.
+    /// `false` only for a fresh initial submission, so a `NotBroadcast` on the very first attempt
+    /// may clear the fee floor while a failed replacement must keep it.
+    had_prior_tx_at_nonce: bool,
 }
 
 /// What a status sweep found.
@@ -1023,7 +1034,7 @@ impl CommitWatchdog {
                 break;
             }
             let batch = check.pending.into_iter().take(MAX_NOTES_PER_PROOF).collect::<Vec<_>>();
-            match self.commit_batch(batch, &info).await? {
+            match self.commit_batch(batch, &info, &mut committed_by_others).await? {
                 BatchOutcome::CommittedByUs(notes) => committed_by_us += notes,
                 BatchOutcome::CommittedByOthers(notes) => committed_by_others += notes,
                 BatchOutcome::Retry => {
@@ -1066,7 +1077,10 @@ impl CommitWatchdog {
         let mut after = self.cursor.clone();
         let mut added = 0_usize;
         loop {
-            let page = self.pending_page(from_block, after.clone()).await?;
+            let (page, page_cursor) = self.pending_page(from_block, after.clone()).await?;
+            // Adopt the page's cursor before the empty-page check so a reorg recovery that found
+            // no notes also drops the orphaned block hash instead of retrying it forever.
+            after = page_cursor;
             if page.notes.is_empty() {
                 break;
             }
@@ -1100,7 +1114,8 @@ impl CommitWatchdog {
         Ok(())
     }
 
-    /// One pending-note page, recovering once from a cursor whose block a reorg replaced.
+    /// One pending-note page and the cursor to continue from, recovering once from a cursor whose
+    /// block a reorg replaced.
     ///
     /// This mirrors [`super::lifecycle`]'s `recovering_anchor`: an anchored cursor is refused
     /// after its block is reorganised away, so the retry drops the anchor and rescans a margin of
@@ -1110,9 +1125,9 @@ impl CommitWatchdog {
         &self,
         from_block: u64,
         after: Option<CurvyEventCursor>,
-    ) -> Result<PendingNotesPage, CommitWatchdogError> {
+    ) -> Result<(PendingNotesPage, Option<CurvyEventCursor>), CommitWatchdogError> {
         match self.index.pending_notes(from_block, after.clone(), PAGE_SIZE).await {
-            Ok(page) => Ok(page),
+            Ok(page) => Ok((page, after)),
             Err(error) => {
                 let Some(anchored) = after.as_ref().filter(|cursor| cursor.block_hash.is_some()) else {
                     return Err(CommitWatchdogError::Index(error));
@@ -1124,10 +1139,12 @@ impl CommitWatchdog {
                 let rewound = super::state::unanchored_before(anchored)
                     .map_err(|error| CommitWatchdogError::Index(error.to_string()))?;
                 let clamped = clamp_cursor(rewound, from_block)?;
-                self.index
-                    .pending_notes(from_block, clamped, PAGE_SIZE)
+                let page = self
+                    .index
+                    .pending_notes(from_block, clamped.clone(), PAGE_SIZE)
                     .await
-                    .map_err(CommitWatchdogError::Index)
+                    .map_err(CommitWatchdogError::Index)?;
+                Ok((page, clamped))
             }
         }
     }
@@ -1211,6 +1228,7 @@ impl CommitWatchdog {
         &mut self,
         batch: Vec<Candidate>,
         info: &CommitChainInfo,
+        committed_by_others: &mut usize,
     ) -> Result<BatchOutcome, CommitWatchdogError> {
         // Fees are known before proving, so a cap that the chain's suggestion already exceeds
         // costs no proof. A same-nonce replacement also outbids the last transaction we signed.
@@ -1238,6 +1256,7 @@ impl CommitWatchdog {
                 cap: self.config.fee_cap,
             });
         }
+        let had_prior_tx_at_nonce = self.last_signed.is_some_and(|(last_nonce, _)| last_nonce == nonce);
 
         let mut pending = batch;
         let mut prepared = None;
@@ -1248,12 +1267,27 @@ impl CommitWatchdog {
                 .collect::<Vec<_>>();
             let candidate = match self.prover.prepare(&note_ids).await {
                 Ok(candidate) => candidate,
-                Err(PrepareError::Stale) => {
+                Err(PrepareError::Stale(stale)) => {
+                    // Drop the notes the prover found in the committed tree, and re-check the rest:
+                    // the primary prover may have committed more than the proof noticed.
+                    let stale = stale
+                        .into_iter()
+                        .filter(|note_id| pending.iter().any(|candidate| candidate.note_id == *note_id))
+                        .collect::<HashSet<_>>();
+                    let committed = stale.len();
+                    if committed > 0 {
+                        *committed_by_others += committed;
+                        for note_id in &stale {
+                            self.candidates.remove(note_id);
+                        }
+                        pending.retain(|candidate| !stale.contains(&candidate.note_id));
+                    }
                     let check = self.check_statuses(&pending).await?;
                     if check.pending.is_empty() {
                         return Ok(BatchOutcome::CommittedByOthers(check.committed));
                     }
                     tracing::info!(
+                        committed,
                         remaining = check.pending.len(),
                         "the Curvy batch is already in the notes tree; re-proving the notes still pending"
                     );
@@ -1319,19 +1353,20 @@ impl CommitWatchdog {
                     nonce,
                     fees,
                     tx,
+                    had_prior_tx_at_nonce,
                 });
                 self.advance(info).await
             }
             Err(SubmitError::Ambiguous(error)) => {
-                // The transaction may be in the mempool. Re-read the chain's count and the note
-                // statuses instead of advancing the nonce on a guess.
+                // The transaction may be in the mempool. Record its fee floor before reading the
+                // chain count: a transient count failure must not lose the ambiguous fee.
+                self.last_signed = Some((nonce, fees));
                 let count = self
                     .chain
                     .transaction_count(self.sender)
                     .await
                     .map_err(CommitWatchdogError::Chain)?;
                 self.nonce = Some(count);
-                self.last_signed = Some((nonce, fees));
                 let check = self.check_statuses(&pending).await?;
                 tracing::warn!(
                     %error,
@@ -1345,12 +1380,7 @@ impl CommitWatchdog {
                     error,
                 })
             }
-            Err(SubmitError::Rejected(error)) => {
-                if self.last_signed.is_some_and(|(last_nonce, _)| last_nonce == nonce) {
-                    self.last_signed = None;
-                }
-                Err(CommitWatchdogError::Submitter(error))
-            }
+            Err(SubmitError::Rejected(error)) => Err(CommitWatchdogError::Submitter(error)),
         }
     }
 
@@ -1369,6 +1399,7 @@ impl CommitWatchdog {
                 let candidates = active.candidates.clone();
                 let prepared_root = active.prepared.current_notes_root.clone();
                 let prepared_index = active.prepared.current_note_index;
+                let had_prior_tx_at_nonce = active.had_prior_tx_at_nonce;
 
                 let status = self
                     .submitter
@@ -1389,9 +1420,12 @@ impl CommitWatchdog {
                         return Ok(BatchOutcome::CommittedByUs(candidates.len()));
                     }
                     CommitStatus::Reverted | CommitStatus::Dropped | CommitStatus::NotBroadcast => {
-                        // A revert means the bound root or index was stale. A dropped or refused
-                        // transaction never consumed its nonce and must not leave its fee pinned.
-                        if matches!(status, CommitStatus::Dropped | CommitStatus::NotBroadcast)
+                        // A revert means the bound root or index was stale. A first transaction
+                        // that was never broadcast did not establish a fee floor at this nonce, so
+                        // clear it. A dropped or refused replacement may still have an earlier
+                        // transaction live at the same nonce, so keep the floor.
+                        if matches!(status, CommitStatus::NotBroadcast)
+                            && !had_prior_tx_at_nonce
                             && self.last_signed.is_some_and(|(last_nonce, _)| last_nonce == nonce)
                         {
                             self.last_signed = None;
@@ -1571,6 +1605,7 @@ impl CommitWatchdog {
                     if let Some(active) = self.active.as_mut() {
                         active.tx = tx;
                         active.fees = bumped;
+                        active.had_prior_tx_at_nonce = true;
                     }
                     let wait = self.bump_wait(&fresh);
                     deadline = tokio::time::Instant::now() + wait;
@@ -1584,13 +1619,18 @@ impl CommitWatchdog {
                     );
                 }
                 Err(SubmitError::Ambiguous(error)) => {
+                    // The replacement may be in the mempool. Record its fee floor before reading
+                    // the chain count, and keep the old transaction's floor as a prior one.
+                    self.last_signed = Some((nonce, bumped));
+                    if let Some(active) = self.active.as_mut() {
+                        active.had_prior_tx_at_nonce = true;
+                    }
                     let count = self
                         .chain
                         .transaction_count(self.sender)
                         .await
                         .map_err(CommitWatchdogError::Chain)?;
                     self.nonce = Some(count);
-                    self.last_signed = Some((nonce, bumped));
                     let notes = candidates.len();
                     tracing::warn!(
                         %error,
@@ -1602,9 +1642,6 @@ impl CommitWatchdog {
                     return Ok(BatchOutcome::Ambiguous { notes, error });
                 }
                 Err(SubmitError::Rejected(error)) => {
-                    if self.last_signed.is_some_and(|(last_nonce, _)| last_nonce == nonce) {
-                        self.last_signed = None;
-                    }
                     return Err(CommitWatchdogError::Submitter(error));
                 }
             }
@@ -1654,12 +1691,20 @@ impl CommitWatchdog {
     }
 
     /// The fee pair for a bump: at least 12.5% over the active transaction and at least the
-    /// chain's current suggestion, so a spike is matched in one step. `None` means the raise
-    /// overflowed and must be treated as the cap.
+    /// chain's current suggestion, so a spike is matched in one step. The chain's suggestion is
+    /// capped first, otherwise a spike above the cap would skip a bump to the cap entirely. `None`
+    /// means the raise overflowed and must be treated as the cap.
     fn bumped_fees(&self, nonce: u64, chain_fees: Fees, active_fees: Fees) -> Option<Fees> {
         let floor = match self.last_signed {
             Some((last_nonce, last_fees)) if last_nonce == nonce => max_fees(active_fees, last_fees),
             _ => active_fees,
+        };
+        let chain_fees = Fees {
+            max_fee_per_gas: chain_fees.max_fee_per_gas.min(self.config.fee_cap),
+            max_priority_fee_per_gas: chain_fees
+                .max_priority_fee_per_gas
+                .min(self.config.fee_cap)
+                .min(chain_fees.max_fee_per_gas.min(self.config.fee_cap)),
         };
         bump_fees(floor).map(|bumped| max_fees(chain_fees, bumped))
     }
@@ -1692,6 +1737,7 @@ impl BatchOutcome {
     fn into_outcome(self) -> CommitOutcome {
         match self {
             Self::CommittedByUs(notes) => CommitOutcome::CommittedByUs { notes },
+            Self::CommittedByOthers(0) => CommitOutcome::NothingDue,
             Self::CommittedByOthers(notes) => CommitOutcome::CommittedByOthers { notes },
             Self::FeeCapReached { max_fee_per_gas, cap } => CommitOutcome::FeeCapReached { max_fee_per_gas, cap },
             Self::Ambiguous { notes, error } => CommitOutcome::AmbiguousSubmission { notes, error },
@@ -1743,8 +1789,8 @@ fn max_fees(left: Fees, right: Fees) -> Fees {
     }
 }
 
-/// Clamp a rewound cursor to the discovery floor. The cursor is exclusive, so a floor at
-/// `from_block` becomes `from_block - 1`.
+/// Clamp a rewound cursor to the discovery floor. The cursor is exclusive, so a cursor before the
+/// floor is dropped and the retry starts at the floor instead of inventing an earlier block.
 fn clamp_cursor(
     cursor: Option<CurvyEventCursor>,
     from_block: u64,
@@ -1757,11 +1803,7 @@ fn clamp_cursor(
         .0
         .parse::<u64>()
         .map_err(|error| CommitWatchdogError::Index(format!("invalid cursor block: {error}")))?;
-    if block < from_block {
-        Ok(Some(CurvyEventCursor::new(from_block.saturating_sub(1), 0, 0, 0)))
-    } else {
-        Ok(Some(cursor))
-    }
+    if block < from_block { Ok(None) } else { Ok(Some(cursor)) }
 }
 
 fn cursor_of(position: &CurvyEventPosition) -> CurvyEventCursor {
@@ -2020,7 +2062,8 @@ mod tests {
             let state = self.state.lock().expect("state").clone();
             self.batches.lock().expect("batches").push(note_ids.to_vec());
             if self.stale_once.swap(false, Ordering::SeqCst) {
-                return Err(PrepareError::Stale);
+                let stale = note_ids.iter().take(1).cloned().collect::<Vec<_>>();
+                return Err(PrepareError::Stale(stale));
             }
             if let Some(hook) = &self.on_prepare {
                 hook();
@@ -2047,6 +2090,10 @@ mod tests {
         FirstPendingThenConfirm,
         /// The first transaction is refused before broadcast, later ones confirm.
         FirstNotBroadcastThenConfirm,
+        /// The first transaction stays pending, the bump is refused, later ones confirm.
+        FirstPendingSecondNotBroadcastThenConfirm,
+        /// The first transaction stays pending, the bump is dropped, later ones confirm.
+        FirstPendingSecondDroppedThenConfirm,
     }
 
     #[derive(Clone, Debug)]
@@ -2063,6 +2110,9 @@ mod tests {
         nonce: Arc<AtomicU64>,
         script: StatusScript,
         ambiguous_remaining: Arc<AtomicUsize>,
+        rejected_remaining: Arc<AtomicUsize>,
+        /// Reject a submission once this many submissions have been recorded.
+        rejected_after: Arc<AtomicUsize>,
         polls: Arc<Mutex<HashMap<String, usize>>>,
         /// Return a status error from this many total status polls onwards; zero never errors.
         error_after_polls: Arc<AtomicUsize>,
@@ -2080,6 +2130,8 @@ mod tests {
                 nonce,
                 script,
                 ambiguous_remaining: Arc::new(AtomicUsize::new(0)),
+                rejected_remaining: Arc::new(AtomicUsize::new(0)),
+                rejected_after: Arc::new(AtomicUsize::new(usize::MAX)),
                 polls: Arc::new(Mutex::new(HashMap::new())),
                 error_after_polls: Arc::new(AtomicUsize::new(0)),
                 status_calls: Arc::new(AtomicUsize::new(0)),
@@ -2091,6 +2143,12 @@ mod tests {
 
         fn with_ambiguous_first(self, count: usize) -> Self {
             self.ambiguous_remaining.store(count, Ordering::SeqCst);
+            self
+        }
+
+        fn with_rejected_after(self, after: usize) -> Self {
+            self.rejected_after.store(after, Ordering::SeqCst);
+            self.rejected_remaining.store(1, Ordering::SeqCst);
             self
         }
 
@@ -2138,6 +2196,12 @@ mod tests {
             fees: Fees,
         ) -> Result<SubmittedCommit, SubmitError> {
             let mut calls = self.calls.lock().expect("calls");
+            if self.rejected_remaining.load(Ordering::SeqCst) > 0
+                && calls.len() >= self.rejected_after.load(Ordering::SeqCst)
+            {
+                self.rejected_remaining.fetch_sub(1, Ordering::SeqCst);
+                return Err(SubmitError::Rejected("transient submit error".to_owned()));
+            }
             if self.ambiguous_remaining.load(Ordering::SeqCst) > 0 {
                 self.ambiguous_remaining.fetch_sub(1, Ordering::SeqCst);
                 calls.push(Submission {
@@ -2195,6 +2259,12 @@ mod tests {
                 StatusScript::FirstPendingThenConfirm => CommitStatus::Confirmed,
                 StatusScript::FirstNotBroadcastThenConfirm if index == 0 => CommitStatus::NotBroadcast,
                 StatusScript::FirstNotBroadcastThenConfirm => CommitStatus::Confirmed,
+                StatusScript::FirstPendingSecondNotBroadcastThenConfirm if index == 0 => CommitStatus::Pending,
+                StatusScript::FirstPendingSecondNotBroadcastThenConfirm if index == 1 => CommitStatus::NotBroadcast,
+                StatusScript::FirstPendingSecondNotBroadcastThenConfirm => CommitStatus::Confirmed,
+                StatusScript::FirstPendingSecondDroppedThenConfirm if index == 0 => CommitStatus::Pending,
+                StatusScript::FirstPendingSecondDroppedThenConfirm if index == 1 => CommitStatus::Dropped,
+                StatusScript::FirstPendingSecondDroppedThenConfirm => CommitStatus::Confirmed,
             };
             if matches!(status, CommitStatus::Confirmed | CommitStatus::Reverted) {
                 self.nonce.fetch_max(call.nonce + 1, Ordering::SeqCst);
@@ -2720,7 +2790,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_prepare_reproves_the_batch() {
+    async fn a_stale_prepare_reproves_only_the_remainder() {
+        let notes = vec![pending_note(1, 0, 0), pending_note(2, 0, 1)];
+        let ids = notes.iter().map(note_id).collect::<Vec<_>>();
         let world = TestWorld::new(
             100,
             Duration::from_secs(1),
@@ -2729,15 +2801,52 @@ mod tests {
             DEFAULT_FEE_CAP,
         );
         let mut harness = world.harness(
-            FakeIndex::new(vec![pending_note(1, 0, 0)]),
+            FakeIndex::new(notes),
             world.prover().with_stale_once(),
             |sender, nonce| FakeSubmitter::new(sender, nonce, StatusScript::Confirm),
         );
 
         let outcome = harness.watchdog.tick().await.expect("tick");
         assert_eq!(outcome, CommitOutcome::CommittedByUs { notes: 1 });
-        assert_eq!(harness.prover.batches().len(), 2, "a stale batch is re-proved");
-        assert_eq!(harness.submitter.calls().len(), 1);
+        assert_eq!(
+            harness.prover.batches(),
+            vec![ids.clone(), vec![ids[1].clone()]],
+            "the stale note is dropped and only the remainder is re-proved"
+        );
+        let calls = harness.submitter.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].note_ids, vec![ids[1].clone()]);
+        assert!(
+            !harness.watchdog.candidates.contains_key(&ids[0]),
+            "the note the prover found committed is no longer a candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fully_stale_prepare_counts_the_notes_as_committed_by_others() {
+        let note = pending_note(1, 0, 0);
+        let id = note_id(&note);
+        let world = TestWorld::new(
+            100,
+            Duration::from_secs(1),
+            default_fees(),
+            Duration::ZERO,
+            DEFAULT_FEE_CAP,
+        );
+        let mut harness = world.harness(
+            FakeIndex::new(vec![note]),
+            world.prover().with_stale_once(),
+            |sender, nonce| FakeSubmitter::new(sender, nonce, StatusScript::Confirm),
+        );
+
+        let outcome = harness.watchdog.tick().await.expect("tick");
+        assert_eq!(outcome, CommitOutcome::CommittedByOthers { notes: 1 });
+        assert_eq!(harness.prover.batches(), vec![vec![id.clone()]]);
+        assert!(
+            harness.submitter.calls().is_empty(),
+            "a batch the primary already committed needs no transaction"
+        );
+        assert!(harness.watchdog.candidates.is_empty());
     }
 
     #[tokio::test]
@@ -2963,6 +3072,190 @@ mod tests {
         assert_eq!(
             calls[1].fees.max_fee_per_gas, 2,
             "a refused transaction does not floor the replacement fee"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_replacement_keeps_the_fee_floor() {
+        let world = TestWorld::new(
+            100,
+            Duration::from_millis(10),
+            default_fees(),
+            Duration::ZERO,
+            DEFAULT_FEE_CAP,
+        );
+        let state = Arc::clone(&world.state);
+        let hook = Arc::new(move || {
+            let mut state = state.lock().expect("state");
+            if state.notes_root == "0" {
+                state.notes_root = "1".to_owned();
+                state.note_index = 1;
+            }
+        });
+        let mut harness = world.harness(
+            FakeIndex::new(vec![pending_note(1, 0, 0)]),
+            world.prover(),
+            |sender, nonce| {
+                FakeSubmitter::new(sender, nonce, StatusScript::FirstPendingThenConfirm)
+                    .with_first_status_hook(hook)
+                    .with_rejected_after(1)
+            },
+        );
+
+        let error = harness
+            .watchdog
+            .tick()
+            .await
+            .expect_err("the replacement submission is rejected");
+        assert!(error.to_string().contains("transient"), "{error}");
+        assert_eq!(
+            harness.submitter.calls().len(),
+            1,
+            "only the initial transaction was sent"
+        );
+        assert_eq!(
+            harness.watchdog.last_signed,
+            Some((0, default_fees())),
+            "the failed replacement must not clear the live transaction's fee floor"
+        );
+
+        let outcome = harness.watchdog.tick().await.expect("second tick");
+        assert_eq!(outcome, CommitOutcome::CommittedByUs { notes: 1 });
+        let calls = harness.submitter.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].nonce, 0);
+        assert_eq!(
+            calls[1].fees,
+            bump_fees(default_fees()).expect("the fee raise fits"),
+            "the retry outbids the initial transaction, not a rejected attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_not_broadcast_bump_keeps_the_prior_fee_floor() {
+        let world = TestWorld::new(
+            100,
+            Duration::from_millis(10),
+            default_fees(),
+            Duration::ZERO,
+            DEFAULT_FEE_CAP,
+        );
+        let mut harness = world.harness(
+            FakeIndex::new(vec![pending_note(1, 0, 0)]),
+            world.prover(),
+            |sender, nonce| FakeSubmitter::new(sender, nonce, StatusScript::FirstPendingSecondNotBroadcastThenConfirm),
+        );
+
+        let outcome = harness.watchdog.tick().await.expect("tick");
+        assert_eq!(outcome, CommitOutcome::CommittedByUs { notes: 1 });
+        let calls = harness.submitter.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.iter().map(|call| call.nonce).collect::<Vec<_>>(), vec![0, 0, 0]);
+        assert_eq!(calls[1].fees.max_fee_per_gas, 1_125);
+        assert_eq!(
+            calls[2].fees.max_fee_per_gas, 1_266,
+            "a refused bump keeps the earlier replacement's floor"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bump_keeps_the_prior_fee_floor() {
+        let world = TestWorld::new(
+            100,
+            Duration::from_millis(10),
+            default_fees(),
+            Duration::ZERO,
+            DEFAULT_FEE_CAP,
+        );
+        let mut harness = world.harness(
+            FakeIndex::new(vec![pending_note(1, 0, 0)]),
+            world.prover(),
+            |sender, nonce| FakeSubmitter::new(sender, nonce, StatusScript::FirstPendingSecondDroppedThenConfirm),
+        );
+
+        let outcome = harness.watchdog.tick().await.expect("tick");
+        assert_eq!(outcome, CommitOutcome::CommittedByUs { notes: 1 });
+        let calls = harness.submitter.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2].fees.max_fee_per_gas, 1_266,
+            "a dropped bump keeps the earlier replacement's floor"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_fee_spike_above_the_cap_bumps_to_the_cap() {
+        let world = TestWorld::new(
+            100,
+            Duration::from_millis(10),
+            Fees {
+                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: 1,
+            },
+            Duration::ZERO,
+            100,
+        );
+        let fees = Arc::clone(&world.fees);
+        let hook = Arc::new(move || {
+            *fees.lock().expect("fees") = Fees {
+                max_fee_per_gas: 112,
+                max_priority_fee_per_gas: 2,
+            };
+        });
+        let mut harness = world.harness(
+            FakeIndex::new(vec![pending_note(1, 0, 0)]),
+            world.prover(),
+            |sender, nonce| {
+                FakeSubmitter::new(sender, nonce, StatusScript::FirstPendingThenConfirm).with_first_status_hook(hook)
+            },
+        );
+
+        let outcome = harness.watchdog.tick().await.expect("tick");
+        assert_eq!(outcome, CommitOutcome::CommittedByUs { notes: 1 });
+        let calls = harness.submitter.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].fees,
+            Fees {
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 2,
+            },
+            "the chain suggestion is capped before the 12.5% bump is applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reorg_recovery_drops_the_orphaned_cursor() {
+        let mut world = TestWorld::new(
+            100,
+            Duration::from_secs(1),
+            default_fees(),
+            Duration::ZERO,
+            DEFAULT_FEE_CAP,
+        );
+        world.set_lookback(10);
+        let index = FakeIndex::new(vec![pending_note(1, 90, 0)]);
+        let mut harness = world.harness(index, world.prover(), |sender, nonce| {
+            FakeSubmitter::new(sender, nonce, StatusScript::Confirm)
+        });
+
+        harness.watchdog.discover(&world.info()).await.expect("first discovery");
+        assert_eq!(harness.watchdog.cursor.as_ref().expect("cursor").block.0, "90");
+
+        harness.index.notes.lock().expect("notes").clear();
+        harness.index.fail_anchored_once();
+        harness.watchdog.discover(&world.info()).await.expect("empty recovery");
+        assert!(
+            harness.watchdog.cursor.is_none(),
+            "an empty page after a reorg must not keep the orphaned block hash"
+        );
+    }
+
+    #[test]
+    fn zero_committed_by_others_is_nothing_due() {
+        assert_eq!(
+            BatchOutcome::CommittedByOthers(0).into_outcome(),
+            CommitOutcome::NothingDue
         );
     }
 }
