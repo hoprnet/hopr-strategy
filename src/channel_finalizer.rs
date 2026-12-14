@@ -462,15 +462,17 @@ mod tests {
     #[tokio::test]
     async fn test_a_channel_overdue_before_construction_is_still_finalized_after_a_degraded_start()
     -> anyhow::Result<()> {
-        let max_closure_overdue = Duration::from_millis(50);
+        let max_closure_overdue = Duration::from_millis(200);
 
-        // Already overdue by more than max_closure_overdue at the moment of construction.
+        // Overdue, but by less than max_closure_overdue, at the moment of construction: on its
+        // own this channel is not yet too old to finalize, and only the degraded spell below
+        // pushes its total age past max_closure_overdue by the time the first scan runs.
         let channel = ChannelEntry::builder()
             .between(*ALICE, *DAVE)
             .amount(10)
             .ticket_index(0)
             .status(ChannelStatus::PendingToClose(
-                SystemTime::now().sub(Duration::from_millis(80)),
+                SystemTime::now().sub(Duration::from_millis(50)),
             ))
             .epoch(1)
             .build()?;
