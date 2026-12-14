@@ -128,8 +128,10 @@ prevent the primary prover from submitting later. It pages Blokli's pending inde
 INCLUDED is dropped and never resubmitted. It proves at most 256 notes per call, checks their statuses again right before signing, and
 submits an EIP-1559 transaction through Blokli without waiting for a receipt. It rechecks chain state while a transaction is pending, so a
 primary commit that lands after its final pre-sign check is still handled. A transaction not mined within the bump wait is re-signed with
-the same nonce and calldata and both fees raised by at least 12.5%, up to the fee cap. When the primary prover commits first the watchdog
-reports success and stops; after a revert or a root move it re-proves only the notes still pending.
+the same nonce and calldata, targeting a 12.5% increase for both fees. If that increase would exceed the fee cap, the replacement may use
+the lower 10% replacement minimum and is clamped to the cap. A first submission whose suggested max fee exceeds the cap is not sent. When
+the primary prover commits first the watchdog reports success and stops; after a revert or a root move it re-proves only the notes still
+pending.
 
 The binary needs the Curvy proving artifacts (`CURVY_ZK_KEYS_DIR`, see above) and a dedicated EVM key that holds gas money. It never signs
 for the Safe and never touches the pool's funds. Build it with `--features curvy-commit-watchdog`, which enables `strategy-pix-curvy` and

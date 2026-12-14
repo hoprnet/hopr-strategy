@@ -24,7 +24,7 @@ ignore:
   - "**/build.rs"
   # The watchdog binary is a thin environment-to-library wiring entrypoint. The
   # library coverage jobs run `--lib`/`--tests`, so this file is never executed.
-  - "src/bin/**"
+  - "src/bin/hopr-curvy-commit-watchdog.rs"
   # Test-support code behind the `testing` feature: fixtures and fault
   # injection for other suites, not shipped behaviour of its own.
   - "src/testing.rs"
