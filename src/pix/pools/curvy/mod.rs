@@ -771,6 +771,8 @@ impl CurvyDepositPoolError {
                         | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityPending
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(_)
+                        // The relayer holds an earlier submission over the same notes; it settles first.
+                        | sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))
                 )
             ),
             _ => false,
@@ -943,6 +945,11 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             Some(sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason)) => CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason.clone()).into(),
             ),
+            Some(sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(reason))) => {
+                CurvyDepositPoolError::Adapter(
+                    sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(reason.clone())).into(),
+                )
+            }
             _ => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{error}")),
         },
         CurvyDepositPoolError::ReconciliationPending => CurvyDepositPoolError::ReconciliationPending,
@@ -1791,6 +1798,8 @@ fn is_transient_chain_read(message: &str) -> bool {
         // answer. A relayed submission is journalled before it is sent, so waiting one out and
         // retrying reconciles the earlier attempt instead of duplicating it.
         || message.contains("the Curvy relayer is unreachable:")
+        // `RelayError::Conflict`: an earlier submission holds the spend and settles on its own.
+        || message.contains("the Curvy relayer holds another submission over the same notes:")
         // The gate re-priced gas between the quote and the proof; the next attempt re-quotes.
         || message.contains("operator note does not cover the gas cost")
         // A truncated or reset response from the gateway or the indexer, on the way to a read.

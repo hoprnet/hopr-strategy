@@ -870,6 +870,14 @@ struct StoredRelayAggregation {
     /// load as `None`; the aggregator refuses their proofs.
     #[serde(default)]
     circuit: Option<CircuitRef>,
+    /// The relayer refused this proof with a `409`: another submission held the spend. Records
+    /// written before the field cannot tell that from a lost response, so they load as `true`.
+    #[serde(default = "conflicted_by_default")]
+    conflicted: bool,
+}
+
+fn conflicted_by_default() -> bool {
+    true
 }
 
 impl StoredRelayAggregation {
@@ -917,6 +925,15 @@ struct StoredOperatorAggregation {
     change: StoredNote,
     emitted: Vec<StoredNote>,
     allocation_ids: Vec<[u8; PixAddressId::SIZE]>,
+}
+
+/// What the relayer says of the attempts older than a refused proof.
+enum OlderRelayAttempts {
+    /// One was active and has landed: its journal entry and the landed submission.
+    Landed(usize, Box<StoredRelayAggregation>, relayer::RelaySubmission),
+    /// None is active and these have failed since the journal last heard of them.
+    NewlyFailed(Vec<usize>),
+    Unsettled,
 }
 
 #[derive(Debug)]
@@ -2581,6 +2598,7 @@ where
             last_status: None,
             timeouts_without_progress: 0,
             circuit: Some(request.circuit),
+            conflicted: false,
         });
         self.store.save_update(&next, allocations, &[])?;
         *current = next;
@@ -2843,6 +2861,80 @@ where
         }
     }
 
+    /// What the relayer knows of one attempt: by request id, then by intent if the id is gone, by
+    /// intent alone if the id was never learnt, and nothing for an attempt never posted.
+    async fn lookup_relay_attempt(
+        relay: &relayer::RelayClient,
+        attempt: &StoredRelayAggregation,
+    ) -> Result<Option<relayer::RelaySubmission>, relayer::RelayError> {
+        if let Some(id) = &attempt.request_id {
+            match relay.status(id).await {
+                // The intent may outlive the request-id lookup. Consult it before proving again.
+                Err(error @ relayer::RelayError::MissingRequest(_)) => relay
+                    .by_intent(&attempt.intent, attempt.chain_id)
+                    .await
+                    .and_then(|found| found.map(Some).ok_or(error)),
+                result => result.map(Some),
+            }
+        } else if attempt.attempted {
+            relay.by_intent(&attempt.intent, attempt.chain_id).await
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Asks about the attempts older than `newest`, a proof the relayer refused with a `409`,
+    /// newest first. Only the POST tells whether the spend is free: this finds an older attempt
+    /// that has landed, and whether the refused proof is possibly stale.
+    async fn ask_older_relay_attempts(
+        &self,
+        relay: &relayer::RelayClient,
+        attempts: &[StoredRelayAggregation],
+        newest: usize,
+    ) -> Result<OlderRelayAttempts, RsSdkCurvyAdapterError> {
+        let mut newly_failed = Vec::new();
+        for (index, attempt) in attempts[..newest].iter().enumerate().rev() {
+            let submission = match Self::lookup_relay_attempt(relay, attempt).await {
+                Ok(Some(submission)) => submission,
+                Ok(None) => continue,
+                Err(error) => {
+                    // The POST answers with the same fault or with the 409, which is only a deferral.
+                    if !error.permits_replacement() {
+                        tracing::debug!(%error, index, "could not ask about an older Curvy aggregation attempt");
+                    }
+                    continue;
+                }
+            };
+            if submission.status == relayer::RelayStatus::Failed {
+                // Only news frees the spend: a failure already seen did not stop the relayer refusing.
+                if attempt.last_status != Some(relayer::RelayStatus::Failed) {
+                    newly_failed.push(index);
+                }
+                continue;
+            }
+            tracing::info!(
+                request_id = %submission.request_id,
+                status = ?submission.status,
+                "an older Curvy aggregation attempt holds the spend"
+            );
+            let mut holder = attempt.clone();
+            holder.request_id = Some(submission.request_id.clone());
+            holder.observe_progress(submission.status, submission.transaction_hash.clone());
+            self.save_relay_attempt(index, holder.clone())?;
+            // Not waited for: the chain lock is held, and the caller asks again soon.
+            return Ok(if submission.status.is_on_chain() {
+                OlderRelayAttempts::Landed(index, Box::new(holder), submission)
+            } else {
+                OlderRelayAttempts::Unsettled
+            });
+        }
+        Ok(if newly_failed.is_empty() {
+            OlderRelayAttempts::Unsettled
+        } else {
+            OlderRelayAttempts::NewlyFailed(newly_failed)
+        })
+    }
+
     /// Called with the chain lock held before funding operations, never by the read-only
     /// deployment consistency check. At most one replacement is proved per invocation.
     async fn reconcile_relay_aggregation(&self) -> Result<Option<RelayAggregationOutcome>, RsSdkCurvyAdapterError> {
@@ -2914,21 +3006,8 @@ where
                     "configure the relayer to recover the pending aggregation".to_owned(),
                 )
             })?;
-            let index = attempts.len() - 1;
-            let lookup = if let Some(id) = &pending.request_id {
-                match relay.status(id).await {
-                    // The intent may outlive the request-id lookup. Consult it before proving again.
-                    Err(error @ relayer::RelayError::MissingRequest(_)) => relay
-                        .by_intent(&pending.intent, pending.chain_id)
-                        .await
-                        .and_then(|found| found.map(Some).ok_or(error)),
-                    result => result.map(Some),
-                }
-            } else if pending.attempted {
-                relay.by_intent(&pending.intent, pending.chain_id).await
-            } else {
-                Ok(None)
-            };
+            let mut index = attempts.len() - 1;
+            let lookup = Self::lookup_relay_attempt(relay, &pending).await;
             // The Session can close while the lookup is in flight.
             let discardable = never_posted && self.allocations_cancelled(&pending.allocation_ids);
             let known = match lookup {
@@ -2947,8 +3026,33 @@ where
                     return Err(error.into());
                 }
             };
+            // A proof the relayer refused with a `409` means another submission held the spend. Look for
+            // an older attempt that has landed; once one has failed the refused proof is possibly stale.
+            let mut landed_older = None;
+            if known.is_none() && pending.attempted && pending.conflicted && index > 0 {
+                match self.ask_older_relay_attempts(relay, &attempts, index).await? {
+                    OlderRelayAttempts::Landed(older, holder, landed) => landed_older = Some((older, *holder, landed)),
+                    OlderRelayAttempts::NewlyFailed(failed) if attempts.len() < MAX_RELAY_AGGREGATION_ATTEMPTS => {
+                        // One save, so a crash cannot lose the news or act on it twice.
+                        let mut current = self.state.lock();
+                        let mut next = current.clone();
+                        for older in failed {
+                            next.relay_aggregations[older].last_status = Some(relayer::RelayStatus::Failed);
+                        }
+                        next.relay_aggregations[index].rebuild = true;
+                        self.store.save(&next)?;
+                        *current = next;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let submission = if let Some(known) = known {
                 known
+            } else if let Some((older, holder, landed)) = landed_older {
+                index = older;
+                pending = holder;
+                landed
             } else if discardable {
                 return self.discard_cancelled_relay_aggregation();
             } else {
@@ -2978,6 +3082,11 @@ where
                 {
                     Ok(submission) => submission,
                     Err(error) => {
+                        if matches!(error, relayer::RelayError::Conflict(_)) {
+                            // Never drop it: its change note's secrets are only in the journal.
+                            pending.conflicted = true;
+                            self.save_relay_attempt(index, pending.clone())?;
+                        }
                         if matches!(error, relayer::RelayError::Rejected(_)) {
                             if !was_attempted && attempts.len() == 1 {
                                 self.finish_relay_aggregation(None)?;
@@ -3034,8 +3143,10 @@ where
                         if attempts.len() == 1 {
                             self.finish_relay_aggregation(None)?;
                         } else {
-                            // Failure of one candidate says nothing about the other proofs.
+                            // Failure of one candidate says nothing about the other proofs. Journal it,
+                            // so a later look at this attempt does not count the failure as news again.
                             pending.rebuild = true;
+                            pending.last_status = Some(relayer::RelayStatus::Failed);
                             self.save_relay_attempt(index, pending)?;
                         }
                     }
@@ -5021,6 +5132,7 @@ mod tests {
             last_status: None,
             timeouts_without_progress: 0,
             circuit: Some(relayer::http_tests::PIX_1),
+            conflicted: false,
         })
     }
 
@@ -9146,5 +9258,486 @@ mod tests {
             },
             leaf_index: amount,
         }
+    }
+
+    /// A relayer with one active proof per spend key. Attempt 0 is `stuck` (its `status` answers are
+    /// consumed in order, the last one repeating; none means 404), and the spend is refused with a 409
+    /// while `refuse` is set. An accepted POST answers `accepted`, and with `land` its outputs are indexed.
+    #[derive(Default)]
+    struct SpendRelayer {
+        stuck: Vec<(u16, serde_json::Value)>,
+        mid: Vec<(u16, serde_json::Value)>,
+        finalized: bool,
+        by_intent: Option<serde_json::Value>,
+        refuse: bool,
+        accepted: serde_json::Value,
+        land: bool,
+        posts: Vec<String>,
+        polls: usize,
+        notes: Vec<StoredNote>,
+    }
+
+    /// The next scripted answer, the last one repeating.
+    fn next_reply(queue: &mut Vec<(u16, serde_json::Value)>) -> Option<(u16, serde_json::Value)> {
+        if queue.len() > 1 {
+            Some(queue.remove(0))
+        } else {
+            queue.first().cloned()
+        }
+    }
+
+    fn answer(status: &str, id: &str) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"requestId":id,"status":status,"transactionHash":"0x64","error":"gas_fee_root_expired"}),
+        )
+    }
+
+    async fn spend_relayer(
+        state: &RedbCurvyDepositState,
+        model: Arc<parking_lot::Mutex<SpendRelayer>>,
+    ) -> anyhow::Result<relayer::http_tests::Server> {
+        let store = RedbCurvySdkStore::new(state)?;
+        Ok(relayer::http_tests::Server::new(move |path, body| {
+            let mut model = model.lock();
+            let missing = (404, serde_json::json!({"error":"NotFoundError","message":"not found"}));
+            if path == "/graphql" {
+                return Some(recovery_chain_response(&body, &model.notes, model.finalized));
+            }
+            if path == "/relay/submission/stuck/status" {
+                model.polls += 1;
+                let reply = next_reply(&mut model.stuck).unwrap_or(missing);
+                if reply.1["status"] == "included" {
+                    model.notes = store.load().unwrap().relay_aggregations[0].emitted.clone();
+                }
+                return Some(reply);
+            }
+            if path == "/relay/submission/mid/status" {
+                return Some(next_reply(&mut model.mid).unwrap_or(missing));
+            }
+            if path == "/relay/submission/accepted/status" {
+                return Some((200, model.accepted.clone()));
+            }
+            if let Some(intent) = path.strip_prefix("/relay/intent/") {
+                let first = store.load().unwrap().relay_aggregations[0].intent.clone();
+                return Some(match &model.by_intent {
+                    Some(reply) if intent.starts_with(&first) => (200, reply.clone()),
+                    _ => missing,
+                });
+            }
+            assert_eq!(path, "/relay/submit");
+            model.posts.push(body["requestKey"].as_str().unwrap().to_owned());
+            if model.refuse {
+                return Some((
+                    409,
+                    serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
+                ));
+            }
+            if model.land && model.accepted["status"] == "included" {
+                model.notes = store.load().unwrap().relay_aggregations.last().unwrap().emitted.clone();
+            }
+            Some((200, model.accepted.clone()))
+        })
+        .await)
+    }
+
+    async fn spend_adapter(
+        stuck: Vec<(u16, serde_json::Value)>,
+        configure: impl FnOnce(&mut SpendRelayer),
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<(
+        RedbCurvyDepositState,
+        Arc<parking_lot::Mutex<SpendRelayer>>,
+        relayer::http_tests::Server,
+        Adapter,
+    )> {
+        let mut relayer = SpendRelayer {
+            stuck,
+            refuse: true,
+            accepted: answer("included", "accepted").1,
+            land: true,
+            finalized: true,
+            ..Default::default()
+        };
+        configure(&mut relayer);
+        let model = Arc::new(parking_lot::Mutex::new(relayer));
+        let state = RedbCurvyDepositState::in_memory()?;
+        let server = spend_relayer(&state, model.clone()).await?;
+        let mut adapter = test_adapter(&state, server.url.clone())?;
+        adapter.config.relay_timeout = timeout;
+        Ok((state, model, server, adapter))
+    }
+
+    /// `total` attempts over one spend, the oldest held under `stuck`; the newest was refused when there are several.
+    fn held_journal(adapter: &Adapter, total: usize) -> anyhow::Result<StoredAllocation> {
+        let (record, _) = prepare_recovery_fixture(adapter)?;
+        for round in 0..total {
+            if round > 0 {
+                prepare_replacement_fixture(adapter)?;
+            }
+            let mut current = adapter.state.lock();
+            let attempt = &mut current.relay_aggregations[round];
+            attempt.attempted = true;
+            attempt.request_id = (round == 0).then(|| "stuck".to_owned());
+            attempt.rebuild = round + 1 < total;
+            attempt.conflicted = round > 0;
+            adapter.store.save(&current)?;
+        }
+        Ok(record)
+    }
+
+    async fn reconcile_counting(
+        adapter: &Adapter,
+        builds: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Option<RelayAggregationOutcome>, RsSdkCurvyAdapterError> {
+        adapter
+            .reconcile_relay_aggregation_with(|| async {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                prepare_replacement_fixture(adapter)
+            })
+            .await
+    }
+
+    fn is_conflict<T>(result: &Result<T, RsSdkCurvyAdapterError>) -> bool {
+        matches!(
+            result,
+            Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(message))) if message.contains("HTTP 409")
+        )
+    }
+
+    fn assert_completed(adapter: &Adapter, record: &StoredAllocation) -> anyhow::Result<()> {
+        assert!(adapter.store.load()?.relay_aggregations.is_empty());
+        assert_eq!(
+            adapter.store.allocation(&record.id)?.unwrap().stage,
+            StoredAllocationStage::Completed
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_proof_polls_the_holder_and_is_posted_until_the_relayer_fails_it() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_state, model, _server, adapter) =
+            spend_adapter(vec![answer("submitted", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        let record = held_journal(&adapter, 1)?;
+        let builds = AtomicUsize::new(0);
+        // Three timeouts without progress mark the held submission for replacement.
+        for _ in 0..3 {
+            assert!(matches!(
+                reconcile_counting(&adapter, &builds).await,
+                Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Timeout { .. }))
+            ));
+        }
+        assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(adapter.store.load()?.relay_aggregations[1].conflicted);
+        // Each later call polls the holder and posts the same refused proof; nothing is proved.
+        for round in 1..=4 {
+            let polls = model.lock().polls;
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+            assert!(model.lock().polls > polls, "round {round} did not ask the holder");
+            assert_eq!(model.lock().posts.len(), 1 + round);
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_eq!(adapter.store.load()?.relay_aggregations.len(), 2);
+        }
+        {
+            let mut model = model.lock();
+            model.stuck = vec![answer("failed", "stuck")];
+            model.refuse = false;
+        }
+        let outcome = reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(outcome.request_id.as_deref(), Some("accepted"));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        let model = model.lock();
+        assert!(model.posts[..5].iter().all(|key| key == "replacement-1"));
+        assert_eq!(model.posts.last().unwrap(), "replacement-2");
+        assert!(model.notes.contains(&adapter.store.load()?.funding[0]));
+        drop(model);
+        assert_completed(&adapter, &record)
+    }
+
+    #[tokio::test]
+    async fn a_held_submission_that_lands_finishes_with_its_own_outputs() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_state, model, _server, adapter) =
+            spend_adapter(vec![answer("included", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        let record = held_journal(&adapter, 2)?;
+        let change = adapter.store.load()?.relay_aggregations[0].change.clone();
+        let builds = AtomicUsize::new(0);
+        let outcome = reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert!(model.lock().posts.is_empty());
+        assert_eq!(outcome.request_id.as_deref(), Some("stuck"));
+        assert_eq!(adapter.store.load()?.funding, vec![change]);
+        assert_completed(&adapter, &record)
+    }
+
+    #[tokio::test]
+    async fn a_released_spend_settles_whatever_the_old_attempt_still_reads() -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        // The old status never moves, or its request id is gone while the intent record still reads `submitted`.
+        for intent_only in [false, true] {
+            let (_state, model, _server, adapter) = spend_adapter(
+                if intent_only {
+                    vec![]
+                } else {
+                    vec![answer("submitted", "stuck")]
+                },
+                |model| model.by_intent = intent_only.then(|| answer("submitted", "stuck").1),
+                std::time::Duration::ZERO,
+            )
+            .await?;
+            let record = held_journal(&adapter, 2)?;
+            let builds = AtomicUsize::new(0);
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+            model.lock().refuse = false;
+            reconcile_counting(&adapter, &builds).await?.unwrap();
+            assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_completed(&adapter, &record)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_relayer_keeps_refusing_proves_once_and_a_stale_proof_is_replaced() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_state, model, _server, adapter) = spend_adapter(
+            vec![answer("failed", "stuck")],
+            |model| model.accepted = answer("failed", "accepted").1,
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        let record = held_journal(&adapter, 2)?;
+        let builds = AtomicUsize::new(0);
+        for _ in 0..10 {
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 3);
+        // Released: the refused proof is stale and fails, then a fresh one lands.
+        {
+            let mut model = model.lock();
+            model.refuse = false;
+        }
+        assert!(matches!(
+            reconcile_counting(&adapter, &builds).await,
+            Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Failed(_)))
+        ));
+        model.lock().accepted = answer("included", "accepted").1;
+        reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert_eq!(model.lock().posts.last().unwrap(), "replacement-3");
+        assert_completed(&adapter, &record)
+    }
+
+    #[tokio::test]
+    async fn an_active_older_attempt_outranks_a_failed_one_in_between() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_state, model, _server, adapter) = spend_adapter(
+            vec![answer("submitted", "stuck")],
+            |model| model.mid = vec![answer("failed", "mid")],
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        held_journal(&adapter, 3)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[1].request_id = Some("mid".into());
+            adapter.store.save(&current)?;
+        }
+        let builds = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let polls = model.lock().polls;
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+            assert!(model.lock().polls > polls);
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_of_an_older_attempt_still_ends_in_the_posts_conflict() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) = spend_adapter(
+            vec![(503, serde_json::json!({"error":"unavailable"}))],
+            |_| {},
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        held_journal(&adapter, 2)?;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_held_spend_does_not_delay_the_post() -> anyhow::Result<()> {
+        let (_state, model, _server, adapter) = spend_adapter(
+            vec![answer("submitted", "stuck")],
+            |_| {},
+            std::time::Duration::from_secs(60),
+        )
+        .await?;
+        held_journal(&adapter, 2)?;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(1), reconcile_counting(&adapter, &builds)).await?;
+        assert!(is_conflict(&result));
+        assert_eq!(model.lock().posts.len(), 1);
+        Ok(())
+    }
+
+    /// The older attempt lands, but its outputs are not finalized: both attempts stay as they were.
+    #[tokio::test]
+    async fn a_landed_older_attempt_keeps_both_journal_entries_until_finalized() -> anyhow::Result<()> {
+        let (_state, model, _server, adapter) = spend_adapter(
+            vec![answer("included", "stuck")],
+            |model| model.finalized = false,
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        let record = held_journal(&adapter, 2)?;
+        let newest = serde_json::to_value(&adapter.store.load()?.relay_aggregations[1])?;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        assert!(matches!(
+            reconcile_counting(&adapter, &builds).await,
+            Err(RsSdkCurvyAdapterError::RelayFinalityPending)
+        ));
+        let durable = adapter.store.load()?;
+        assert_eq!(durable.relay_aggregations.len(), 2);
+        assert_eq!(serde_json::to_value(&durable.relay_aggregations[1])?, newest);
+        assert_eq!(durable.relay_aggregations[0].transaction_hash.as_deref(), Some("0x64"));
+        let change = durable.relay_aggregations[0].change.clone();
+        model.lock().finalized = true;
+        *adapter.next_relay_finality_check.lock() = Some(tokio::time::Instant::now());
+        reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(adapter.store.load()?.funding, vec![change]);
+        assert!(model.lock().posts.is_empty());
+        assert_completed(&adapter, &record)
+    }
+
+    /// A failure seen while polling the newest attempt is not news again once the next one is refused.
+    #[tokio::test]
+    async fn a_failure_seen_while_polling_does_not_prove_again_behind_a_refusal() -> anyhow::Result<()> {
+        let (_state, model, _server, adapter) = spend_adapter(
+            vec![],
+            |model| model.mid = vec![answer("submitted", "mid"), answer("failed", "mid")],
+            std::time::Duration::from_secs(3),
+        )
+        .await?;
+        held_journal(&adapter, 2)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[1].request_id = Some("mid".into());
+            current.relay_aggregations[1].conflicted = false;
+            adapter.store.save(&current)?;
+        }
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        assert!(matches!(
+            reconcile_counting(&adapter, &builds).await,
+            Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Failed(_)))
+        ));
+        for _ in 0..4 {
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        }
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 3);
+        assert_eq!(model.lock().posts.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn several_attempts_failing_at_once_prove_afresh_once() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) = spend_adapter(
+            vec![answer("failed", "stuck")],
+            |model| model.mid = vec![answer("failed", "mid")],
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        held_journal(&adapter, 3)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[1].request_id = Some("mid".into());
+            adapter.store.save(&current)?;
+        }
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..5 {
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        }
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(adapter.store.load()?.relay_aggregations.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_journal_from_before_conflicts_were_recorded_heals_in_one_call() -> anyhow::Result<()> {
+        let (_state, model, _server, adapter) =
+            spend_adapter(vec![answer("failed", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        let record = held_journal(&adapter, 2)?;
+        {
+            let mut current = adapter.state.lock();
+            // Written by a build that had no `conflicted` field.
+            let mut json = serde_json::to_value(&*current)?;
+            for attempt in json["relay_aggregations"].as_array_mut().unwrap() {
+                attempt.as_object_mut().unwrap().remove("conflicted");
+            }
+            *current = serde_json::from_value(json)?;
+            adapter.store.save(&current)?;
+        }
+        assert!(
+            adapter
+                .store
+                .load()?
+                .relay_aggregations
+                .iter()
+                .all(|attempt| attempt.conflicted)
+        );
+        model.lock().refuse = false;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(model.lock().posts, vec!["replacement-2"], "the old proof is not posted");
+        assert_completed(&adapter, &record)
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_no_known_holder_keeps_the_attempt_and_posts_it_again() -> anyhow::Result<()> {
+        for attempts in [1, 2] {
+            let (_state, model, _server, adapter) = spend_adapter(vec![], |_| {}, std::time::Duration::ZERO).await?;
+            held_journal(&adapter, attempts)?;
+            if attempts == 1 {
+                // Never given an id: the relayer may not have received it at all.
+                let mut current = adapter.state.lock();
+                current.relay_aggregations[0].request_id = None;
+                adapter.store.save(&current)?;
+            }
+            for round in 1..=2 {
+                let builds = std::sync::atomic::AtomicUsize::new(0);
+                assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+                assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert_eq!(model.lock().posts.len(), round);
+                let durable = adapter.store.load()?;
+                assert_eq!(durable.relay_aggregations.len(), attempts);
+                assert!(durable.relay_aggregations.last().unwrap().conflicted);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_journal_still_posts_the_newest() -> anyhow::Result<()> {
+        let (_state, model, _server, adapter) =
+            spend_adapter(vec![answer("failed", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        let record = held_journal(&adapter, MAX_RELAY_AGGREGATION_ATTEMPTS)?;
+        model.lock().refuse = false;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            model.lock().posts,
+            vec![format!("replacement-{}", MAX_RELAY_AGGREGATION_ATTEMPTS - 1)]
+        );
+        assert_completed(&adapter, &record)
     }
 }

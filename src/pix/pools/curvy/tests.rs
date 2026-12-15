@@ -3335,6 +3335,50 @@ async fn a_tree_that_never_catches_up_fails_within_the_tracking_budget() -> anyh
     Ok(())
 }
 
+/// A `409` for a spend an older submission holds is waited out like any relayer lag, and a
+/// batch item keeps its class.
+#[tokio::test]
+async fn a_relayer_spend_conflict_is_waited_out_and_pending() -> anyhow::Result<()> {
+    use super::{
+        relayer::{RelayClient, http_tests::Server},
+        sdk::RsSdkCurvyAdapterError,
+    };
+
+    let server = Server::new(|_, _| {
+        Some((
+            409,
+            serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
+        ))
+    })
+    .await;
+    let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
+    let error = client
+        .submit(
+            curvy_abi::RelayAction::Aggregation,
+            100,
+            2,
+            super::relayer::http_tests::PIX_1,
+            &super::relayer::http_tests::proof(),
+            &[],
+            "request",
+            "spend",
+            "intent",
+        )
+        .await
+        .unwrap_err();
+    let error = RsSdkCurvyAdapterError::from(error);
+    assert!(super::is_retryable_lag(&error.to_string()), "{error}");
+    let pool_error = super::CurvyDepositPoolError::Adapter(error.into());
+    assert!(!pool_error.moved_no_funds(), "{pool_error}");
+    let error: StrategyError = pool_error.into();
+    assert!(error.is_reconciliation_pending(), "{error}");
+    assert!(!error.moved_no_funds(), "{error}");
+    let cloned = super::clone_error(&error);
+    assert!(cloned.is_reconciliation_pending(), "{cloned}");
+    assert!(!cloned.moved_no_funds(), "{cloned}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_relayer_gateway_error_is_waited_out() -> anyhow::Result<()> {
     use super::{
@@ -3367,6 +3411,9 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
         super::CurvyDepositPoolError::ReconciliationPending,
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::AmbiguousAllocation.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayAttemptLimit.into()),
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::Relay(super::relayer::RelayError::Conflict("HTTP 409 Conflict".into())).into(),
+        ),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityPending.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityUnavailable("rpc".into()).into()),
     ] {
