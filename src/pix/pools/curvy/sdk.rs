@@ -677,13 +677,17 @@ pub enum RsSdkCurvyAdapterError {
     /// `out_of_funding` keeps the exhaustion meaning of a tagged [`Self::NoFunding`], so a pool
     /// running dry is still recognisable by [`super::is_out_of_funding`] after an earlier chunk
     /// submitted.
-    ///
-    /// `settled` and `unsubmitted` split the call's deposits where the journal can tell: the ones
-    /// an earlier chunk completed, and the ones no aggregation ever carried.
     #[error("Curvy allocation failed after an earlier chunk was submitted: {source}")]
     AfterSubmission {
         source: anyhow::Error,
         out_of_funding: bool,
+    },
+    /// A failure after an earlier chunk was submitted, with the call's deposits the journal can
+    /// place: the ones an earlier chunk completed, and the ones no aggregation ever carried.
+    /// `error` keeps its own class: the pool's classifiers look through this wrapper.
+    #[error("{error}")]
+    WithProgress {
+        error: Box<RsSdkCurvyAdapterError>,
         settled: Vec<PixAddressId>,
         unsubmitted: Vec<PixAddressId>,
     },
@@ -1325,6 +1329,16 @@ fn stealth_identity(keys: &relayer::CurvyPublicKeys, who: &str) -> Result<Identi
     })
 }
 
+impl RsSdkCurvyAdapterError {
+    /// The failure itself, seen through the batch progress [`Self::WithProgress`] carries.
+    pub(crate) fn class(&self) -> &Self {
+        match self {
+            Self::WithProgress { error, .. } => error,
+            other => other,
+        }
+    }
+}
+
 /// Marks an otherwise fund-free-looking error as following a submission in the same call.
 ///
 /// An error that is already unambiguously not fund-free is left alone, so its own variant still
@@ -1341,8 +1355,6 @@ pub(crate) fn tag_after_submission(error: RsSdkCurvyAdapterError) -> RsSdkCurvyA
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("{error}"),
             out_of_funding,
-            settled: Vec::new(),
-            unsubmitted: Vec::new(),
         }
     } else {
         error
@@ -3458,16 +3470,10 @@ where
         Ok(receipts)
     }
 
-    /// Fills in which of `ids` an `AfterSubmission` failure settled and which no aggregation
-    /// carried. Every allocation record is saved before its aggregation is submitted, so an id with
-    /// no record moved nothing. A store that cannot be read leaves both lists empty: ambiguous.
+    /// Wraps `error` with which of `ids` an earlier chunk settled and which no aggregation carried.
+    /// Every allocation record is saved before its aggregation is submitted, so an id with no record
+    /// moved nothing. A store that cannot be read leaves `error` as it is: ambiguous.
     fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
-        let RsSdkCurvyAdapterError::AfterSubmission {
-            source, out_of_funding, ..
-        } = error
-        else {
-            return error;
-        };
         let progress = ids
             .iter()
             .try_fold((Vec::new(), Vec::new()), |(mut settled, mut unsubmitted), id| {
@@ -3478,15 +3484,16 @@ where
                 }
                 Ok::<_, RsSdkCurvyAdapterError>((settled, unsubmitted))
             });
-        let (settled, unsubmitted) = progress.unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not read the allocation journal; the batch stays ambiguous");
-            Default::default()
-        });
-        RsSdkCurvyAdapterError::AfterSubmission {
-            source,
-            out_of_funding,
-            settled,
-            unsubmitted,
+        match progress {
+            Ok((settled, unsubmitted)) => RsSdkCurvyAdapterError::WithProgress {
+                error: Box::new(error),
+                settled,
+                unsubmitted,
+            },
+            Err(read_error) => {
+                tracing::warn!(%read_error, "could not read the allocation journal; the batch stays ambiguous");
+                error
+            }
         }
     }
 
@@ -5472,22 +5479,24 @@ mod tests {
             .allocate_all(&[deposit(&landed), deposit(&rest)])
             .await
             .unwrap_err();
+        let RsSdkCurvyAdapterError::WithProgress {
+            error: failure,
+            settled,
+            unsubmitted,
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error}");
+        };
         assert!(
             matches!(
-                error,
+                **failure,
                 RsSdkCurvyAdapterError::AfterSubmission {
                     out_of_funding: true,
                     ..
                 }
             ),
-            "{error}"
+            "{failure}"
         );
-        let RsSdkCurvyAdapterError::AfterSubmission {
-            settled, unsubmitted, ..
-        } = &error
-        else {
-            unreachable!("matched above")
-        };
         assert_eq!(settled, &vec![landed.deposit.id]);
         assert_eq!(unsubmitted, &vec![rest.deposit.id]);
         let error: crate::errors::StrategyError =
@@ -5537,14 +5546,66 @@ mod tests {
             .allocate_all(&[deposit(&landed), deposit(&rest)])
             .await
             .unwrap_err();
-        let RsSdkCurvyAdapterError::AfterSubmission {
-            settled, unsubmitted, ..
+        let RsSdkCurvyAdapterError::WithProgress {
+            error: failure,
+            settled,
+            unsubmitted,
         } = &error
         else {
-            panic!("expected AfterSubmission, got {error}");
+            panic!("expected WithProgress, got {error}");
         };
+        assert!(
+            matches!(**failure, RsSdkCurvyAdapterError::AfterSubmission { .. }),
+            "{failure}"
+        );
         assert_eq!(settled, &vec![landed.deposit.id]);
         assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+        Ok(())
+    }
+
+    /// A later chunk's failure that `tag_after_submission` leaves alone keeps its own class, and
+    /// still reports which deposits landed and which no aggregation carried.
+    #[tokio::test]
+    async fn an_untagged_failure_after_a_landed_chunk_reports_the_batch_progress() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| panic!("no request expected, got {path}")).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        // An amount no allocation can carry fails the chunk with `InvalidValue`, which is untagged.
+        let oversized = HoprBalance::from(U256::MAX);
+        let error = adapter
+            .allocate_all(&[
+                (landed.deposit.id, landed.deposit.address, key, landed.deposit.amount),
+                (rest.deposit.id, rest.deposit.address, key, oversized),
+            ])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::WithProgress {
+            error: failure,
+            settled,
+            unsubmitted,
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error}");
+        };
+        assert!(
+            matches!(**failure, RsSdkCurvyAdapterError::InvalidValue(_)),
+            "{failure}"
+        );
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert_eq!(unsubmitted, &vec![rest.deposit.id]);
+
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        let landed_outcome = crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id);
+        assert!(matches!(landed_outcome, Ok((id, ())) if id == landed.deposit.id));
+        let unpaid = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+        assert!(unpaid.moved_no_funds(), "{unpaid}");
         Ok(())
     }
 

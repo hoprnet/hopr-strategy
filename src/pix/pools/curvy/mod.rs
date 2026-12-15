@@ -719,7 +719,7 @@ impl CurvyDepositPoolError {
             // Both are refusals made before this item's aggregation could be submitted. A
             // failure raised after an earlier chunk was submitted arrives as
             // `AfterSubmission`, so it is not mistaken for one of these.
-            Self::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+            Self::Adapter(error) => match adapter_error_class(error) {
                 Some(
                     sdk::RsSdkCurvyAdapterError::NoFunding { .. }
                     | sdk::RsSdkCurvyAdapterError::AllocationCancelled
@@ -765,7 +765,7 @@ impl CurvyDepositPoolError {
             // The recovery state is not confirmed by the endpoint yet.
             Self::ReconciliationPending => true,
             Self::Adapter(error) => matches!(
-                error.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
+                adapter_error_class(error),
                 Some(
                     sdk::RsSdkCurvyAdapterError::AmbiguousAllocation
                         | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
@@ -795,7 +795,7 @@ impl CurvyDepositPoolError {
         let Self::Adapter(error) = self else {
             return false;
         };
-        match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+        match adapter_error_class(error) {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { .. }) => true,
             // A drain that followed an earlier chunk keeps its meaning through the tag, so it is
             // still recognisable as exhaustion even though it is no longer refundable.
@@ -832,6 +832,13 @@ pub fn is_out_of_funding(error: &StrategyError) -> bool {
     }
 }
 
+/// The adapter error behind `error`, seen through the batch progress a later chunk's failure carries.
+fn adapter_error_class(error: &anyhow::Error) -> Option<&sdk::RsSdkCurvyAdapterError> {
+    error
+        .downcast_ref::<sdk::RsSdkCurvyAdapterError>()
+        .map(sdk::RsSdkCurvyAdapterError::class)
+}
+
 /// Reproduces a pool-level error for one batch item, keeping the class a refund keys on.
 ///
 /// `StrategyError` is not `Clone`. `allocate` returns `Other(CurvyDepositPoolError)`, which is
@@ -859,9 +866,8 @@ fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAdd
         },
         _ => None,
     };
-    if let Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
-        source,
-        out_of_funding,
+    if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
+        error: failure,
         settled,
         unsubmitted,
     }) = adapter
@@ -872,8 +878,8 @@ fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAdd
         if unsubmitted.contains(&id) {
             return Err(CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::BeforeSubmission {
-                    source: anyhow::anyhow!("{source}"),
-                    out_of_funding: *out_of_funding,
+                    source: anyhow::anyhow!("{failure}"),
+                    out_of_funding: is_out_of_funding(error),
                 }
                 .into(),
             )
@@ -896,24 +902,19 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
         // Rebuilt from its own type, not its Display string: `moved_no_funds` and
         // `is_reconciliation_pending` downcast, so a string would erase the classification and a
         // fund-free batch would never refund, nor a pending one be counted as pending.
-        CurvyDepositPoolError::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+        CurvyDepositPoolError::Adapter(error) => match adapter_error_class(error) {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { required }) => {
                 CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::NoFunding { required: *required }.into())
             }
-            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
-                source,
-                out_of_funding,
-                settled,
-                unsubmitted,
-            }) => CurvyDepositPoolError::Adapter(
-                sdk::RsSdkCurvyAdapterError::AfterSubmission {
-                    source: anyhow::anyhow!("{source}"),
-                    out_of_funding: *out_of_funding,
-                    settled: settled.clone(),
-                    unsubmitted: unsubmitted.clone(),
-                }
-                .into(),
-            ),
+            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission { source, out_of_funding }) => {
+                CurvyDepositPoolError::Adapter(
+                    sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                        source: anyhow::anyhow!("{source}"),
+                        out_of_funding: *out_of_funding,
+                    }
+                    .into(),
+                )
+            }
             Some(sdk::RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding }) => {
                 CurvyDepositPoolError::Adapter(
                     sdk::RsSdkCurvyAdapterError::BeforeSubmission {

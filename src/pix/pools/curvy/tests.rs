@@ -3393,8 +3393,6 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
             RsSdkCurvyAdapterError::AfterSubmission {
                 source: anyhow::anyhow!("boom"),
                 out_of_funding: false,
-                settled: Vec::new(),
-                unsubmitted: Vec::new(),
             }
             .into(),
         ),
@@ -3485,8 +3483,6 @@ fn only_fund_free_failures_release_the_spend_budget() {
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
             out_of_funding: true,
-            settled: Vec::new(),
-            unsubmitted: Vec::new(),
         }
         .into(),
     )
@@ -3543,9 +3539,11 @@ fn a_partly_settled_batch_is_told_apart_per_item() {
 
     let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
     let error: StrategyError = super::CurvyDepositPoolError::Adapter(
-        RsSdkCurvyAdapterError::AfterSubmission {
-            source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
-            out_of_funding: true,
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(RsSdkCurvyAdapterError::AfterSubmission {
+                source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
+                out_of_funding: true,
+            }),
             settled: vec![landed],
             unsubmitted: vec![unpaid],
         }
@@ -3556,7 +3554,36 @@ fn a_partly_settled_batch_is_told_apart_per_item() {
     assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
     let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
     assert!(unpaid.moved_no_funds(), "{unpaid}");
+    assert!(super::is_out_of_funding(&unpaid), "{unpaid}");
     let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(!in_flight.moved_no_funds(), "{in_flight}");
+}
+
+/// A later chunk's failure that is not tagged, such as a pending finality, still reports the
+/// batch progress, and the items the journal does not place keep the failure's class.
+#[test]
+fn an_untagged_later_chunk_failure_is_told_apart_per_item() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(RsSdkCurvyAdapterError::RelayFinalityPending),
+            settled: vec![landed],
+            unsubmitted: vec![unpaid],
+        }
+        .into(),
+    )
+    .into();
+    assert!(error.is_reconciliation_pending(), "{error}");
+    assert!(!error.moved_no_funds(), "{error}");
+
+    assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
+    let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
+    assert!(unpaid.moved_no_funds(), "{unpaid}");
+    assert!(!super::is_out_of_funding(&unpaid), "{unpaid}");
+    let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(in_flight.is_reconciliation_pending(), "{in_flight}");
     assert!(!in_flight.moved_no_funds(), "{in_flight}");
 }
 
