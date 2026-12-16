@@ -210,9 +210,19 @@ where
             Either::Left((result, _)) => {
                 // The mirror only syncs `self.state` on its own poll tick, so the inner strategy's
                 // state as of exiting (e.g. `Failed`, set just before `run` returned) might not have
-                // been folded in yet. One last sync here, now that `inner_state` is final.
-                self.state
-                    .store(Self::combined(&self.inner_state, &self.node), Ordering::Relaxed);
+                // been folded in yet. One last sync here, now that `inner_state` is final. `run`
+                // can also return an error without the inner strategy ever publishing `Failed`
+                // itself (failing before its own first tick, e.g. a subscription that errors at
+                // startup), so an `Err` result is folded in directly too, not just `inner_state`.
+                let combined = Self::combined(&self.inner_state, &self.node);
+                self.state.store(
+                    if result.is_err() {
+                        combined.max(StrategyState::Failed)
+                    } else {
+                        combined
+                    },
+                    Ordering::Relaxed,
+                );
                 result
             }
             // The mirror loop never ends.
@@ -306,6 +316,30 @@ mod tests {
                 self.steps.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
+        }
+
+        fn state_handle(&self) -> Arc<AtomicStrategyState> {
+            self.state.clone()
+        }
+    }
+
+    /// Fails on its very first poll, without ever touching its own state handle — models a
+    /// strategy that errors out before completing a first tick (e.g. a subscription that fails at
+    /// startup), leaving `inner_state` at whatever it was constructed with.
+    struct FailsImmediately {
+        state: Arc<AtomicStrategyState>,
+    }
+
+    impl std::fmt::Display for FailsImmediately {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailsImmediately")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Strategy for FailsImmediately {
+        async fn run(&mut self) -> crate::errors::Result<()> {
+            Err(crate::errors::StrategyError::Other(anyhow::anyhow!("boom")))
         }
 
         fn state_handle(&self) -> Arc<AtomicStrategyState> {
@@ -471,6 +505,38 @@ mod tests {
             "a ready chain must not hide the strategy's own state"
         );
         task.abort();
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): `run()` returning an error does not, by itself, mean
+    /// the inner strategy ever published `Failed` to its own state handle — a strategy that fails
+    /// before completing a first tick (e.g. a subscription erroring at startup) never gets the
+    /// chance. `ChainAware` must still publish `Failed` in that case, not whatever `inner_state`
+    /// happened to be constructed with.
+    #[tokio::test]
+    async fn chain_aware_should_publish_failed_when_run_returns_an_error_directly() -> anyhow::Result<()> {
+        let keys = ChainKeypair::from_secret(&hex!(
+            "492057cf93e99b31d2a85bc5e98a9c3aa0021feec52c227cc8170e8f7d047775"
+        ))?;
+        let module = Address::from([7u8; 20]);
+        let client = BlokliTestStateBuilder::default()
+            .with_hopr_network_chain_info("piz-palu-staging")
+            .build_dynamic_client(module);
+        let connector = Arc::new(create_test_blokli_connector(&keys, client, module).await?);
+        let node = Arc::new(LifecycleNode::new(connector));
+        node.chain_status().set(ComponentStatus::Ready);
+
+        let inner_state = Arc::new(AtomicStrategyState::new(StrategyState::Running));
+        let mut strategy = ChainAware::new(FailsImmediately { state: inner_state }, node).with_poll_interval(POLL);
+        let state = strategy.state_handle();
+
+        let result = strategy.run().await;
+        assert!(result.is_err(), "the inner strategy's error must propagate");
+        assert_eq!(
+            state.load(Ordering::Relaxed),
+            StrategyState::Failed,
+            "an error from run() must publish Failed even if inner_state was never updated"
+        );
         Ok(())
     }
 
