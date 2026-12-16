@@ -682,8 +682,9 @@ pub enum RsSdkCurvyAdapterError {
         source: anyhow::Error,
         out_of_funding: bool,
     },
-    /// A failure after an earlier chunk was submitted, with the call's deposits the journal can
-    /// place: the ones an earlier chunk completed, and the ones no aggregation ever carried.
+    /// A failure with the call's deposits the journal can place: the ones already completed, and the
+    /// ones no aggregation ever carried. A reconciliation failure leaves the latter empty, because the
+    /// deposits waiting behind the earlier operation stay pending.
     /// `error` keeps its own class: the pool's classifiers look through this wrapper.
     #[error("{error}")]
     WithProgress {
@@ -935,8 +936,8 @@ struct StoredOperatorAggregation {
 enum OlderRelayAttempts {
     /// One was active and has landed: its journal entry and the landed submission.
     Landed(usize, Box<StoredRelayAggregation>, relayer::RelaySubmission),
-    /// None is active and these have failed since the journal last heard of them.
-    NewlyFailed(Vec<usize>),
+    /// None is active and these have failed since the journal last heard of them, with their request ids.
+    NewlyFailed(Vec<(usize, String)>),
     Unsettled,
 }
 
@@ -2905,8 +2906,15 @@ where
         newest: usize,
     ) -> Result<OlderRelayAttempts, RsSdkCurvyAdapterError> {
         let mut newly_failed = Vec::new();
+        // One request timeout for the whole scan: the chain lock is held, and the POST waits behind it.
+        let deadline = tokio::time::Instant::now() + relay.request_timeout();
         for (index, attempt) in attempts[..newest].iter().enumerate().rev() {
-            let submission = match Self::lookup_relay_attempt(relay, attempt).await {
+            let lookup = tokio::time::timeout_at(deadline, Self::lookup_relay_attempt(relay, attempt)).await;
+            let Ok(lookup) = lookup else {
+                tracing::debug!(index, "out of time to ask about older Curvy aggregation attempts");
+                break;
+            };
+            let submission = match lookup {
                 Ok(Some(submission)) => submission,
                 Ok(None) => continue,
                 Err(error) => {
@@ -2919,8 +2927,13 @@ where
             };
             if submission.status == relayer::RelayStatus::Failed {
                 // Only news frees the spend: a failure already seen did not stop the relayer refusing.
-                if attempt.last_status != Some(relayer::RelayStatus::Failed) {
-                    newly_failed.push(index);
+                // A named 409 shares one request id between attempts, so any row holding it counts.
+                let seen = attempts.iter().any(|other| {
+                    other.last_status == Some(relayer::RelayStatus::Failed)
+                        && other.request_id.as_deref() == Some(submission.request_id.as_str())
+                });
+                if attempt.last_status != Some(relayer::RelayStatus::Failed) && !seen {
+                    newly_failed.push((index, submission.request_id.clone()));
                 }
                 continue;
             }
@@ -3048,7 +3061,9 @@ where
                         // One save, so a crash cannot lose the news or act on it twice.
                         let mut current = self.state.lock();
                         let mut next = current.clone();
-                        for older in failed {
+                        for (older, request_id) in failed {
+                            // The id too, so another row naming this request does not find it new.
+                            next.relay_aggregations[older].request_id = Some(request_id);
                             next.relay_aggregations[older].last_status = Some(relayer::RelayStatus::Failed);
                         }
                         next.relay_aggregations[index].rebuild = true;
@@ -3157,9 +3172,15 @@ where
                         } else {
                             // Failure of one candidate says nothing about the other proofs. Journal it,
                             // so a later look at this attempt does not count the failure as news again.
+                            // The replayed proof is possibly stale (its fee root expired, say): a fresh
+                            // one in this call pays the deposits waiting behind it. A proof made in this
+                            // call that fails too is returned, so a call fills at most one journal slot.
                             pending.rebuild = true;
                             pending.last_status = Some(relayer::RelayStatus::Failed);
                             self.save_relay_attempt(index, pending)?;
+                            if !rebuilt {
+                                continue;
+                            }
                         }
                     }
                     return Err(error.into());
@@ -3503,14 +3524,17 @@ where
         // Reconciliation resumes an aggregation an earlier run may have broadcast, and a rebuild
         // re-proves one it may still land. Whatever the error, it is not a pre-submission
         // refusal, so it is tagged as such rather than read as fund-free.
-        self.reconcile_relay_aggregation().await.map_err(tag_after_submission)?;
+        // The batch may be a retry of a call whose first chunk landed, so what it settled is kept.
+        self.reconcile_relay_aggregation()
+            .await
+            .map_err(|error| self.with_settled_progress(tag_after_submission(error), deposits))?;
         let ambiguous = self.state.lock().ambiguous_allocation;
         if ambiguous && !self.reconcile_ambiguous_allocation().await? {
             return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
         }
         self.reconcile_operator_aggregation()
             .await
-            .map_err(tag_after_submission)?;
+            .map_err(|error| self.with_settled_progress(tag_after_submission(error), deposits))?;
         let (deposits, completed_earlier) = {
             // Every journal has been reconciled above, so a prepared record none of them names
             // was never submitted: its preparation was interrupted before the attempt was
@@ -3605,6 +3629,33 @@ where
                 tracing::warn!(%read_error, "could not read the allocation journal; the batch stays ambiguous");
                 error
             }
+        }
+    }
+
+    /// Like [`Self::with_batch_progress`] for a reconciliation failure: only the settled deposits are kept, so
+    /// the ones waiting behind the earlier operation keep the error's class. A deposit is settled when its
+    /// record is `Completed` with these very terms; an id reused with others is refused later. With nothing
+    /// settled, or a journal that cannot be read, `error` is returned as it is.
+    fn with_settled_progress(
+        &self,
+        error: RsSdkCurvyAdapterError,
+        deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
+    ) -> RsSdkCurvyAdapterError {
+        let settled = deposits
+            .iter()
+            .filter_map(|(id, address, scan_key, amount)| {
+                let record = self.store.allocation(&id_bytes(id)).ok().flatten()?;
+                (record.stage == StoredAllocationStage::Completed && record.matches(address, *scan_key, *amount))
+                    .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        if settled.is_empty() {
+            return error;
+        }
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(error),
+            settled,
+            unsubmitted: Vec::new(),
         }
     }
 
@@ -9332,6 +9383,8 @@ mod tests {
         by_intent: Option<serde_json::Value>,
         refuse: bool,
         accepted: serde_json::Value,
+        /// Answers to the first accepted POSTs, in order; `accepted` answers the rest.
+        accepted_script: Vec<serde_json::Value>,
         land: bool,
         posts: Vec<String>,
         polls: usize,
@@ -9394,10 +9447,15 @@ mod tests {
                     serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
                 ));
             }
-            if model.land && model.accepted["status"] == "included" {
+            let reply = if model.accepted_script.is_empty() {
+                model.accepted.clone()
+            } else {
+                model.accepted_script.remove(0)
+            };
+            if model.land && reply["status"] == "included" {
                 model.notes = store.load().unwrap().relay_aggregations.last().unwrap().emitted.clone();
             }
-            Some((200, model.accepted.clone()))
+            Some((200, reply))
         })
         .await)
     }
@@ -9575,20 +9633,84 @@ mod tests {
         }
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.store.load()?.relay_aggregations.len(), 3);
-        // Released: the refused proof is stale and fails, then a fresh one lands.
+        // Released: the refused proof is stale and fails, and a fresh one lands in the same call.
         {
             let mut model = model.lock();
             model.refuse = false;
+            model.accepted_script = vec![answer("failed", "accepted").1, answer("included", "accepted").1];
         }
-        assert!(matches!(
-            reconcile_counting(&adapter, &builds).await,
-            Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Failed(_)))
-        ));
-        model.lock().accepted = answer("included", "accepted").1;
         reconcile_counting(&adapter, &builds).await?.unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 2);
-        assert_eq!(model.lock().posts.last().unwrap(), "replacement-3");
+        assert_eq!(model.lock().posts[10..], ["replacement-2", "replacement-3"]);
         assert_completed(&adapter, &record)
+    }
+
+    /// A fresh proof that fails too is returned, so a call fills one journal slot at most. With the older failure
+    /// already known the replay is posted first, fails, and only then is the fresh proof made.
+    #[tokio::test]
+    async fn a_fresh_proof_that_fails_too_is_returned_and_costs_one_slot_per_call() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for known in [false, true] {
+            let (_state, model, _server, adapter) = spend_adapter(
+                vec![answer("failed", "stuck")],
+                |model| {
+                    model.refuse = false;
+                    model.accepted = answer("failed", "accepted").1;
+                },
+                std::time::Duration::ZERO,
+            )
+            .await?;
+            held_journal(&adapter, 2)?;
+            if known {
+                let mut current = adapter.state.lock();
+                current.relay_aggregations[0].last_status = Some(relayer::RelayStatus::Failed);
+                adapter.store.save(&current)?;
+            }
+            let builds = AtomicUsize::new(0);
+            for call in 1..=3 {
+                assert!(matches!(
+                    reconcile_counting(&adapter, &builds).await,
+                    Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Failed(_)))
+                ));
+                assert_eq!(builds.load(Ordering::SeqCst), call);
+                assert_eq!(adapter.store.load()?.relay_aggregations.len(), 2 + call);
+                // Known: the replay of `replacement-1` goes first. Not known: the scan's news rebuilds before any post.
+                let first = if known { 1 } else { 2 };
+                let posts = (first..2 + call)
+                    .map(|n| format!("replacement-{n}"))
+                    .collect::<Vec<_>>();
+                assert_eq!(model.lock().posts, posts);
+            }
+        }
+        Ok(())
+    }
+
+    /// With a full journal there is no slot for a fresh proof: the newest failing on replay ends in the limit.
+    #[tokio::test]
+    async fn a_full_journal_whose_newest_proof_fails_on_replay_ends_in_the_attempt_limit() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) = spend_adapter(
+            vec![answer("failed", "stuck")],
+            |model| {
+                model.refuse = false;
+                model.accepted = answer("failed", "accepted").1;
+            },
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        held_journal(&adapter, MAX_RELAY_AGGREGATION_ATTEMPTS)?;
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..2 {
+            assert!(matches!(
+                reconcile_counting(&adapter, &builds).await,
+                Err(RsSdkCurvyAdapterError::RelayAttemptLimit)
+            ));
+            assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(
+                adapter.store.load()?.relay_aggregations.len(),
+                MAX_RELAY_AGGREGATION_ATTEMPTS
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -9649,7 +9771,8 @@ mod tests {
         Ok(())
     }
 
-    /// The older attempt lands, but its outputs are not finalized: both attempts stay as they were.
+    /// The older attempt lands, but its outputs are not finalized: the landing is journalled, and
+    /// both entries stay until finality.
     #[tokio::test]
     async fn a_landed_older_attempt_keeps_both_journal_entries_until_finalized() -> anyhow::Result<()> {
         let (_state, model, _server, adapter) = spend_adapter(
@@ -9695,16 +9818,395 @@ mod tests {
             adapter.store.save(&current)?;
         }
         let builds = std::sync::atomic::AtomicUsize::new(0);
-        assert!(matches!(
-            reconcile_counting(&adapter, &builds).await,
-            Err(RsSdkCurvyAdapterError::Relay(relayer::RelayError::Failed(_)))
-        ));
-        for _ in 0..4 {
+        // The failure is replaced in the same call; the fresh proof is refused.
+        for _ in 0..5 {
             assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
         }
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(adapter.store.load()?.relay_aggregations.len(), 3);
-        assert_eq!(model.lock().posts.len(), 4);
+        assert_eq!(model.lock().posts.len(), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_failed_request_behind_two_attempts_triggers_one_rebuild() -> anyhow::Result<()> {
+        for shared in [true, false] {
+            let (_state, _model, _server, adapter) = spend_adapter(
+                vec![answer("failed", "stuck")],
+                |model| model.mid = vec![answer("failed", "mid")],
+                std::time::Duration::ZERO,
+            )
+            .await?;
+            held_journal(&adapter, 3)?;
+            {
+                // The middle attempt was polled to `Failed` under the id of the first, or under its own.
+                let mut current = adapter.state.lock();
+                current.relay_aggregations[1].request_id = Some(if shared { "stuck" } else { "mid" }.into());
+                current.relay_aggregations[1].last_status = Some(relayer::RelayStatus::Failed);
+                adapter.store.save(&current)?;
+            }
+            let builds = std::sync::atomic::AtomicUsize::new(0);
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+            // A distinct request that failed is news again; the same one is not.
+            assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), usize::from(!shared));
+        }
+        Ok(())
+    }
+
+    /// The whole scan of older attempts shares one request timeout, not one per attempt.
+    #[tokio::test]
+    async fn hanging_lookups_of_older_attempts_cost_one_request_timeout_in_all() -> anyhow::Result<()> {
+        let timeout = std::time::Duration::from_millis(500);
+        let (_state, _model, _server, mut adapter) = spend_adapter(vec![], |_| {}, std::time::Duration::ZERO).await?;
+        // Every lookup by request id hangs; the newest attempt is unknown by intent, and the POST is refused.
+        let hanging = relayer::http_tests::Server::concurrent(|request| async move {
+            if request.path == "/relay/submit" {
+                return Some((
+                    409,
+                    serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
+                ));
+            }
+            if request.path.starts_with("/relay/intent/") {
+                return Some((404, serde_json::json!({"error":"NotFoundError","message":"not found"})));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            None
+        })
+        .await;
+        adapter.relay = Some(Arc::new(relayer::RelayClient::new(hanging.url.clone(), timeout)?));
+        held_journal(&adapter, MAX_RELAY_AGGREGATION_ATTEMPTS)?;
+        {
+            let mut current = adapter.state.lock();
+            for (round, attempt) in current.relay_aggregations.iter_mut().enumerate().skip(1).take(6) {
+                attempt.request_id = Some(format!("older-{round}"));
+            }
+            adapter.store.save(&current)?;
+        }
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let result = reconcile_counting(&adapter, &builds).await;
+        let elapsed = started.elapsed();
+        assert!(is_conflict(&result), "{result:?}");
+        // Seven older attempts would cost seven timeouts one by one.
+        assert!(elapsed < timeout * 4, "{elapsed:?}");
+        assert_eq!(
+            adapter.store.load()?.relay_aggregations.len(),
+            MAX_RELAY_AGGREGATION_ATTEMPTS
+        );
+        Ok(())
+    }
+
+    /// `allocate` runs the batch again after a retryable error. When that run fails in reconciliation behind
+    /// an earlier operation, the deposits the first run settled stay settled and the rest stay pending.
+    #[tokio::test]
+    async fn a_reconciliation_failure_keeps_the_settled_items_of_the_batch() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) =
+            spend_adapter(vec![answer("submitted", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        held_journal(&adapter, 2)?;
+        let key = scan_key("07", "0b")?;
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let (landed, rest) = (fixture(7), fixture(8));
+
+        // Nothing settled: the error is returned as it is.
+        let error = adapter.allocate_all(&[deposit(&rest)]).await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))),
+            "{error}"
+        );
+
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::WithProgress {
+            error: failure,
+            settled,
+            unsubmitted,
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error}");
+        };
+        assert!(
+            matches!(
+                **failure,
+                RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))
+            ),
+            "{failure}"
+        );
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert!(unsubmitted.is_empty(), "the waiting deposit must not turn fund-free");
+
+        // Per item: the settled one succeeded, the other keeps the pending class.
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        assert!(matches!(
+            crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id),
+            Ok((id, ())) if id == landed.deposit.id
+        ));
+        let waiting = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+        assert!(waiting.is_reconciliation_pending(), "{waiting}");
+        assert!(!waiting.moved_no_funds(), "{waiting}");
+
+        // An id reused with other terms is not settled: it is refused later, and stays pending behind the conflict.
+        let changed = (
+            landed.deposit.id,
+            landed.deposit.address,
+            key,
+            HoprBalance::from(U256::from(9)),
+        );
+        let error = adapter.allocate_all(&[changed, deposit(&rest)]).await.unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    /// A deposit whose own aggregation is the one in conflict has a `Prepared` record with these very terms.
+    /// It is not paid yet, so it stays pending rather than count as settled.
+    #[tokio::test]
+    async fn a_prepared_deposit_behind_its_own_conflict_is_not_settled() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) =
+            spend_adapter(vec![answer("submitted", "stuck")], |_| {}, std::time::Duration::ZERO).await?;
+        let record = held_journal(&adapter, 2)?;
+        let (held, key) = (fixture(7).deposit, scan_key("07", "0b")?);
+        let id = PixAddressId::try_from(&record.id[..])?;
+        assert!(
+            record.matches(&held.address, key, held.amount),
+            "the deposit must use the record's own terms"
+        );
+        let error = adapter
+            .allocate_all(&[(id, held.address, key, held.amount)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    /// The operator reconciliation fails behind a settled item: the item stays settled.
+    #[tokio::test]
+    async fn an_operator_reconciliation_failure_keeps_the_settled_items() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|path, _| {
+            Some((500, serde_json::json!({ "error": format!("{path} is down") })))
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let (landed, rest) = (fixture(7), fixture(8));
+        let mut record = StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        {
+            let endpoints = adapter.client.get().unwrap().1.clone();
+            let mut current = adapter.state.lock();
+            let note = StoredNote::from(&Adapter::owned_note(&fixture(5))?);
+            current.operator_aggregations = vec![StoredOperatorAggregation {
+                chain_id: endpoints.chain_id,
+                aggregator: endpoints.aggregator.clone(),
+                inputs: vec![note.clone()],
+                change: note.clone(),
+                emitted: vec![note],
+                allocation_ids: vec![],
+            }];
+            adapter.store.save_update(&current, &[record], &[])?;
+        }
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let error = adapter
+            .allocate_all(&[deposit(&landed), deposit(&rest)])
+            .await
+            .unwrap_err();
+        let RsSdkCurvyAdapterError::WithProgress {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error:?}");
+        };
+        assert_eq!(settled, &vec![landed.deposit.id]);
+        assert!(unsubmitted.is_empty());
+        Ok(())
+    }
+
+    /// The replay fails and the real rebuild is refused by the SDK before it proves. That refusal reads fund-free
+    /// on its own; behind a posted aggregation it must not.
+    #[tokio::test]
+    async fn a_refused_rebuild_after_a_failed_replay_is_not_fund_free() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let server = relayer::http_tests::Server::new(|path, body| {
+            let query = body["query"].as_str().unwrap_or_default();
+            Some(if path == "/protocol" {
+                (200, serde_json::json!({"data":{"feeCollector":null}}))
+            } else if path == "/relay/submit" {
+                answer("failed", "replayed")
+            } else if path.starts_with("/relay/") {
+                (404, serde_json::Value::Null)
+            } else if query.contains("curvyVaultFees") {
+                (
+                    200,
+                    serde_json::json!({"data":{
+                        "curvyVaultFees":{"__typename":"CurvyVaultFees","depositFee":"0","withdrawalFee":"0"},
+                        "curvyAggregatorFees":{
+                            "__typename":"CurvyAggregatorFees","protocolFeePerThousand":"0",
+                            "commitmentFeeRoot":"0x01","feeNotePublicKey":["1","2"]
+                        },
+                        "curvyVaultTokenCount":{"__typename":"CurvyVaultTokenCount","count":"0"}
+                    }}),
+                )
+            } else {
+                recovery_chain_response(&body, &[], true)
+            })
+        })
+        .await;
+        let adapter = test_adapter(&state, server.url.clone())?;
+        held_journal(&adapter, 2)?;
+        let rest = fixture(8);
+        let key = scan_key("07", "0b")?;
+        let error = adapter
+            .allocate_all(&[(rest.deposit.id, rest.deposit.address, key, rest.deposit.amount)])
+            .await
+            .unwrap_err();
+        assert!(
+            super::super::is_pre_submission_refusal(&error.to_string()),
+            "the test did not reach the SDK's refusal: {error:?}"
+        );
+        assert!(!crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).moved_no_funds());
+        Ok(())
+    }
+
+    /// One failed request found by intent on a row with no request id is news once, not again when another row
+    /// names the same request.
+    #[tokio::test]
+    async fn a_failure_found_by_intent_is_news_once_even_for_another_row_with_that_id() -> anyhow::Result<()> {
+        let (_state, _model, _server, adapter) = spend_adapter(
+            vec![],
+            |model| {
+                model.by_intent = Some(answer("failed", "mid").1);
+                model.mid = vec![
+                    (503, serde_json::json!({"error":"unavailable"})),
+                    answer("failed", "mid"),
+                ];
+            },
+            std::time::Duration::ZERO,
+        )
+        .await?;
+        held_journal(&adapter, 3)?;
+        {
+            let mut current = adapter.state.lock();
+            current.relay_aggregations[0].request_id = None;
+            current.relay_aggregations[1].request_id = Some("mid".into());
+            adapter.store.save(&current)?;
+        }
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..4 {
+            assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+        }
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// The attempt's own `Failed` is old news even when its row has no request id to compare (an older journal).
+    #[tokio::test]
+    async fn a_row_already_marked_failed_is_not_news_again() -> anyhow::Result<()> {
+        for marked in [false, true] {
+            let (_state, _model, _server, adapter) = spend_adapter(
+                vec![],
+                |model| model.by_intent = Some(answer("failed", "stuck").1),
+                std::time::Duration::ZERO,
+            )
+            .await?;
+            held_journal(&adapter, 2)?;
+            {
+                let mut current = adapter.state.lock();
+                current.relay_aggregations[0].request_id = None;
+                current.relay_aggregations[0].last_status = marked.then_some(relayer::RelayStatus::Failed);
+                adapter.store.save(&current)?;
+            }
+            let builds = std::sync::atomic::AtomicUsize::new(0);
+            for _ in 0..4 {
+                assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+            }
+            assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), usize::from(!marked));
+        }
+        Ok(())
+    }
+
+    /// An older attempt whose lookup hangs ends the scan at the deadline, and what it found before is used.
+    #[tokio::test]
+    async fn a_scan_out_of_time_still_uses_the_failures_it_found() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for news_first in [false, true] {
+            let state = RedbCurvyDepositState::in_memory()?;
+            let store = Arc::new(RedbCurvySdkStore::new(&state)?);
+            let refuse = Arc::new(AtomicBool::new(true));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let notes = Arc::new(parking_lot::Mutex::new(Vec::<StoredNote>::new()));
+            let server = relayer::http_tests::Server::concurrent({
+                let (refuse, posts, notes) = (refuse.clone(), posts.clone(), notes.clone());
+                move |request| {
+                    let (refuse, posts, notes, store) = (refuse.clone(), posts.clone(), notes.clone(), store.clone());
+                    async move {
+                        let path = request.path.as_str();
+                        if path == "/graphql" {
+                            return Some(recovery_chain_response(&request.body, &notes.lock(), true));
+                        }
+                        if path == "/relay/submission/hang/status" {
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            return None;
+                        }
+                        if path == "/relay/submission/failed/status" {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            return Some(answer("failed", "failed"));
+                        }
+                        if path == "/relay/submit" {
+                            if refuse.load(Ordering::SeqCst) {
+                                return Some((409, serde_json::json!({"error":"ConflictError","message":"active"})));
+                            }
+                            // Without news the replayed proof is stale, and the fresh one lands.
+                            if posts.fetch_add(1, Ordering::SeqCst) == 0 && !news_first {
+                                return Some(answer("failed", "replayed"));
+                            }
+                            *notes.lock() = store.load().unwrap().relay_aggregations.last().unwrap().emitted.clone();
+                            return Some(answer("included", "fresh"));
+                        }
+                        Some((404, serde_json::json!({"error":"NotFoundError","message":"not found"})))
+                    }
+                }
+            })
+            .await;
+            let mut adapter = test_adapter(&state, server.url.clone())?;
+            adapter.relay = Some(Arc::new(relayer::RelayClient::new(
+                server.url.clone(),
+                std::time::Duration::from_millis(600),
+            )?));
+            let record = held_journal(&adapter, 3)?;
+            {
+                // Newest first: the second row is asked before the first.
+                let mut current = adapter.state.lock();
+                let (first, second) = if news_first {
+                    ("hang", "failed")
+                } else {
+                    ("failed", "hang")
+                };
+                current.relay_aggregations[0].request_id = Some(first.into());
+                current.relay_aggregations[1].request_id = Some(second.into());
+                adapter.store.save(&current)?;
+            }
+            let builds = AtomicUsize::new(0);
+            for _ in 0..2 {
+                assert!(is_conflict(&reconcile_counting(&adapter, &builds).await));
+                // The failure found before the deadline is acted on once; a hang alone is not news.
+                assert_eq!(builds.load(Ordering::SeqCst), usize::from(news_first));
+            }
+            refuse.store(false, Ordering::SeqCst);
+            reconcile_counting(&adapter, &builds).await?.unwrap();
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_completed(&adapter, &record)?;
+        }
         Ok(())
     }
 

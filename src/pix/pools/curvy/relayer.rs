@@ -653,6 +653,11 @@ impl RelayClient {
         }
     }
 
+    /// The bound on one request, for a caller that shares it across several lookups.
+    pub(super) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     fn endpoint(&self, path: &str) -> Result<Url, RelayError> {
         self.base_url.join(path).map_err(|error| {
             RelayError::Transport(format!("{path} is not a valid path under the relayer URL: {error}"))
@@ -876,7 +881,7 @@ impl RelayClient {
     /// ```no_run
     /// # use hopr_strategy::pix::pools::curvy::relayer::{RelayClient, RelayError};
     /// # async fn relay(client: &RelayClient, request: &curvy_sdk::PixWithdrawalRequest) -> Result<(), RelayError> {
-    /// let submission = client
+    /// let submission = match client
     ///     .submit(
     ///         curvy_abi::RelayAction::Withdrawal,
     ///         100, // EVM chain id: Gnosis
@@ -888,7 +893,13 @@ impl RelayClient {
     ///         &request.spend_key,
     ///         "6f1c2a7e-0b9d-4e53-9a41-2d8c5b7f3e10", // the journalled intent id
     ///     )
-    ///     .await?;
+    ///     .await
+    /// {
+    ///     Ok(submission) => submission,
+    ///     // Another submission holds the notes: the spend stays pending, and the proof is posted again later.
+    ///     Err(RelayError::Conflict(_)) => return Ok(()),
+    ///     Err(error) => return Err(error),
+    /// };
     /// # let _ = submission;
     /// # Ok(())
     /// # }
