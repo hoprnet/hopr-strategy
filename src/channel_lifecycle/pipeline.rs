@@ -4378,6 +4378,62 @@ mod tests {
         Ok(())
     }
 
+    /// Regression (review, @NumberFour8): the refusal in the test above happens inside a spawned
+    /// task, after the tick that queued it already published its state (`StatePublisher` dropped
+    /// at the end of that tick's synchronous run) — it has no way to reach that publish. It must
+    /// instead wake the run loop for an unscheduled tick, so the published state does not sit
+    /// stale until the next scheduled `tick_interval`, which can be minutes.
+    #[tokio::test]
+    async fn a_late_dispatch_refusal_wakes_the_run_loop_for_an_unscheduled_tick() -> anyhow::Result<()> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let network = crate::testing::TestNetworkView::new();
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        status.set(ComponentStatus::Ready);
+        let mut inner = fresh_inner_over(
+            ChannelLifecycleConfig::default(),
+            Arc::new(selector::DefaultSelector),
+            node,
+        );
+        let mut wake_rx = inner.wake_rx.take().expect("constructed with a wake channel");
+
+        // Same race as the test above: admitted while ready, refused inside the spawned task once
+        // the chain degrades before that task's first poll.
+        inner.try_fund_channel(&channel, HoprBalance::new_base(1));
+        status.set(ComponentStatus::Degraded("writes stalled".into()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "a late refusal inside the spawned task must wake the run loop for an unscheduled tick"
+        );
+
+        Ok(())
+    }
+
     /// Regression (review, @NumberFour8): every pass's `state.set(StrategyState::Degraded)` for
     /// `DispatchOutcome::ChainDegraded` is wired through an exhaustive `match` — a missing arm is
     /// a compile error (see the precedent at `open_pass_does_not_redirect_to_an_unaffordable_topup`
