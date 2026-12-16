@@ -102,7 +102,7 @@ impl ChannelLifecycleStrategy {
             None => Arc::new(DefaultSelector),
         };
 
-        let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         Ok(Box::new(ChannelLifecycleStrategyInner {
             cfg: self.cfg,
             node,
@@ -213,12 +213,11 @@ where
 
         // Lets a spawned write's in-task dispatch refusal (see `spawn_leased`) bring forward an
         // unscheduled tick instead of leaving the published state stale until `tick_interval`.
-        let wake_rx = self.wake_rx.take().expect("run is only ever called once");
-        // Boxed and pinned: `Merge` requires each stream `Unpin`, which `stream::unfold`'s
-        // returned type is not on its own.
-        let wake_stream = Box::pin(futures::stream::unfold(wake_rx, |mut rx| async move {
-            rx.recv().await.map(|()| (LoopEvent::Wake, rx))
-        }));
+        let wake_stream = self
+            .wake_rx
+            .take()
+            .expect("run is only ever called once")
+            .map(|()| LoopEvent::Wake);
 
         let mut driver = futures_concurrency::stream::Merge::merge((tick_stream, event_stream, wake_stream));
 

@@ -474,8 +474,8 @@ struct ChannelLifecycleStrategyInner<N> {
     /// can be minutes) would otherwise bring it there. Capacity 1 and a non-blocking send: several
     /// refusals arriving close together collapse into a single extra tick rather than queuing one
     /// each. `run` is the sole reader.
-    wake: tokio::sync::mpsc::Sender<()>,
-    wake_rx: Option<tokio::sync::mpsc::Receiver<()>>,
+    wake: futures::channel::mpsc::Sender<()>,
+    wake_rx: Option<futures::channel::mpsc::Receiver<()>>,
 }
 
 impl<N> ChannelLifecycleStrategyInner<N> {

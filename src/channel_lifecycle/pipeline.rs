@@ -460,7 +460,7 @@ where
 
         let leases = Arc::clone(leases);
         let node = self.node.clone();
-        let wake = self.wake.clone();
+        let mut wake = self.wake.clone();
         let action = async move {
             // Checked again here, not only above: this task may not get its first poll until
             // well after `spawn_leased` returns (e.g. other synchronous work still running on a
@@ -3430,7 +3430,7 @@ mod tests {
         use parking_lot::Mutex;
 
         fn fresh_inner(cfg: ChannelLifecycleConfig) -> ChannelLifecycleStrategyInner<()> {
-            let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
+            let (wake, wake_rx) = futures::channel::mpsc::channel(1);
             ChannelLifecycleStrategyInner {
                 cfg,
                 node: Arc::new(()),
@@ -3559,7 +3559,7 @@ mod tests {
 
         // ── Simulate old instance: accumulate in-flight state, then drop ─────
         {
-            let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
+            let (wake, wake_rx) = futures::channel::mpsc::channel(1);
             let old = ChannelLifecycleStrategyInner {
                 cfg: ChannelLifecycleConfig::default(),
                 node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -3588,7 +3588,7 @@ mod tests {
         }
 
         // ── Fresh instance starts cold ────────────────────────────────────────
-        let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         let fresh = ChannelLifecycleStrategyInner {
             cfg: ChannelLifecycleConfig::default(),
             node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -4573,7 +4573,7 @@ mod tests {
         selector: Arc<dyn selector::Selector>,
         node: Arc<N>,
     ) -> ChannelLifecycleStrategyInner<N> {
-        let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         ChannelLifecycleStrategyInner {
             cfg,
             node,
