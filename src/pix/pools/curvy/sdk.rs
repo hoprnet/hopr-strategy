@@ -2909,6 +2909,11 @@ where
         // One request timeout for the whole scan: the chain lock is held, and the POST waits behind it.
         let deadline = tokio::time::Instant::now() + relay.request_timeout();
         for (index, attempt) in attempts[..newest].iter().enumerate().rev() {
+            // `Failed` is final: only the newest attempt is posted again, and a landing is found on chain by
+            // `relay_winner`.
+            if attempt.last_status == Some(relayer::RelayStatus::Failed) {
+                continue;
+            }
             let lookup = tokio::time::timeout_at(deadline, Self::lookup_relay_attempt(relay, attempt)).await;
             let Ok(lookup) = lookup else {
                 tracing::debug!(index, "out of time to ask about older Curvy aggregation attempts");
@@ -2932,7 +2937,7 @@ where
                     other.last_status == Some(relayer::RelayStatus::Failed)
                         && other.request_id.as_deref() == Some(submission.request_id.as_str())
                 });
-                if attempt.last_status != Some(relayer::RelayStatus::Failed) && !seen {
+                if !seen {
                     newly_failed.push((index, submission.request_id.clone()));
                 }
                 continue;
@@ -3634,8 +3639,8 @@ where
 
     /// Like [`Self::with_batch_progress`] for a reconciliation failure: only the settled deposits are kept, so
     /// the ones waiting behind the earlier operation keep the error's class. A deposit is settled when its
-    /// record is `Completed` with these very terms; an id reused with others is refused later. With nothing
-    /// settled, or a journal that cannot be read, `error` is returned as it is.
+    /// record is `Completed` with these very terms; an id reused with others is refused later. A record that
+    /// cannot be read is logged and counts as not settled. With nothing settled, `error` is returned as it is.
     fn with_settled_progress(
         &self,
         error: RsSdkCurvyAdapterError,
@@ -3644,7 +3649,18 @@ where
         let settled = deposits
             .iter()
             .filter_map(|(id, address, scan_key, amount)| {
-                let record = self.store.allocation(&id_bytes(id)).ok().flatten()?;
+                let record = self
+                    .store
+                    .allocation(&id_bytes(id))
+                    .inspect_err(|read_error| {
+                        tracing::warn!(
+                            %read_error,
+                            allocation = ?id,
+                            "could not read an allocation record; it counts as not settled"
+                        );
+                    })
+                    .ok()
+                    .flatten()?;
                 (record.stage == StoredAllocationStage::Completed && record.matches(address, *scan_key, *amount))
                     .then_some(*id)
             })
@@ -10208,6 +10224,63 @@ mod tests {
             assert_completed(&adapter, &record)?;
         }
         Ok(())
+    }
+
+    /// Rows already `Failed` are final: the scan neither asks about them nor spends the deadline on them,
+    /// and reaches the older attempt that holds the spend.
+    #[tokio::test]
+    async fn failed_rows_are_skipped_so_the_scan_reaches_an_older_landing() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = RedbCurvyDepositState::in_memory()?;
+        let store = Arc::new(RedbCurvySdkStore::new(&state)?);
+        let notes = Arc::new(parking_lot::Mutex::new(Vec::<StoredNote>::new()));
+        let failed_asked = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::concurrent({
+            let (notes, failed_asked) = (notes.clone(), failed_asked.clone());
+            move |request| {
+                let (notes, failed_asked, store) = (notes.clone(), failed_asked.clone(), store.clone());
+                async move {
+                    let path = request.path.as_str();
+                    if path == "/graphql" {
+                        return Some(recovery_chain_response(&request.body, &notes.lock(), true));
+                    }
+                    if path == "/relay/submission/stuck/status" {
+                        *notes.lock() = store.load().unwrap().relay_aggregations[0].emitted.clone();
+                        return Some(answer("included", "stuck"));
+                    }
+                    if path.starts_with("/relay/submission/failed-") {
+                        failed_asked.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        return None;
+                    }
+                    if path == "/relay/submit" {
+                        return Some((409, serde_json::json!({"error":"ConflictError","message":"active"})));
+                    }
+                    Some((404, serde_json::json!({"error":"NotFoundError","message":"not found"})))
+                }
+            }
+        })
+        .await;
+        let mut adapter = test_adapter(&state, server.url.clone())?;
+        adapter.relay = Some(Arc::new(relayer::RelayClient::new(
+            server.url.clone(),
+            std::time::Duration::from_secs(3),
+        )?));
+        let record = held_journal(&adapter, 4)?;
+        {
+            // Two rows newer than the landed one are `Failed` already, and their lookups would hang.
+            let mut current = adapter.state.lock();
+            for (round, attempt) in current.relay_aggregations.iter_mut().enumerate().skip(1).take(2) {
+                attempt.request_id = Some(format!("failed-{round}"));
+                attempt.last_status = Some(relayer::RelayStatus::Failed);
+            }
+            adapter.store.save(&current)?;
+        }
+        let builds = AtomicUsize::new(0);
+        reconcile_counting(&adapter, &builds).await?.unwrap();
+        assert_eq!(failed_asked.load(Ordering::SeqCst), 0);
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert_completed(&adapter, &record)
     }
 
     #[tokio::test]

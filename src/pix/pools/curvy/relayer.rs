@@ -522,8 +522,18 @@ impl ProtocolEnvelope {
     }
 }
 
+/// The start of a relayer body for an error text: bounded, and with control characters as spaces, so
+/// a body cannot split a log line.
+fn quote_body(body: &str) -> String {
+    body.chars()
+        .take(MAX_CONFLICT_BODY_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Errors the relayer reports that a caller must distinguish.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RelayError {
     /// A previously assigned request id is no longer tracked; its proof may still land.
     #[error("the Curvy relayer no longer knows request {0}")]
@@ -946,10 +956,8 @@ impl RelayClient {
             let body = response.text().await.map_err(|error| {
                 RelayError::Transport(format!("reading the relayer's response: {}", with_causes(&error)))
             })?;
-            return serde_json::from_str::<RelaySubmission>(&body).map_err(|_| {
-                let quoted: String = body.chars().take(MAX_CONFLICT_BODY_CHARS).collect();
-                RelayError::Conflict(format!("HTTP {status}: {quoted}"))
-            });
+            return serde_json::from_str::<RelaySubmission>(&body)
+                .map_err(|_| RelayError::Conflict(format!("HTTP {status}: {}", quote_body(&body))));
         }
         Self::decode(response).await
     }
@@ -2289,6 +2297,20 @@ pub(super) mod http_tests {
         assert!(text.contains("another proof generation is active"), "{text}");
         assert!(text.contains("HTTP 409"), "{text}");
         Ok(())
+    }
+
+    /// The stub server sends JSON, which escapes control characters, so the quoting is tested directly.
+    #[test]
+    fn a_conflict_body_is_quoted_without_control_characters() {
+        let quoted = quote_body("busy\nretry\r\n\tlater\u{1b}[31m now\u{85}!");
+        assert!(!quoted.chars().any(char::is_control), "{quoted:?}");
+        for word in ["busy", "retry", "later", "now"] {
+            assert!(quoted.contains(word), "{quoted:?}");
+        }
+        assert_eq!(
+            quote_body(&"é\n".repeat(MAX_CONFLICT_BODY_CHARS)).chars().count(),
+            MAX_CONFLICT_BODY_CHARS
+        );
     }
 
     #[tokio::test]
