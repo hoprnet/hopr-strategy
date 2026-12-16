@@ -192,7 +192,8 @@ async fn redeems_ticket_on_channel_closure_while_chain_degraded(fixture: Integra
     let initial_index = scenario.initial.ticket_index;
     let initial_balance = scenario.initial.balance;
 
-    node.chain_status().set(ComponentStatus::Degraded("simulated chain trouble".into()));
+    node.chain_status()
+        .set(ComponentStatus::Degraded("simulated chain trouble".into()));
 
     let mut strategy = AutoRedeemingStrategy::new(
         AutoRedeemingStrategyConfig {
