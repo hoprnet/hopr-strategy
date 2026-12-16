@@ -11,11 +11,14 @@ use hopr_api::{
     node::{ActionableEventSource, HasChainApi, HasGraphView, HasNetworkView, PacketTransport},
     types::{
         internal::prelude::{ChannelDirection, ChannelEntry, ChannelStatus},
-        primitive::prelude::Address,
+        primitive::prelude::{Address, HoprBalance},
     },
 };
 
-use super::{ChannelLifecycleStrategyInner, ChannelObservation};
+use super::{
+    ChannelLifecycleStrategyInner, ChannelObservation,
+    pipeline::{proactive_fund_needed, projected_in_flight_drain, topup_with_drain},
+};
 
 impl<N> ChannelLifecycleStrategyInner<N>
 where
@@ -30,7 +33,8 @@ where
         + Sync
         + 'static,
 {
-    /// Funds the channel immediately if balance dropped below threshold.
+    /// Funds the channel immediately if its balance dropped below the threshold,
+    /// or is projected to fall below it before a funding transaction confirms.
     pub(super) async fn on_balance_decreased(&self, ch: ChannelEntry, me: Address) {
         if ch.direction(&me) != Some(ChannelDirection::Outgoing) {
             return;
@@ -45,43 +49,81 @@ where
             return;
         }
 
-        self.last_observed
-            .entry(*ch.get_id())
-            .and_modify(|obs| {
-                obs.balance = ch.balance;
-                obs.at = Instant::now();
-            })
-            .or_insert_with(|| ChannelObservation {
-                balance: ch.balance,
-                ticket_index: ch.ticket_index,
-                at: Instant::now(),
-                // This handler only fires for a balance decrease on an open channel.
-                closed: false,
-            });
+        // Read the pipeline tick's drain anchor. Balance-decrease events do not
+        // move it: the anchor must span at least the transaction time, so only a
+        // tick (or a top-up) re-anchors the window.
+        let prev_obs = self.last_observed.get(ch.get_id()).map(|v| v.value().clone());
 
-        // Reuse the economics resolved by the most-recent pipeline tick rather
-        // than issuing fresh chain RPC calls on every balance-decrease event.
-        // The block bounds the lock guard's lifetime so the mutex is released
-        // before any async work; `funding` is a plain copy of the inner value.
-        let resolved = { *self.last_resolved_funding.lock() };
-        let Some(funding) = resolved else {
+        // Reuse the economics, transaction time and ticket price resolved by the
+        // most-recent pipeline tick rather than issuing fresh chain RPC calls on
+        // every balance-decrease event. The block bounds the lock guard's
+        // lifetime so the mutex is released before any async work; `tick` is a
+        // plain copy of the inner value.
+        let tick = { *self.last_tick_funding.lock() };
+        let Some(tick) = tick else {
             tracing::debug!(%ch, "channel-lifecycle: event-driven funding skipped: no tick-resolved economics yet");
             return;
         };
 
-        if ch.balance < funding.lower_balance_threshold {
+        // Same look-ahead as the tick's fund pass: the channel is funded when its
+        // balance minus what it will spend before this transaction confirms falls
+        // below the threshold, even if the current balance is still above it.
+        let projected_drain = projected_in_flight_drain(
+            &self.cfg.proactive_funding,
+            &ch,
+            prev_obs.as_ref(),
+            tick.est_tx_secs,
+            tick.min_ticket_price_wei,
+        );
+
+        if proactive_fund_needed(ch.balance, projected_drain, tick.funding.lower_balance_threshold) {
+            let topup = topup_with_drain(&tick.funding, projected_drain);
             // Bounded by `concurrency.chain_read_timeout`: this runs on the same
             // task as the event loop, so an unbounded read here would stop the
             // strategy from draining events at all.
             match self.safe_balance_budget(self.read_deadline()).await {
-                Some(budget) if !funding.topup_balance.is_zero() && budget.spendable >= funding.topup_balance => {
-                    self.try_fund_channel(&ch, funding.topup_balance);
+                Some(budget) if !tick.funding.topup_balance.is_zero() => {
+                    // Fund the full top-up when the safe can afford it; otherwise
+                    // the largest whole number of winning-ticket face values it
+                    // can supply, capped at that top-up. This keeps the old
+                    // event-path gate: the safe must still cover the configured
+                    // top-up, so a shortfall in the drain extra alone does not
+                    // leave the channel unfunded.
+                    let amount = if budget.spendable >= topup {
+                        topup
+                    } else if tick.funding.face_value.is_zero() {
+                        HoprBalance::zero()
+                    } else {
+                        let remainder = budget.spendable.amount() % tick.funding.face_value.amount();
+                        budget.spendable - HoprBalance::from(remainder)
+                    };
+
+                    if amount < tick.funding.topup_balance {
+                        tracing::debug!(
+                            %ch,
+                            %amount,
+                            %topup,
+                            spendable = %budget.spendable,
+                            "channel-lifecycle: event-driven funding skipped: safe too low"
+                        );
+                    } else {
+                        if amount < topup {
+                            tracing::debug!(
+                                %ch,
+                                %amount,
+                                %topup,
+                                spendable = %budget.spendable,
+                                "channel-lifecycle: event-driven partial top-up: safe cannot cover the drain extra"
+                            );
+                        }
+                        self.try_fund_channel(&ch, amount);
+                    }
                 }
                 Some(budget) => {
                     tracing::debug!(
                         %ch,
                         spendable = %budget.spendable,
-                        "channel-lifecycle: event-driven funding skipped: safe too low"
+                        "channel-lifecycle: event-driven funding skipped: resolved top-up is zero"
                     );
                 }
                 None => {
@@ -93,9 +135,22 @@ where
 
     pub(super) fn on_balance_increased(&self, ch: ChannelEntry) {
         self.fund_in_flight.release(ch.get_id());
-        self.last_observed.entry(*ch.get_id()).and_modify(|obs| {
-            obs.balance = ch.balance;
-        });
+        // A top-up restarts the drain window: re-anchor the tick-owned observation
+        // fully, so the next projection measures the drain from the new balance.
+        self.last_observed
+            .entry(*ch.get_id())
+            .and_modify(|obs| {
+                obs.balance = ch.balance;
+                obs.ticket_index = ch.ticket_index;
+                obs.at = Instant::now();
+            })
+            .or_insert_with(|| ChannelObservation {
+                balance: ch.balance,
+                ticket_index: ch.ticket_index,
+                at: Instant::now(),
+                // This handler only fires for a balance increase on an open channel.
+                closed: false,
+            });
         tracing::info!(%ch, "channel-lifecycle: channel balance increased");
     }
 
@@ -142,14 +197,15 @@ where
         tracing::info!(%ch, "channel-lifecycle: channel closed");
     }
 
-    /// Records ticket activity for the proactive drain-rate estimate.
+    /// Records ticket activity for the selector and refundability checks.
+    ///
+    /// The drain-rate ticket signal is measured by the pipeline tick from the
+    /// channel's `ticket_index`, not from this counter, so a redemption is not
+    /// counted twice.
     pub(super) fn on_ticket_redeemed(&self, ch: ChannelEntry) {
         self.peer_ticket_activity
             .entry(ch.destination)
             .and_modify(|v| *v += 1)
             .or_insert(1);
-        self.last_observed.entry(*ch.get_id()).and_modify(|obs| {
-            obs.ticket_index = ch.ticket_index;
-        });
     }
 }

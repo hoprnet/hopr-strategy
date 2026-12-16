@@ -61,6 +61,20 @@
 //!
 //! The cooldown is keyed by peer `Address` with an `Instant`-stamped map entry.
 //!
+//! ### Drain-aware top-ups
+//!
+//! When proactive funding is enabled ([`ProactiveFundingConfig`]), every funding
+//! decision projects the wxHOPR the channel will spend while its funding
+//! transaction is in flight, from the larger of the balance and ticket-index
+//! drain observed since the previous tick.  A channel whose projected balance
+//! would reach its lower threshold is funded early, and every top-up adds that
+//! projection — rounded up to whole winning-ticket face values and capped at one
+//! configured top-up — on top of the configured top-up, so the channel still
+//! holds its target once the transaction confirms.  The event-driven path reads
+//! the same tick-owned observation anchor and reuses the last tick's resolved
+//! economics, transaction time, and ticket price instead of issuing fresh chain
+//! reads.
+//!
 //! ### Feature flag
 //!
 //! Enable with `strategy-channel-lifecycle`.
@@ -392,8 +406,16 @@ mod action_leases {
     }
 }
 
-/// Per-channel observation snapshot used by the proactive funding estimate and
-/// by the closure-cooldown reconciliation.
+/// Per-channel observation snapshot owned by the pipeline tick: the drain anchor
+/// for the proactive funding estimate and the previous state the closure-cooldown
+/// reconciliation compares against.
+///
+/// Only a tick or a balance increase re-anchors it.  Balance-decrease and ticket
+/// events read it but never move it, so the drain window spans at least a tick
+/// rather than the time since the previous event, and a redemption is counted
+/// once through the channel's `ticket_index`.  The tick inserts an entry for
+/// every channel on every pass, so the closure-cooldown reconciliation does not
+/// depend on events creating entries.
 #[derive(Clone)]
 struct ChannelObservation {
     balance: HoprBalance,
@@ -403,6 +425,21 @@ struct ChannelObservation {
     /// start the reopen cooldown on the first tick a closure is seen, covering a
     /// lost or delayed `Closed` event.
     closed: bool,
+}
+
+/// The most recent tick's funding inputs, shared with the event-driven funding
+/// handler.
+///
+/// Resolved economics alone are not enough for an event to size a top-up:
+/// projecting the in-flight drain also needs the transaction time and minimum
+/// ticket price the tick resolved.  Caching all three together keeps a
+/// balance-decrease event from issuing fresh chain reads beyond its existing
+/// safe-budget read.
+#[derive(Clone, Copy)]
+struct TickFunding {
+    funding: ResolvedFunding,
+    est_tx_secs: f64,
+    min_ticket_price_wei: f64,
 }
 
 /// Cached `peer_id → (offchain key, chain address)` map plus the timestamp at
@@ -445,10 +482,10 @@ struct ChannelLifecycleStrategyInner<N> {
     /// TTL-cached peer-id → (offchain key, chain address) map.  Avoids
     /// streaming the full on-chain account list on every tick.
     peer_addr_cache: Arc<Mutex<Option<PeerAddrCache>>>,
-    /// Economics resolved by the most-recent pipeline tick, shared with the
+    /// Funding inputs resolved by the most-recent pipeline tick, shared with the
     /// event-driven funding handler so it reuses per-tick values instead of
     /// issuing fresh chain RPC calls on every balance-decrease event.
-    last_resolved_funding: Arc<Mutex<Option<ResolvedFunding>>>,
+    last_tick_funding: Arc<Mutex<Option<TickFunding>>>,
     /// This strategy's externally observable state, recomputed fresh every tick.
     /// `AtomicStrategyState` (the shared `hopr-api` atomic wrapper) is a lock-free wrapper — no mutex
     /// needed for a value with no invariant tying it to any other field.

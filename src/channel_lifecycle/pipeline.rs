@@ -25,14 +25,14 @@ use hopr_api::{
     types::{
         crypto::prelude::OffchainPublicKey,
         internal::prelude::{ChannelEntry, ChannelId, ChannelStatus},
-        primitive::prelude::{Address, HoprBalance, WxHOPR},
+        primitive::prelude::{Address, HoprBalance, U256, WxHOPR},
     },
 };
 use tracing::{Instrument as _, debug, info, warn};
 
 use super::{
-    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache,
-    config::{ResolvedFunding, StartupPhase},
+    ActionLeases, ChannelLifecycleStrategyInner, ChannelObservation, PeerAddrCache, TickFunding,
+    config::{ProactiveFundingConfig, ResolvedFunding, StartupPhase, whole_tickets},
     consolidation::{ConsolidationCandidate, consolidation_closes},
     selector::{
         BucketCell, BucketView, CloseCandidate, ForwardingView, LatencyBucket, OpenCandidate, PeerEdgeInfo,
@@ -147,6 +147,121 @@ fn channels_at_or_below(open_channels: &[&ChannelEntry], threshold: HoprBalance)
 #[cfg(any(test, feature = "telemetry"))]
 fn base_units(balance: HoprBalance) -> f64 {
     balance.amount().low_u128() as f64
+}
+
+/// wxHOPR the channel is projected to spend while a funding transaction
+/// submitted now is in flight, in wei as an `f64`.
+///
+/// The balance-decrease and ticket-index-increase signals both estimate the
+/// same spend, so their weighted rates are combined with `max` rather than
+/// summed.  The rate is measured over a window that is at least the estimated
+/// transaction time: projecting a rate over the transaction time from a shorter
+/// observation would extrapolate a short burst into an arbitrarily large drain.
+/// [`ProactiveFundingConfig::depletion_lookback`] still caps the window, winning
+/// whenever it is shorter than the transaction time.
+///
+/// Zero when proactive funding is disabled or there is no prior observation:
+/// both mean no drain rate is known, and the caller falls back to the plain
+/// threshold comparison.
+///
+/// `prev` is the drain anchor owned by the pipeline tick: the observation
+/// captured at the **start of the current tick**, before `last_observed` was
+/// refreshed.  Balance-decrease and ticket events do not move it, so the window
+/// measures the drain since the last tick (or the last balance increase) rather
+/// than since the previous event.
+pub(super) fn projected_in_flight_drain(
+    cfg: &ProactiveFundingConfig,
+    channel: &ChannelEntry,
+    prev: Option<&ChannelObservation>,
+    est_tx_secs: f64,
+    min_ticket_price_wei: f64,
+) -> f64 {
+    if !cfg.enabled {
+        return 0.0;
+    }
+
+    let Some(obs) = prev else {
+        return 0.0;
+    };
+
+    let lookback_secs = cfg.depletion_lookback.as_secs_f64().max(1.0);
+    let elapsed = obs.at.elapsed().as_secs_f64().max(0.01);
+    // A rate projected over the transaction time must be measured over at least
+    // that long: extrapolating a shorter burst across the whole transaction
+    // would inflate it. The lookback still wins when it is the shorter bound.
+    let window = elapsed.max(est_tx_secs).min(lookback_secs);
+
+    // `obs` is the older snapshot; `channel` is the current on-chain state.
+    // A drain decreases the balance, so the delta is `previous - current`.
+    let balance_prev = obs.balance.amount().low_u128() as f64;
+    let balance_current = channel.balance.amount().low_u128() as f64;
+    let balance_delta = (balance_prev - balance_current).max(0.0);
+    let balance_drain_rate = (cfg.balance_drain_weight * balance_delta / window).max(0.0);
+
+    let ticket_delta = channel.ticket_index.saturating_sub(obs.ticket_index) as f64;
+    let ticket_drain_rate = (cfg.ticket_index_drain_weight * ticket_delta * min_ticket_price_wei / window).max(0.0);
+
+    balance_drain_rate.max(ticket_drain_rate) * est_tx_secs * cfg.safety_margin
+}
+
+/// Ceils a finite, non-negative wxHOPR projection to whole wei.
+///
+/// `NaN` and non-positive values are zero.  `+inf` saturates to `U256::MAX`,
+/// and finite values beyond `u128::MAX` saturate to `u128::MAX` in the cast;
+/// both are far beyond any channel balance and therefore still read as fully
+/// drained.
+fn drain_wei(projected: f64) -> U256 {
+    if projected.is_nan() || projected <= 0.0 {
+        U256::zero()
+    } else if projected.is_infinite() {
+        U256::MAX
+    } else {
+        // `as u128` saturates for finite values above u128::MAX.
+        U256::from(projected.ceil() as u128)
+    }
+}
+
+/// Whether `balance` minus `projected_drain` would fall to or below
+/// `lower_threshold` before a funding transaction submitted now could confirm.
+///
+/// Compares in whole wei, so the boundary matches the tick's reactive
+/// `balance <= lower_threshold` check instead of drifting on an f64 rounding
+/// difference.  The drain is ceiled: a fractional wei of projected spend is
+/// still spend.
+///
+/// A zero projection (proactive funding disabled, or no prior observation)
+/// reduces this to the plain `balance <= lower_threshold` comparison.
+pub(super) fn proactive_fund_needed(balance: HoprBalance, projected_drain: f64, lower_threshold: HoprBalance) -> bool {
+    balance.amount().saturating_sub(drain_wei(projected_drain)) <= lower_threshold.amount()
+}
+
+/// The full top-up for a channel: [`ResolvedFunding::topup_balance`] plus the
+/// projected in-flight drain, the extra rounded up to whole
+/// [`ResolvedFunding::face_value`]s and capped at one configured top-up.
+///
+/// A channel's stake leaves only in whole winning tickets, so an extra below one
+/// face value would buy no ticket.  Rounding up costs at most one extra face
+/// value and leaves the channel at its target once the transaction confirms.  A
+/// zero or NaN projection leaves the top-up unchanged; `+inf` yields exactly the
+/// cap.
+///
+/// The cap at [`ResolvedFunding::topup_balance`] bounds the damage a noisy
+/// projection can do: a redemption burst, or a rate measured from a stale or
+/// noisy anchor, could otherwise demand an arbitrarily large extra.  A top-up
+/// therefore at most doubles, which still covers any realistic in-flight drain
+/// without pouring the safe into one channel.
+pub(super) fn topup_with_drain(funding: &ResolvedFunding, projected_drain_wei: f64) -> HoprBalance {
+    let face_wei = funding.face_value.amount();
+    if projected_drain_wei.is_nan() || projected_drain_wei <= 0.0 || face_wei.is_zero() {
+        return funding.topup_balance;
+    }
+    if projected_drain_wei.is_infinite() {
+        return funding.topup_balance + funding.topup_balance;
+    }
+
+    let tickets = whole_tickets(projected_drain_wei / face_wei.low_u128() as f64);
+    let extra = HoprBalance::from(face_wei.saturating_mul(U256::from(tickets as u128)));
+    funding.topup_balance + extra.min(funding.topup_balance)
 }
 
 impl<N> ChannelLifecycleStrategyInner<N>
@@ -344,59 +459,6 @@ where
         }
     }
 
-    /// Returns `true` if the channel should be proactively funded before the
-    /// next transaction confirms.
-    ///
-    /// `prev_obs` must hold the observation captured at the **start of the
-    /// current tick**, before the snapshot pass refreshed `last_observed` —
-    /// otherwise `prev_obs.balance` and `channel.balance` are equal and the
-    /// drain estimate collapses to zero.
-    ///
-    /// `lower_threshold` is the resolved wxHOPR lower-balance threshold,
-    /// supplied by the caller so that the computation uses pre-resolved
-    /// economics from the current tick.
-    fn proactive_fund_needed(
-        &self,
-        channel: &ChannelEntry,
-        prev_obs: &HashMap<ChannelId, ChannelObservation>,
-        est_tx_secs: f64,
-        min_ticket_price_wei: f64,
-        lower_threshold: HoprBalance,
-    ) -> bool {
-        if !self.cfg.proactive_funding.enabled {
-            return false;
-        }
-
-        let Some(obs) = prev_obs.get(channel.get_id()) else {
-            return false;
-        };
-
-        let lookback_secs = self.cfg.proactive_funding.depletion_lookback.as_secs_f64().max(1.0);
-        let elapsed = obs.at.elapsed().as_secs_f64().max(0.01);
-
-        // `obs` is the older snapshot; `channel` is the current on-chain state.
-        // A drain decreases the balance, so the delta is `previous - current`.
-        let balance_prev = obs.balance.amount().low_u128() as f64;
-        let balance_current = channel.balance.amount().low_u128() as f64;
-        let balance_delta = (balance_prev - balance_current).max(0.0);
-        let balance_drain_rate =
-            (self.cfg.proactive_funding.balance_drain_weight * balance_delta / elapsed.min(lookback_secs)).max(0.0);
-
-        let ticket_delta = channel.ticket_index.saturating_sub(obs.ticket_index) as f64;
-        let ticket_drain_rate =
-            (self.cfg.proactive_funding.ticket_index_drain_weight * ticket_delta * min_ticket_price_wei
-                / elapsed.min(lookback_secs))
-            .max(0.0);
-
-        let drain_rate = balance_drain_rate + ticket_drain_rate;
-        let projected_drain = drain_rate * est_tx_secs * self.cfg.proactive_funding.safety_margin;
-
-        let balance_after = balance_current - projected_drain;
-        let threshold = lower_threshold.amount().low_u128() as f64;
-
-        balance_after < threshold
-    }
-
     // ─────────────────────────────────────────────────────────────────────
     // Action dispatchers
     // ─────────────────────────────────────────────────────────────────────
@@ -551,13 +613,19 @@ where
     /// [`OpenAttempt`] describing what happened — including, distinctly from "nothing to
     /// do", the case where the redirect below wanted to spend but couldn't afford to.
     ///
-    /// `funding` carries the wxHOPR amounts already resolved from the capacity
-    /// config for this tick.  `amount` is `funding.initial_balance` (passed by
-    /// the caller so this helper stays generic).  `safe_remaining` is the
+    /// `tick_funding` carries the wxHOPR amounts already resolved from the
+    /// capacity config for this tick, plus the transaction time and ticket price
+    /// the drain projection needs.  `amount` is `funding.initial_balance` (passed
+    /// by the caller so this helper stays generic).  `safe_remaining` is the
     /// caller's current budget: the on-chain re-read below can redirect a plain
-    /// open into a top-up, whose cost (`funding.topup_balance`) may differ from
-    /// `amount` — gating on `amount` alone before calling this function is not
-    /// enough to guarantee the *actual* dispatch is affordable.
+    /// open into a top-up, whose cost (`topup_with_drain`'s, not the bare
+    /// `funding.topup_balance`) may differ from `amount` — gating on `amount`
+    /// alone before calling this function is not enough to guarantee the
+    /// *actual* dispatch is affordable.
+    ///
+    /// `prev_observations` is this tick's pre-refresh observation snapshot, so
+    /// the redirect sizes its top-up exactly like the fund pass and the event
+    /// path.
     ///
     /// Re-reads the channel before taking a slot so the strategy converges
     /// within this tick rather than the next.  `channel_by_parties` is served by
@@ -566,9 +634,11 @@ where
         &self,
         dest: Address,
         amount: HoprBalance,
-        funding: &ResolvedFunding,
+        tick_funding: &TickFunding,
         safe_remaining: HoprBalance,
+        prev_observations: &HashMap<ChannelId, ChannelObservation>,
     ) -> OpenAttempt {
+        let funding = &tick_funding.funding;
         // The snapshot `all_channels` in `pipeline_inner` can be stale (race
         // between chain events and the snapshot pass), so re-read before
         // spending a tx slot.
@@ -580,17 +650,65 @@ where
                         debug!(%dest, balance = %existing.balance, "channel-lifecycle: already open at desired stake, skipping");
                         return OpenAttempt::Skipped;
                     }
-                    let topup = funding.topup_balance;
-                    if safe_remaining < topup {
+                    if funding.topup_balance.is_zero() {
+                        debug!(
+                            %dest,
+                            "channel-lifecycle: already open below threshold, but the resolved top-up is zero"
+                        );
+                        return OpenAttempt::Skipped;
+                    }
+                    let projected_drain = projected_in_flight_drain(
+                        &self.cfg.proactive_funding,
+                        &existing,
+                        prev_observations.get(existing.get_id()),
+                        tick_funding.est_tx_secs,
+                        tick_funding.min_ticket_price_wei,
+                    );
+                    let topup = topup_with_drain(funding, projected_drain);
+                    // Same partial-funding rule as the fund pass and the event
+                    // path: fund the full top-up when the budget covers it,
+                    // otherwise the largest whole number of face values it can
+                    // supply, capped at that top-up. The redirect still needs to
+                    // cover the configured top-up to be worth a transaction, so
+                    // a shortfall in the drain extra alone does not skip it.
+                    let affordable = if safe_remaining >= topup {
+                        topup
+                    } else if funding.face_value.is_zero() {
+                        HoprBalance::zero()
+                    } else {
+                        let remainder = safe_remaining.amount() % funding.face_value.amount();
+                        safe_remaining - HoprBalance::from(remainder)
+                    };
+                    if affordable < funding.topup_balance {
                         warn!(
-                            %dest, %safe_remaining, %topup,
+                            %dest, %safe_remaining, %topup, %affordable,
                             "channel-lifecycle: open pass redirected to fund, but safe cannot afford the top-up"
                         );
                         return OpenAttempt::Underfunded;
                     }
-                    debug!(%dest, balance = %existing.balance, "channel-lifecycle: already open below threshold, funding immediately");
-                    return if self.try_fund_channel(&existing, topup) {
-                        OpenAttempt::Spent(topup)
+                    if affordable < topup {
+                        // Only the drain extra is short. That extra is best-effort
+                        // and left out of `required_safe_balance`, so the redirect
+                        // funds the whole face values it can without reporting the
+                        // pass as degraded.
+                        debug!(
+                            %dest,
+                            balance = %existing.balance,
+                            %topup,
+                            %affordable,
+                            "channel-lifecycle: redirect funds whole winning tickets; safe cannot cover the drain extra"
+                        );
+                    } else {
+                        debug!(
+                            %dest,
+                            balance = %existing.balance,
+                            %topup,
+                            %affordable,
+                            "channel-lifecycle: already open below threshold, funding immediately"
+                        );
+                    }
+                    return if self.try_fund_channel(&existing, affordable) {
+                        OpenAttempt::Spent(affordable)
                     } else {
                         OpenAttempt::Skipped
                     };
@@ -915,9 +1033,14 @@ where
         // Only overwritten on success: a tick that could not read the economics
         // must not take away the last known-good values the event handler runs
         // on, or one failed read disables event-driven funding until a tick
-        // succeeds.
-        if funding.is_some() {
-            *self.last_resolved_funding.lock() = funding;
+        // succeeds. The transaction time and ticket price ride along because
+        // projecting a drain from an event needs them too.
+        if let Some(funding) = funding {
+            *self.last_tick_funding.lock() = Some(TickFunding {
+                funding,
+                est_tx_secs,
+                min_ticket_price_wei,
+            });
         }
 
         // Without the peer map the selector cannot score anyone, so the close
@@ -1005,7 +1128,9 @@ where
             // Needy, not-already-in-flight channels — collected before anything is
             // spent, so the demand figure below (and the loop after it) see every
             // candidate rather than only those the safe turned out to afford.
-            let mut fund_candidates: Vec<(&ChannelEntry, &'static str)> = open_channels
+            // Each candidate carries the full top-up it wants: the configured
+            // top-up plus the drain projected over the funding transaction.
+            let mut fund_candidates: Vec<(&ChannelEntry, &'static str, HoprBalance)> = open_channels
                 .iter()
                 .copied()
                 .filter(|ch| {
@@ -1015,19 +1140,21 @@ where
                         && refundable(ch)
                 })
                 .filter_map(|ch| {
-                    if ch.balance <= funding.lower_balance_threshold {
-                        Some((ch, "below_lower_threshold"))
-                    } else if self.proactive_fund_needed(
+                    let projected_drain = projected_in_flight_drain(
+                        &self.cfg.proactive_funding,
                         ch,
-                        &prev_observations,
+                        prev_observations.get(ch.get_id()),
                         est_tx_secs,
                         min_ticket_price_wei,
-                        funding.lower_balance_threshold,
-                    ) {
-                        Some((ch, "proactive_drain"))
+                    );
+                    let reason = if ch.balance <= funding.lower_balance_threshold {
+                        "below_lower_threshold"
+                    } else if proactive_fund_needed(ch.balance, projected_drain, funding.lower_balance_threshold) {
+                        "proactive_drain"
                     } else {
-                        None
-                    }
+                        return None;
+                    };
+                    Some((ch, reason, topup_with_drain(&funding, projected_drain)))
                 })
                 .collect();
 
@@ -1036,11 +1163,16 @@ where
             // the channel closest to being unable to issue a ticket, rather than
             // whichever happened to come first in the channel list.
             fund_candidates
-                .sort_by(|(a, _), (b, _)| a.balance.partial_cmp(&b.balance).unwrap_or(std::cmp::Ordering::Equal));
+                .sort_by(|(a, ..), (b, ..)| a.balance.partial_cmp(&b.balance).unwrap_or(std::cmp::Ordering::Equal));
 
             // What the safe must hold for this node to meet the demand it can see:
             // one top-up per needy channel, plus one opening stake per channel
             // missing from the population floor. Zero when nothing is outstanding.
+            //
+            // The per-channel in-flight drain extra is deliberately not part of this
+            // figure: it varies by channel state. Extras are paid only from surplus
+            // above this full demand (later bases plus the floor opens) and never
+            // while stranded.
             let open_deficit = self.cfg.population.min_open_channels.saturating_sub(open_count);
             let required_safe = funding.required_safe_balance(fund_candidates.len(), open_deficit);
             debug!(
@@ -1070,23 +1202,54 @@ where
             if funding.topup_balance.is_zero() || funding.face_value.is_zero() {
                 debug!("channel-lifecycle: fund pass skipped: resolved topup is zero");
             } else {
-                for (ch, reason) in fund_candidates {
+                // Candidates that will actually spend in this loop. A channel
+                // deferred to consolidation spends nothing, so it is left out of
+                // the base reservation below.
+                let payable_candidates = fund_candidates
+                    .iter()
+                    .filter(|(ch, ..)| !(stranded && ch.balance < funding.face_value))
+                    .count();
+                // The population-floor opens the open pass will make after this
+                // loop spend from the same budget, so their stakes are reserved
+                // from the surplus too. Never decremented: the open pass runs
+                // after the whole fund loop.
+                let open_reserve = funding.initial_balance * open_deficit;
+                // Configured top-ups of the payable candidates still to come.
+                // Reserving them, and the floor opens, before paying any drain
+                // extra keeps an early candidate's extra from consuming a later
+                // candidate's base or an opening stake.
+                let mut reserved_after = funding.topup_balance * payable_candidates.saturating_sub(1);
+
+                for (ch, reason, topup) in fund_candidates {
                     if stranded && ch.balance < funding.face_value {
                         // Deferred to the consolidation pass; leave the safe for it.
                         deferred_to_consolidation.insert(*ch.get_id());
                         continue;
                     }
-                    // Fund a full top-up when the safe can afford one; otherwise the
-                    // largest whole number of winning-ticket face values it can still
-                    // supply, so a channel keeps issuing tickets instead of stranding
-                    // both it and the leftover safe balance. A remainder below one face
-                    // value funds no issuable ticket, so it is left unspent.
-                    let amount = if safe_remaining >= funding.topup_balance {
+
+                    // Base part: the configured top-up when the safe can afford it,
+                    // otherwise the largest whole number of winning-ticket face
+                    // values it can still supply. A remainder below one face value
+                    // funds no issuable ticket, so it is left unspent.
+                    let base = if safe_remaining >= funding.topup_balance {
                         funding.topup_balance
                     } else {
                         let remainder = safe_remaining.amount() % funding.face_value.amount();
                         safe_remaining - HoprBalance::from(remainder)
                     };
+
+                    // Extra part: the projected drain, paid only out of surplus
+                    // above the full `required_safe` (every later base plus the
+                    // floor opens), and never while stranded: stranded means the
+                    // safe is short of demand, so there is no surplus.
+                    let extra = if stranded {
+                        HoprBalance::zero()
+                    } else {
+                        let surplus = safe_remaining - base - reserved_after - open_reserve;
+                        let extra = (topup - funding.topup_balance).min(surplus);
+                        extra - HoprBalance::from(extra.amount() % funding.face_value.amount())
+                    };
+                    let amount = base + extra;
 
                     if amount.is_zero() {
                         // The neediest channel cannot be given even one ticket; no later
@@ -1100,24 +1263,49 @@ where
                         break;
                     }
 
-                    if amount < funding.topup_balance {
-                        // Partial top-up: the channel is kept alive, but the safe is
-                        // short of a full top-up, so demand is not met — still Degraded.
+                    if base < funding.topup_balance {
+                        // The safe cannot cover even the configured top-up: demand is
+                        // unmet, so the strategy is Degraded.
                         warn!(
                             %ch,
                             reason,
                             amount = %amount,
-                            topup = %funding.topup_balance,
+                            topup = %topup,
+                            extra = %(topup - funding.topup_balance),
                             %safe_remaining,
-                            "channel-lifecycle: partial top-up: safe below a full top-up, funding whole winning tickets"
+                            "channel-lifecycle: partial top-up: safe below the configured top-up, funding whole winning tickets"
                         );
                         state.set(StrategyState::Degraded);
+                    } else if amount < topup {
+                        // The safe covers the configured top-up but not the drain
+                        // extra. That extra is best-effort and deliberately left out
+                        // of `required_safe_balance`, so this is not a degraded state:
+                        // fund the whole face values it can and carry on.
+                        debug!(
+                            %ch,
+                            reason,
+                            amount = %amount,
+                            topup = %topup,
+                            extra = %(topup - funding.topup_balance),
+                            %safe_remaining,
+                            "channel-lifecycle: partial top-up: safe cannot cover the drain extra, funding whole winning tickets"
+                        );
                     } else {
-                        debug!(%ch, reason, safe_remaining = %safe_remaining, "channel-lifecycle: fund candidate");
+                        debug!(
+                            %ch,
+                            reason,
+                            topup = %topup,
+                            extra = %(topup - funding.topup_balance),
+                            safe_remaining = %safe_remaining,
+                            "channel-lifecycle: fund candidate"
+                        );
                     }
 
                     if self.try_fund_channel(ch, amount) {
                         safe_remaining -= amount;
+                        // Release this candidate's reservation only when it spent.
+                        // A failed dispatch leaves it held, which is conservative.
+                        reserved_after -= funding.topup_balance;
                     }
                 }
             }
@@ -1579,6 +1767,14 @@ where
             deficit, "channel-lifecycle: open pass candidates"
         );
 
+        // The same funding inputs the tick caches for the event handler, so a
+        // redirect can size its top-up with the in-flight drain projection.
+        let tick_funding = TickFunding {
+            funding,
+            est_tx_secs,
+            min_ticket_price_wei,
+        };
+
         for (addr, _) in opens_ranked.iter().take(deficit) {
             if safe_remaining < funding.initial_balance {
                 warn!(
@@ -1589,7 +1785,13 @@ where
                 state.set(StrategyState::Degraded);
                 break;
             }
-            match self.try_open_channel(*addr, funding.initial_balance, &funding, safe_remaining) {
+            match self.try_open_channel(
+                *addr,
+                funding.initial_balance,
+                &tick_funding,
+                safe_remaining,
+                &prev_observations,
+            ) {
                 OpenAttempt::Spent(committed) => safe_remaining -= committed,
                 OpenAttempt::Underfunded => state.set(StrategyState::Degraded),
                 OpenAttempt::Skipped => {}
@@ -1917,7 +2119,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -1933,6 +2135,7 @@ mod tests {
             AccountSelector, ChainEvent, ChainEvents, ChainReadAccountOperations, ChainReadChannelOperations,
             ChainReadSafeOperations, ChainWriteAccountOperations, ChannelSelector, HoprChainApi, SafeSelector,
         },
+        graph::NetworkGraphView as _,
         node::{
             ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, ComponentStatus,
             ComponentStatusReporter, EventWaitResult, HasChainApi, HasGraphView, HasNetworkView, NodeOnchainIdentity,
@@ -1943,7 +2146,7 @@ mod tests {
                 keypairs::Keypair,
                 prelude::{ChainKeypair, OffchainPublicKey},
             },
-            internal::prelude::{ChannelEntry, ChannelStatus},
+            internal::prelude::{ChannelEntry, ChannelStatus, WinningProbability},
             primitive::prelude::{Address, BytesRepresentable, HoprBalance, XDaiBalance},
         },
     };
@@ -1952,7 +2155,10 @@ mod tests {
     // `super` here is `pipeline`; `super::super` is `channel_lifecycle`.
     // Private items (ChannelLifecycleStrategyInner, OpenAttempt) are accessible from
     // descendant modules.
-    use super::{OpenAttempt, base_units, channels_at_or_below, total_channel_balance};
+    use super::{
+        OpenAttempt, base_units, channels_at_or_below, proactive_fund_needed, projected_in_flight_drain,
+        topup_with_drain, total_channel_balance,
+    };
     use crate::{
         errors::StrategyError,
         strategy::{Strategy as _, StrategyState},
@@ -1975,6 +2181,16 @@ mod tests {
             // the all-or-nothing behaviour these pass-level unit tests were written
             // against. Tests exercising partial funding set economics explicitly.
             face_value: topup,
+        }
+    }
+
+    /// [`TickFunding`] with no transaction time, for `try_open_channel` tests
+    /// that do not exercise the drain projection.
+    fn no_drain_tick_funding(funding: ResolvedFunding) -> TickFunding {
+        TickFunding {
+            funding,
+            est_tx_secs: 0.0,
+            min_ticket_price_wei: 0.0,
         }
     }
 
@@ -2656,6 +2872,828 @@ mod tests {
             funded.balance,
             start_balance + HoprBalance::new_base(3),
             "channel must receive exactly one whole face value (3 wxHOPR), not a full 6 wxHOPR top-up; got {funded:?}"
+        );
+
+        Ok(())
+    }
+
+    // ── Drain-aware top-ups (hoprnet/hoprnet#8080) ───────────────────────────
+
+    /// The concrete chain connector the drain tests drive the strategy through.
+    type DrainConnector =
+        crate::testing::TestChainConnector<crate::testing::BlokliTestClient<crate::testing::FullStateEmulator>>;
+
+    /// One open BOB→ALICE channel staked `balance` wei on a chain where one
+    /// winning ticket is worth `1 × 3 / 0.5 = 6` wei, with the Safe holding
+    /// `safe` wei. The test connector reports a 5 s typical transaction time.
+    async fn drain_scenario(
+        balance: HoprBalance,
+        safe: HoprBalance,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
+        drain_scenario_with_announce(balance, safe, false).await
+    }
+
+    /// Like [`drain_scenario`], but with announced accounts so the open pass's
+    /// `public_only` account stream can resolve an open candidate.
+    async fn drain_scenario_announced(
+        balance: HoprBalance,
+        safe: HoprBalance,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
+        drain_scenario_with_announce(balance, safe, true).await
+    }
+
+    async fn drain_scenario_with_announce(
+        balance: HoprBalance,
+        safe: HoprBalance,
+        announced: bool,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry)> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(balance.amount())
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&[&*ALICE, &*BOB, &*CHRIS], announced, XDaiBalance::new_base(1), safe)
+            .with_ticket_price(HoprBalance::from(1_u32))
+            .with_minimum_win_prob(WinningProbability::try_from_f64(0.5)?)
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+        Ok((connector, channel))
+    }
+
+    /// Drain-test economics. Ticket price 1 wei and win probability 0.5 make one
+    /// winning-ticket face value `1 × 3 / 0.5 = 6` wei. A `topup_capacity` of
+    /// three 1036-byte packets resolves to 9 wei, rounded up to two whole face
+    /// values = 12 wei; `lower_capacity_threshold` of one packet resolves to 6 wei.
+    fn drain_cfg(proactive_enabled: bool) -> ChannelLifecycleConfig {
+        let mut cfg = ChannelLifecycleConfig {
+            funding: FundingConfig {
+                topup_capacity: ByteSize::b(3 * 1036),
+                lower_capacity_threshold: ByteSize::b(1036),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.population.min_open_channels = 1;
+        cfg.population.target_open_channels = 1;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.proactive_funding.enabled = proactive_enabled;
+        cfg.proactive_funding.depletion_lookback = Duration::from_secs(10);
+        cfg.proactive_funding.safety_margin = 1.5;
+        cfg
+    }
+
+    /// Seeds the observation a tick or event compares against: `prev_balance`
+    /// wei, `age` ago. The 10 s lookback caps the window, so any `age` above it
+    /// yields the same exact drain rate.
+    fn seed_observation<N>(
+        inner: &ChannelLifecycleStrategyInner<N>,
+        channel: &ChannelEntry,
+        prev_balance: HoprBalance,
+        age: Duration,
+    ) {
+        inner.last_observed.insert(
+            *channel.get_id(),
+            ChannelObservation {
+                balance: prev_balance,
+                ticket_index: channel.ticket_index,
+                at: Instant::now() - age,
+                closed: false,
+            },
+        );
+    }
+
+    /// Reads back the single channel BOB has to ALICE.
+    async fn read_single_channel(connector: &DrainConnector) -> anyhow::Result<ChannelEntry> {
+        connector
+            .stream_channels(ChannelSelector::default().with_source(*BOB))
+            .context("failed to stream channels for BOB")?
+            .next()
+            .await
+            .context("BOB channel missing after fund pass")
+    }
+
+    /// Reads back BOB's channel to `dest`.
+    async fn read_channel(connector: &DrainConnector, dest: Address) -> anyhow::Result<ChannelEntry> {
+        let channels: Vec<ChannelEntry> = connector
+            .stream_channels(ChannelSelector::default().with_source(*BOB))
+            .context("failed to stream channels for BOB")?
+            .collect()
+            .await;
+        channels
+            .into_iter()
+            .find(|ch| ch.destination == dest)
+            .context("channel missing after fund pass")
+    }
+
+    /// Two needy BOB channels under the drain-test economics: ALICE at
+    /// `alice_balance` wei (below the 6-wei threshold and seeded to drain) and
+    /// CHRIS at 6 wei (at the threshold, no drain). Both want the 12-wei
+    /// configured top-up; ALICE's projection wants 24 wei.
+    async fn two_needy_channels(
+        alice_balance: HoprBalance,
+        safe: HoprBalance,
+    ) -> anyhow::Result<(Arc<DrainConnector>, ChannelEntry, ChannelEntry)> {
+        let alice = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .balance(alice_balance)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let chris = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .balance(HoprBalance::from(6_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(&[&*ALICE, &*BOB, &*CHRIS], false, XDaiBalance::new_base(1), safe)
+            .with_ticket_price(HoprBalance::from(1_u32))
+            .with_minimum_win_prob(WinningProbability::try_from_f64(0.5)?)
+            .with_channels([alice, chris])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+        Ok((connector, alice, chris))
+    }
+
+    /// hoprnet/hoprnet#8080: a channel draining while the funding transaction is
+    /// in flight must be topped up by the configured amount plus that drain, the
+    /// extra rounded up to whole winning-ticket face values.
+    ///
+    /// One face value is 6 wei, `topup_balance` is 12 wei and the lower threshold
+    /// is 6 wei. The channel holds 12 wei, above the threshold, and held 24 wei
+    /// when first observed 60 s ago. The 10 s lookback caps the window, so the
+    /// balance drain rate is 12 / 10 = 1.2 wei/s; the test chain reports a 5 s
+    /// transaction time and the margin is 1.5, projecting 1.2 × 5 × 1.5 = 9 wei.
+    /// That is 1.5 face values, so the extra rounds up to 12 wei and the top-up is
+    /// 12 + 12 = 24 wei, leaving the channel at 36 wei.
+    ///
+    /// Forgetting the safety margin would project 6 wei (one face value, extra
+    /// 6), and rounding the extra down would also fund 12 + 6 = 18: both fail.
+    #[tokio::test]
+    async fn fund_pass_adds_the_projected_in_flight_drain_rounded_up_to_face_values() -> anyhow::Result<()> {
+        let start = HoprBalance::from(12_u32);
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+
+        inner.run_pipeline().await;
+
+        // `try_fund_channel` only *submits* the tx; let the spawned task run and the
+        // zero-delay simulator confirm before reading the channel back.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(24_u32),
+            "top-up must be 12 (configured) + 12 (9 wei of drain rounded up to two 6-wei face values)"
+        );
+
+        Ok(())
+    }
+
+    /// A channel with no observed drain gets exactly the configured top-up: the
+    /// extra is zero, not a face value conjured from nothing.
+    #[tokio::test]
+    async fn fund_pass_adds_no_extra_when_the_channel_is_not_draining() -> anyhow::Result<()> {
+        let start = HoprBalance::from(6_u32); // at the 6-wei threshold
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        // Same balance 60 s ago: no drain to project.
+        seed_observation(&inner, &channel, start, Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(12_u32),
+            "no drain means exactly the configured 12-wei top-up"
+        );
+
+        Ok(())
+    }
+
+    /// With proactive funding disabled the drain is ignored entirely: a
+    /// below-threshold channel still gets exactly `topup_balance`.
+    #[tokio::test]
+    async fn fund_pass_keeps_the_configured_topup_when_proactive_funding_is_disabled() -> anyhow::Result<()> {
+        let start = HoprBalance::from(6_u32); // at the 6-wei threshold
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(false), Arc::clone(&connector));
+        // The same 12-wei drain the enabled test projects 9 wei from; it must be ignored.
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+
+        inner.run_pipeline().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(12_u32),
+            "disabled proactive funding must not add a drain extra"
+        );
+
+        Ok(())
+    }
+
+    /// The balance-decrease event applies the same look-ahead as the tick: a
+    /// channel still above its threshold but projected to fall below it while
+    /// the funding transaction is in flight is funded immediately, sized with
+    /// the drain extra. The handler reuses the transaction time and ticket price
+    /// cached by the tick instead of reading them from the chain.
+    #[tokio::test]
+    async fn balance_decrease_event_funds_a_channel_the_projected_drain_would_push_below_threshold()
+    -> anyhow::Result<()> {
+        let start = HoprBalance::from(12_u32);
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+
+        // Populate the tick-resolved economics, transaction time (5 s) and ticket
+        // price (1 wei) the handler reuses. The channel is above the threshold and
+        // has no prior observation, so this tick funds nothing.
+        inner.run_pipeline().await;
+        assert!(
+            inner.last_tick_funding.lock().is_some(),
+            "the tick must cache its funding inputs for the event handler"
+        );
+        assert!(
+            !inner.fund_in_flight.is_held(channel.get_id()),
+            "the warm-up tick must not have funded the channel"
+        );
+
+        // Same 12-wei drain as the tick test: 12 − 9 = 3 wei, below the 6-wei
+        // threshold, so the event must fund even though the current balance is above it.
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+        inner.on_balance_decreased(channel, *BOB).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(24_u32),
+            "the event must fund 12 (configured) + 12 (the rounded-up 9-wei drain)"
+        );
+
+        Ok(())
+    }
+
+    /// A huge projection must not let a noisy event-path observation drain the
+    /// safe into one channel: the extra is capped at one configured top-up, so
+    /// the full top-up is at most double the configured amount.
+    #[test]
+    fn topup_with_drain_caps_the_extra_at_one_configured_topup() {
+        let funding = ResolvedFunding {
+            initial_balance: HoprBalance::from(100_u32),
+            topup_balance: HoprBalance::from(12_u32),
+            lower_balance_threshold: HoprBalance::from(6_u32),
+            face_value: HoprBalance::from(6_u32),
+        };
+
+        assert_eq!(
+            topup_with_drain(&funding, 1e30),
+            funding.topup_balance + funding.topup_balance,
+            "a huge projected drain must yield exactly twice the configured top-up, not an unbounded extra"
+        );
+        assert_eq!(
+            topup_with_drain(&funding, f64::INFINITY),
+            funding.topup_balance + funding.topup_balance,
+            "+inf must saturate to exactly the cap"
+        );
+        assert_eq!(
+            topup_with_drain(&funding, f64::NAN),
+            funding.topup_balance,
+            "NaN must add nothing"
+        );
+    }
+
+    /// Regression: when the safe can afford the configured top-up but not the
+    /// drain extra, the event path must still fund the largest whole number of
+    /// face values it can supply, as it did before the extra existed. Skipping
+    /// entirely would leave a channel that the old handler kept alive.
+    #[tokio::test]
+    async fn balance_decrease_event_partially_tops_up_when_the_safe_cannot_cover_the_extra() -> anyhow::Result<()> {
+        let start = HoprBalance::from(12_u32);
+        // Exactly the configured 12-wei top-up: enough for the base amount, not
+        // for the additional 12 wei the 9-wei drain rounds up to.
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(12_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+
+        inner.run_pipeline().await;
+        assert!(
+            !inner.fund_in_flight.is_held(channel.get_id()),
+            "the warm-up tick must not have funded the channel"
+        );
+
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+        inner.on_balance_decreased(channel, *BOB).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(12_u32),
+            "the event must still fund the configured 12-wei top-up when only the drain extra is unaffordable"
+        );
+
+        Ok(())
+    }
+
+    /// The open pass's redirect-to-fund path sizes its top-up with the same
+    /// in-flight drain projection as the fund pass and the event path.
+    #[tokio::test]
+    async fn open_pass_redirect_adds_the_projected_in_flight_drain() -> anyhow::Result<()> {
+        // Below the 6-wei threshold, so the open pass redirects it to a top-up.
+        let start = HoprBalance::from(3_u32);
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+
+        let resolved = ResolvedFunding {
+            initial_balance: HoprBalance::from(10_u32),
+            topup_balance: HoprBalance::from(12_u32),
+            lower_balance_threshold: HoprBalance::from(6_u32),
+            face_value: HoprBalance::from(6_u32),
+        };
+        // Same 12-wei drain as the tick test: 9 wei projected, rounded up to two
+        // 6-wei face values, so the redirect must ask for 12 + 12 = 24 wei.
+        let prev_observations = HashMap::from([(
+            *channel.get_id(),
+            ChannelObservation {
+                balance: start + HoprBalance::from(12_u32),
+                ticket_index: channel.ticket_index,
+                at: Instant::now() - Duration::from_secs(60),
+                closed: false,
+            },
+        )]);
+
+        let tick_funding = TickFunding {
+            funding: resolved,
+            est_tx_secs: 5.0,
+            min_ticket_price_wei: 1.0,
+        };
+        let result = inner.try_open_channel(
+            *ALICE,
+            resolved.initial_balance,
+            &tick_funding,
+            HoprBalance::from(1000_u32),
+            &prev_observations,
+        );
+        assert_eq!(
+            result,
+            OpenAttempt::Spent(HoprBalance::from(24_u32)),
+            "the redirect must spend the configured top-up plus the rounded-up drain"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(24_u32),
+            "on-chain balance must show the drain-aware redirect top-up"
+        );
+
+        Ok(())
+    }
+
+    /// An open BOB→ALICE channel with the given balance and ticket index, for
+    /// direct projection tests.
+    fn projection_channel(balance: HoprBalance, ticket_index: u64) -> ChannelEntry {
+        ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .balance(balance)
+            .ticket_index(ticket_index)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()
+            .expect("test channel")
+    }
+
+    /// An observation anchored `age` ago.
+    fn projection_anchor(balance: HoprBalance, ticket_index: u64, age: Duration) -> ChannelObservation {
+        ChannelObservation {
+            balance,
+            ticket_index,
+            at: Instant::now() - age,
+            closed: false,
+        }
+    }
+
+    /// Proactive config for direct projection tests: no margin, 10 s lookback,
+    /// unit weights.
+    fn projection_cfg() -> ProactiveFundingConfig {
+        ProactiveFundingConfig {
+            enabled: true,
+            safety_margin: 1.0,
+            depletion_lookback: Duration::from_secs(10),
+            balance_drain_weight: 1.0,
+            ticket_index_drain_weight: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// The balance and ticket-index signals measure the same spend, so the
+    /// projection takes their max. Summing them would roughly double-count a
+    /// redemption that shows up in both.
+    #[test]
+    fn drain_signals_are_combined_with_max_not_sum() {
+        let cfg = projection_cfg();
+        let anchor = projection_anchor(HoprBalance::from(100_u32), 0, Duration::from_secs(10));
+
+        // 50 wei over 10 s = 5 wei/s, projected over 5 s = 25 wei.
+        let balance_only = projected_in_flight_drain(
+            &cfg,
+            &projection_channel(HoprBalance::from(50_u32), 0),
+            Some(&anchor),
+            5.0,
+            2.0,
+        );
+        assert_eq!(balance_only, 25.0);
+
+        // 10 tickets × 2 wei over 10 s = 2 wei/s, projected over 5 s = 10 wei.
+        let ticket_only = projected_in_flight_drain(
+            &cfg,
+            &projection_channel(HoprBalance::from(50_u32), 10),
+            Some(&projection_anchor(
+                HoprBalance::from(50_u32),
+                0,
+                Duration::from_secs(10),
+            )),
+            5.0,
+            2.0,
+        );
+        assert_eq!(ticket_only, 10.0);
+
+        // Both signals: max(5, 2) = 5 wei/s → 25, not the 35 a sum would give.
+        let both = projected_in_flight_drain(
+            &cfg,
+            &projection_channel(HoprBalance::from(50_u32), 10),
+            Some(&anchor),
+            5.0,
+            2.0,
+        );
+        assert_eq!(both, 25.0);
+
+        // The ticket signal alone still sizes a top-up: 10 wei of drain is two
+        // 6-wei face values.
+        let funding = ResolvedFunding {
+            initial_balance: HoprBalance::from(100_u32),
+            topup_balance: HoprBalance::from(12_u32),
+            lower_balance_threshold: HoprBalance::from(6_u32),
+            face_value: HoprBalance::from(6_u32),
+        };
+        assert_eq!(
+            topup_with_drain(&funding, ticket_only),
+            HoprBalance::from(24_u32),
+            "the ticket-index signal alone must size the extra"
+        );
+    }
+
+    /// A drain observed over less than the transaction time is measured over the
+    /// transaction time, not extrapolated from the short window.
+    #[test]
+    fn drain_window_is_floored_at_the_transaction_time() {
+        let cfg = projection_cfg();
+        let projected = projected_in_flight_drain(
+            &cfg,
+            &projection_channel(HoprBalance::from(90_u32), 0),
+            Some(&projection_anchor(
+                HoprBalance::from(100_u32),
+                0,
+                Duration::from_secs(1),
+            )),
+            5.0,
+            0.0,
+        );
+
+        // 10 wei over the 5 s floor = 2 wei/s, projected over 5 s = 10 wei.
+        // A bare 1 s window would project 50.
+        assert!((projected - 10.0).abs() < 1e-9, "got {projected}");
+    }
+
+    /// A projection that is mathematically exactly two face values must add two,
+    /// not three: the ceiling snaps away ULP-scale noise.
+    #[test]
+    fn a_projection_of_exactly_two_face_values_adds_exactly_two() {
+        let funding = ResolvedFunding {
+            initial_balance: HoprBalance::from(100_u32),
+            topup_balance: HoprBalance::from(12_u32),
+            lower_balance_threshold: HoprBalance::from(6_u32),
+            face_value: HoprBalance::from(6_u32),
+        };
+        // Two face values, one ULP high, as the rate arithmetic can leave it.
+        let two_faces = 12.0 + 12.0 * f64::EPSILON;
+        assert_eq!(
+            topup_with_drain(&funding, two_faces),
+            funding.topup_balance + HoprBalance::from(12_u32),
+            "exactly two face values of drain must add two face values, not three"
+        );
+    }
+
+    /// The threshold check is integer wei with `<=`, so the boundary does not
+    /// drift at realistic 1e18-wei magnitudes.
+    #[test]
+    fn threshold_comparison_is_integer_wei_at_realistic_magnitude() {
+        let one = 1_000_000_000_000_000_000_u128; // 1e18 wei
+        let balance = HoprBalance::from(3 * one);
+        let threshold = HoprBalance::from(2 * one);
+
+        // Exactly at the boundary: 3e18 − 1e18 = 2e18, and the check is `<=`.
+        assert!(proactive_fund_needed(balance, one as f64, threshold));
+
+        // One f64 ULP less drain leaves 2e18 + 128 wei, above the threshold.
+        assert!(!proactive_fund_needed(balance, (one - 128) as f64, threshold));
+    }
+
+    /// A channel already at the threshold is reactive-funded anyway, and its
+    /// top-up still includes the drain projected over the transaction.
+    #[tokio::test]
+    async fn fund_pass_adds_the_drain_extra_to_a_channel_at_the_threshold() -> anyhow::Result<()> {
+        let start = HoprBalance::from(6_u32); // exactly the 6-wei threshold
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+
+        inner.run_pipeline().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(24_u32),
+            "an at-threshold channel must still get the configured top-up plus the rounded-up drain"
+        );
+
+        Ok(())
+    }
+
+    /// When the safe covers the configured top-up but not the drain extra, the
+    /// fund pass funds the whole face values it can without reporting `Degraded`:
+    /// the extra is best-effort and deliberately left out of
+    /// `required_safe_balance`, so a shortfall in it is not unmet demand.
+    #[tokio::test]
+    async fn fund_pass_stays_running_when_only_the_drain_extra_is_unaffordable() -> anyhow::Result<()> {
+        let start = HoprBalance::from(12_u32);
+        // Exactly the configured 12-wei top-up: enough for the base amount, not
+        // for the additional 12 wei the 9-wei drain rounds up to.
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(12_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+
+        inner.run_pipeline().await;
+        assert_eq!(
+            inner.state(),
+            StrategyState::Running,
+            "a shortfall only in the best-effort drain extra must not read as Degraded"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            start + HoprBalance::from(12_u32),
+            "the fund pass must still spend the configured top-up"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: the safe covers every configured top-up but not
+    /// every drain extra. The neediest candidate (ALICE, 5 wei) projects a
+    /// 24-wei full top-up; the second (CHRIS, 6 wei) wants only its 12-wei base.
+    /// Paying ALICE's extra first would consume CHRIS's base and leave it
+    /// unfunded, so the pass must reserve CHRIS's base before paying ALICE's
+    /// extra. Both get 12 and the strategy stays `Running`.
+    #[tokio::test]
+    async fn fund_pass_reserves_later_base_topups_before_paying_an_earlier_drain_extra() -> anyhow::Result<()> {
+        let (connector, alice, _chris) =
+            two_needy_channels(HoprBalance::from(5_u32), HoprBalance::from(24_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        // 5 + 12 wei: the same 12-wei drain the single-channel test projects
+        // 9 wei from, so ALICE wants 12 (base) + 12 (rounded-up extra) = 24.
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(
+            inner.state(),
+            StrategyState::Running,
+            "both configured top-ups fit, so the safe is not short of demand"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(17_u32),
+            "ALICE gets its 12-wei base; its extra is not paid out of CHRIS's base"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS still gets its full 12-wei base"
+        );
+
+        Ok(())
+    }
+
+    /// With surplus beyond every base top-up, the neediest candidate gets one
+    /// face value of its drain extra (12 + 6 = 18) and the later candidate still
+    /// gets its full base.
+    #[tokio::test]
+    async fn fund_pass_pays_a_drain_extra_only_from_surplus_after_reserving_bases() -> anyhow::Result<()> {
+        let (connector, alice, _chris) =
+            two_needy_channels(HoprBalance::from(5_u32), HoprBalance::from(30_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(inner.state(), StrategyState::Running);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(23_u32),
+            "ALICE gets 12 base + one 6-wei face value of surplus"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS still gets its full 12-wei base"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: when `stranded` is true there is no surplus over
+    /// demand, so no drain extra may be paid. ALICE (3 wei) is deferred to
+    /// consolidation; CHRIS (6 wei, draining) must get only its 12-wei base so
+    /// consolidation still has the 3 wei it needs to lift ALICE to face value.
+    #[tokio::test]
+    async fn stranded_fund_pass_pays_no_drain_extra_so_consolidation_can_lift_a_deferred_channel() -> anyhow::Result<()>
+    {
+        // required_safe = 12 + 12 = 24, so a 20-wei safe is stranded.
+        let (connector, _alice, chris) =
+            two_needy_channels(HoprBalance::from(3_u32), HoprBalance::from(20_u32)).await?;
+        let inner = fresh_inner_with_chain(drain_cfg(true), Arc::clone(&connector));
+        // 6 + 12 wei: the same 12-wei drain, so CHRIS wants 12 + 12 = 24.
+        seed_observation(&inner, &chris, HoprBalance::from(18_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(6_u32),
+            "consolidation must still lift the deferred channel to one face value"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(18_u32),
+            "CHRIS gets only its 12-wei base, leaving consolidation the 3 wei it needs"
+        );
+
+        Ok(())
+    }
+
+    /// CodeRabbit regression: the population-floor open spends from the same
+    /// safe budget, so its stake must be reserved before any drain extra. ALICE
+    /// gets only her 12-wei base, the open pass still has the 102-wei opening
+    /// stake, the floor open to CHRIS goes through, and the strategy stays
+    /// `Running`.
+    #[tokio::test]
+    async fn fund_pass_reserves_the_population_floor_open_before_paying_a_drain_extra() -> anyhow::Result<()> {
+        let (connector, alice) = drain_scenario_announced(HoprBalance::from(5_u32), HoprBalance::from(114_u32)).await?;
+        let mut cfg = drain_cfg(true);
+        // 34 packets × 3 hops × 1 wei = 102 wei, a whole number of 6-wei faces.
+        cfg.funding.initial_capacity = ByteSize::b(34 * 1036);
+        cfg.population.min_open_channels = 2;
+        cfg.population.target_open_channels = 2;
+
+        // Make CHRIS an eligible open peer: a measured edge clears the quality
+        // gate, and the stub network reports him connected so the open pass sees
+        // the population deficit it must fill.
+        let graph = Arc::new(StubGraph::default());
+        graph.insert_edge(
+            *graph.identity(),
+            crate::testing::test_offchain_key(&CHRIS),
+            StubEdge::default(),
+        );
+        let network = StubNetworkView::default();
+        network.connect(crate::testing::test_peer_id(&CHRIS));
+        let inner = fresh_inner_with_chain_graph_and_network(cfg, Arc::clone(&connector), graph, network);
+
+        seed_observation(&inner, &alice, HoprBalance::from(17_u32), Duration::from_secs(60));
+
+        inner.run_pipeline().await;
+        assert_eq!(
+            inner.state(),
+            StrategyState::Running,
+            "the opening stake must stay available, so the open pass is not degraded"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            read_channel(&connector, *ALICE).await?.balance,
+            HoprBalance::from(17_u32),
+            "ALICE gets only her 12-wei base; the 102-wei open reserve is not spent on the extra"
+        );
+        assert_eq!(
+            read_channel(&connector, *CHRIS).await?.balance,
+            HoprBalance::from(102_u32),
+            "the population-floor open to CHRIS must go through with the reserved stake"
+        );
+
+        Ok(())
+    }
+
+    /// Back-to-back balance decreases share the tick-owned anchor: the second
+    /// event must not re-measure a burst from the first event's balance, which
+    /// would inflate its top-up.
+    #[tokio::test]
+    async fn back_to_back_balance_decreases_do_not_inflate_the_top_up() -> anyhow::Result<()> {
+        let start = HoprBalance::from(12_u32);
+        let (connector, channel) = drain_scenario(start, HoprBalance::from(1000_u32)).await?;
+
+        // A 60-wei top-up (ten 6-wei face values), so the 2× cap does not bind and
+        // an inflated second projection changes the amount.
+        let mut cfg = drain_cfg(true);
+        cfg.funding.topup_capacity = ByteSize::b(19 * 1036);
+        let inner = fresh_inner_with_chain(cfg, Arc::clone(&connector));
+
+        inner.run_pipeline().await;
+        assert!(!inner.fund_in_flight.is_held(channel.get_id()));
+
+        // Anchor 24 wei, 60 s ago. The first decrease to 12 projects 9 wei of
+        // drain → 12-wei extra → 72-wei top-up.
+        seed_observation(
+            &inner,
+            &channel,
+            start + HoprBalance::from(12_u32),
+            Duration::from_secs(60),
+        );
+        inner.on_balance_decreased(channel, *BOB).await;
+        assert_eq!(
+            inner.last_observed.get(channel.get_id()).expect("anchor").balance,
+            start + HoprBalance::from(12_u32),
+            "a balance-decrease event must not move the tick-owned anchor"
+        );
+        inner.fund_in_flight.release(channel.get_id());
+
+        // The second decrease to 6 still sees the original anchor: 18 wei over
+        // the 10 s lookback → 13.5 wei projected → 18-wei extra → 78-wei top-up.
+        // Had the first event re-anchored at 12, the second would measure 6 wei
+        // over the 5 s floor → 9 wei → 12-wei extra → 72.
+        let drained = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(6_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        inner.on_balance_decreased(drained, *BOB).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // 12 + 72 + 78 = 162; the re-anchoring bug would leave 156.
+        assert_eq!(
+            read_single_channel(&connector).await?.balance,
+            HoprBalance::from(162_u32),
+            "back-to-back events must not inflate the second top-up"
         );
 
         Ok(())
@@ -3361,7 +4399,7 @@ mod tests {
                 last_observed: Arc::new(DashMap::new()),
                 peer_ticket_activity: Arc::new(DashMap::new()),
                 peer_addr_cache: Arc::new(Mutex::new(None)),
-                last_resolved_funding: Arc::new(Mutex::new(None)),
+                last_tick_funding: Arc::new(Mutex::new(None)),
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
@@ -3487,7 +4525,7 @@ mod tests {
                 last_observed: Arc::new(DashMap::new()),
                 peer_ticket_activity: Arc::new(DashMap::new()),
                 peer_addr_cache: Arc::new(Mutex::new(None)),
-                last_resolved_funding: Arc::new(Mutex::new(None)),
+                last_tick_funding: Arc::new(Mutex::new(None)),
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
@@ -3513,7 +4551,7 @@ mod tests {
             last_observed: Arc::new(DashMap::new()),
             peer_ticket_activity: Arc::new(DashMap::new()),
             peer_addr_cache: Arc::new(Mutex::new(None)),
-            last_resolved_funding: Arc::new(Mutex::new(None)),
+            last_tick_funding: Arc::new(Mutex::new(None)),
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
@@ -4053,7 +5091,7 @@ mod tests {
             last_observed: Arc::new(DashMap::new()),
             peer_ticket_activity: Arc::new(DashMap::new()),
             peer_addr_cache: Arc::new(parking_lot::Mutex::new(None)),
-            last_resolved_funding: Arc::new(parking_lot::Mutex::new(None)),
+            last_tick_funding: Arc::new(parking_lot::Mutex::new(None)),
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
@@ -4213,7 +5251,13 @@ mod tests {
             HoprBalance::from(8_u32), // topup (arbitrary, not used in this path)
             initial_balance,
         );
-        let result = inner.try_open_channel(*ALICE, initial_balance, &resolved, HoprBalance::new_base(1000));
+        let result = inner.try_open_channel(
+            *ALICE,
+            initial_balance,
+            &no_drain_tick_funding(resolved),
+            HoprBalance::new_base(1000),
+            &HashMap::new(),
+        );
 
         // No open tx should have been submitted; no fund tx either.
         assert_eq!(
@@ -4280,7 +5324,13 @@ mod tests {
             HoprBalance::from(8_u32), // topup (unused in this path)
             initial_balance,
         );
-        let result = inner.try_open_channel(*ALICE, initial_balance, &resolved, HoprBalance::new_base(1000));
+        let result = inner.try_open_channel(
+            *ALICE,
+            initial_balance,
+            &no_drain_tick_funding(resolved),
+            HoprBalance::new_base(1000),
+            &HashMap::new(),
+        );
 
         // The PendingToClose guard must fire: no tx, in-flight marker cleared.
         assert_eq!(
@@ -4354,8 +5404,9 @@ mod tests {
         let result = inner.try_open_channel(
             *ALICE,
             HoprBalance::from(10_u32),
-            &resolved,
+            &no_drain_tick_funding(resolved),
             HoprBalance::new_base(1000),
+            &HashMap::new(),
         );
 
         // Should spend topup_balance (fund tx submitted) and clear open_in_flight.
@@ -4443,7 +5494,13 @@ mod tests {
         let inner = fresh_inner_with_chain(cfg, Arc::clone(&connector));
 
         let resolved = make_resolved(lower_threshold, topup_balance, initial_balance);
-        let result = inner.try_open_channel(*ALICE, initial_balance, &resolved, safe_remaining);
+        let result = inner.try_open_channel(
+            *ALICE,
+            initial_balance,
+            &no_drain_tick_funding(resolved),
+            safe_remaining,
+            &HashMap::new(),
+        );
 
         assert_eq!(
             result,
@@ -4499,7 +5556,13 @@ mod tests {
             HoprBalance::from(8_u32), // topup (arbitrary)
             initial_balance,
         );
-        let result = inner.try_open_channel(*ALICE, initial_balance, &resolved, HoprBalance::new_base(1000));
+        let result = inner.try_open_channel(
+            *ALICE,
+            initial_balance,
+            &no_drain_tick_funding(resolved),
+            HoprBalance::new_base(1000),
+            &HashMap::new(),
+        );
         assert_eq!(
             result,
             OpenAttempt::Spent(initial_balance),
