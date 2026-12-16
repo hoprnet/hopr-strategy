@@ -28,6 +28,11 @@ use std::{
     time::Duration,
 };
 
+// The query surface a [`BlokliSweepGasPrice`] needs. Both paths reach the same `blokli-client`
+// crate; only which of the two dependencies re-exports it differs, and a curvy build has the crate
+// itself while a plain one has it through the connector.
+#[cfg(feature = "strategy-pix-curvy")]
+use blokli_client::BlokliQueryClient as GasPriceQueryClient;
 use futures::{SinkExt, StreamExt};
 use hopr_api::{
     chain::{DepositPool, PixDepositAddress, PixDepositSecret},
@@ -40,6 +45,8 @@ use hopr_api::{
         primitive::prelude::{Address, GeneralError, HoprBalance},
     },
 };
+#[cfg(all(feature = "strategy-pix-test", not(feature = "strategy-pix-curvy")))]
+use hopr_chain_connector::blokli_client::BlokliQueryClient as GasPriceQueryClient;
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
@@ -104,6 +111,11 @@ lazy_static::lazy_static! {
             "hopr_strategy_pix_sweeps_total",
             "Count of recovered SSA deposits swept into the Exit's Safe",
         ).unwrap();
+    static ref METRIC_PIX_SWEEPS_DEFERRED: hopr_api::types::telemetry::SimpleGauge =
+        hopr_api::types::telemetry::SimpleGauge::new(
+            "hopr_strategy_pix_sweeps_deferred",
+            "Recovered SSA deposits held back from sweeping while the gas price is above the configured maximum",
+        ).unwrap();
     // `pub(crate)`: the strategy discards the pool's receipt, so the swept amount is only known
     // to a pool that reads it back from its own settlement — the curvy pool sets this itself.
     pub(crate) static ref METRIC_PIX_LAST_SWEEP: hopr_api::types::telemetry::SimpleGauge =
@@ -166,6 +178,90 @@ fn default_withdrawal_buffer_period() -> Duration {
 
 fn default_deposit_requeue_window() -> Duration {
     Duration::from_secs(180)
+}
+
+fn default_max_deferral() -> Duration {
+    Duration::from_secs(1800)
+}
+
+fn default_max_batch() -> usize {
+    // Ten keys held back is already ten sweeps to pay for; more is not worth waiting on.
+    10
+}
+
+fn default_deferral_recheck_period() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// A recheck that outlives the deferral it serves would hold a sweep past its deadline.
+fn validate_sweep_gas_deferral(deferral: &SweepGasDeferral) -> std::result::Result<(), validator::ValidationError> {
+    if deferral.recheck_period > deferral.max_deferral {
+        return Err(
+            validator::ValidationError::new("recheck_period_above_max_deferral").with_message(
+                "`recheck_period` must not exceed `max_deferral`: a sweep whose deadline passes waits for the next \
+                 recheck, so a longer one would hold it past the limit this setting exists to enforce"
+                    .into(),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Where the strategy reads the gas price it defers sweeps on.
+///
+/// Object-safe and small so that a deployment can supply its own — an RPC node, a fee oracle, a
+/// test. The bundled builders wire one up from the Blokli client they already have; anything else
+/// goes in through [`PixStrategy::with_sweep_gas_price_source`], which is also how a pool built by
+/// [`PixStrategy::build_with_pool`] gets one, since that builder never sees a client.
+///
+/// A read that fails is not an error to the strategy: the deferral treats an unknown price as
+/// "sweep now", so an endpoint outage delays no funds.
+#[async_trait::async_trait]
+pub trait SweepGasPriceSource: Send + Sync {
+    /// The current gas price in wei.
+    async fn gas_price_wei(&self) -> anyhow::Result<u128>;
+}
+
+/// A [`SweepGasPriceSource`] over Blokli's `chain_info.gas_price`.
+///
+/// The same figure the Curvy SDK prices a locally-submitted transaction from, so a deferral and
+/// the transaction it eventually sends agree on what "expensive" means.
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+pub struct BlokliSweepGasPrice<C> {
+    client: Arc<C>,
+}
+
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+impl<C> BlokliSweepGasPrice<C> {
+    /// Reads the price from `client`, which keeps its own endpoint and DNS override.
+    pub fn new(client: Arc<C>) -> Self {
+        Self { client }
+    }
+}
+
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+#[async_trait::async_trait]
+impl<C> SweepGasPriceSource for BlokliSweepGasPrice<C>
+where
+    C: GasPriceQueryClient + Send + Sync,
+{
+    async fn gas_price_wei(&self) -> anyhow::Result<u128> {
+        let info = self.client.query_chain_info().await?;
+        gas_price_wei_from(info.gas_price.as_deref())
+    }
+}
+
+/// Reads a `chain_info.gas_price` as wei.
+///
+/// The figure is a decimal wei string. Unstated and unparseable are both an error: the decision
+/// treats either as an unknown price and sweeps, which is the safe direction when the endpoint
+/// cannot say what gas costs.
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+fn gas_price_wei_from(raw: Option<&str>) -> anyhow::Result<u128> {
+    let raw = raw.ok_or_else(|| anyhow::anyhow!("Blokli reports no gas price for this chain"))?;
+    raw.trim()
+        .parse::<u128>()
+        .map_err(|error| anyhow::anyhow!("Blokli's gas price `{raw}` is not a wei amount: {error}"))
 }
 
 const DEPOSIT_REQUEUE_FIRST_BACKOFF: Duration = Duration::from_secs(5);
@@ -322,6 +418,62 @@ pub struct PixStrategyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub funding: Option<PixFundingPolicy>,
+    /// When set, a recovered sweep waits while gas is expensive: see [`SweepGasDeferral`].
+    /// Default: unset, and every sweep is flushed as soon as its buffer period is over.
+    ///
+    /// Needs [`Self::pix_recovery_db_path`]: a held-back key lives only in memory, so a restart
+    /// while the buffer waits would lose the only means of moving those funds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub sweep_gas_deferral: Option<SweepGasDeferral>,
+}
+
+/// How long recovered sweeps may be held back while gas is expensive.
+///
+/// A PIX Exit sweeps recovered deposits into its Safe on its own schedule, so a sweep can wait
+/// for cheaper gas — up to a point. It waits while the current gas price is **strictly above**
+/// [`Self::max_gas_price_gwei`], but never while it is holding a batch worth paying any price for
+/// ([`Self::max_batch`]) and never longer than [`Self::max_deferral`] for the oldest key. An
+/// unknown gas price flushes: a strategy that cannot read the price must not stop sweeping.
+///
+/// The price is re-read every [`Self::recheck_period`] by a task of its own, so the event loop
+/// never waits on the chain for it, and a reading at or below the threshold ends the wait at once
+/// rather than at the next recheck. Shutdown always flushes everything.
+///
+/// ```yaml
+/// sweep_gas_deferral:
+///   max_gas_price_gwei: 30
+///   max_deferral: 30m
+///   max_batch: 10
+///   recheck_period: 60s
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+#[validate(schema(function = "validate_sweep_gas_deferral"))]
+pub struct SweepGasDeferral {
+    /// Defer a sweep while the current gas price is above this many gwei. Required.
+    ///
+    /// The comparison is strict and in wei: a price of exactly
+    /// `max_gas_price_gwei × 1_000_000_000` sweeps.
+    #[validate(range(min = 1))]
+    pub max_gas_price_gwei: u64,
+    /// How long the oldest buffered key may wait before its sweep goes out whatever gas costs.
+    /// Default: 30 min.
+    #[serde(with = "humantime_serde", default = "default_max_deferral")]
+    #[validate(custom(function = "validate_min_1sec"))]
+    pub max_deferral: Duration,
+    /// How many keys may be held back at once. Default: 10.
+    ///
+    /// This caps the deferral, not a transaction: a sweep sends one transaction per key, so the
+    /// limit is how many sweeps are worth waiting for, and the key that reaches it is swept at
+    /// whatever gas costs rather than held with the rest.
+    #[serde(default = "default_max_batch")]
+    #[validate(range(min = 1, max = 1000))]
+    pub max_batch: usize,
+    /// How often the gas price is re-read while a sweep waits. Default: 60 s.
+    #[serde(with = "humantime_serde", default = "default_deferral_recheck_period")]
+    #[validate(custom(function = "validate_min_1sec"))]
+    pub recheck_period: Duration,
 }
 
 /// How the strategy keeps the deposit pool funded.
@@ -511,6 +663,12 @@ const REFILL_RETRY_PERIOD: Duration = Duration::from_secs(60);
 pub struct PixStrategy {
     cfg: PixStrategyConfig,
     deposit_cancel: PixDepositCancel,
+    /// Where a configured [`SweepGasDeferral`] reads the price from.
+    ///
+    /// Taken by [`Self::with_sweep_gas_price_source`], or supplied by the bundled builders from
+    /// the client they already have. `build_with_pool` cannot supply one — it never sees a client
+    /// — so a deferral configured there needs an explicit source.
+    sweep_gas_price: Option<Arc<dyn SweepGasPriceSource>>,
 }
 
 impl PixStrategy {
@@ -519,7 +677,38 @@ impl PixStrategy {
         Self {
             deposit_cancel: PixDepositCancel::new(longest_wait + CANCELLED_SESSION_MARGIN),
             cfg,
+            sweep_gas_price: None,
         }
+    }
+
+    /// Reads the gas price a [`SweepGasDeferral`] defers on from `source`.
+    ///
+    /// [`build_curvy`](Self::build_curvy) and
+    /// [`build_non_anonymous_with_client`](Self::build_non_anonymous_with_client) supply one from
+    /// their own client when a deferral is configured and none was given, so this is for a pool
+    /// passed to [`build_with_pool`](Self::build_with_pool), or for a deployment that would rather
+    /// read the price somewhere else.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use hopr_strategy::pix::strategy::{PixStrategy, PixStrategyConfig, SweepGasPriceSource};
+    ///
+    /// struct Fixed(u128);
+    ///
+    /// #[async_trait::async_trait]
+    /// impl SweepGasPriceSource for Fixed {
+    ///     async fn gas_price_wei(&self) -> anyhow::Result<u128> {
+    ///         Ok(self.0)
+    ///     }
+    /// }
+    ///
+    /// let _builder =
+    ///     PixStrategy::new(PixStrategyConfig::default()).with_sweep_gas_price_source(Arc::new(Fixed(1_000_000_000)));
+    /// ```
+    pub fn with_sweep_gas_price_source(mut self, source: Arc<dyn SweepGasPriceSource>) -> Self {
+        self.sweep_gas_price = Some(source);
+        self
     }
 
     /// The handle that cancels a closed Session's deposits in the strategy this builder makes; see
@@ -687,6 +876,13 @@ impl PixStrategy {
             )));
         }
 
+        // Built before the client moves into the pool: it is the client the pool settles
+        // through, so the price and the transaction it prices come from the same endpoint.
+        let mut builder = self;
+        if builder.cfg.sweep_gas_deferral.is_some() && builder.sweep_gas_price.is_none() {
+            builder.sweep_gas_price = Some(Arc::new(BlokliSweepGasPrice::new(Arc::new(client.clone()))));
+        }
+
         // `Arc` rather than the bare pool: `build_with_pool` needs a cloneable `D`, and
         // `DepositPool` is auto-implemented for `Arc<D>`.
         let pool = Arc::new(crate::pix::pools::plain::NonAnonymousDepositPool::with_client(
@@ -698,7 +894,7 @@ impl PixStrategy {
         let safe_address = node.identity().safe_address;
 
         // The key is named rather than inferred: it is the choice this builder exists to make.
-        self.build_with_pool::<_, _, crate::pix::pools::plain::PoolKeypair>(pool, node, safe_address)
+        builder.build_with_pool::<_, _, crate::pix::pools::plain::PoolKeypair>(pool, node, safe_address)
     }
 
     /// Build with the [`CurvyDepositPool`](crate::pix::pools::curvy::CurvyDepositPool), settling to
@@ -719,11 +915,12 @@ impl PixStrategy {
     /// sent.
     ///
     /// The pool needs one more thing the config cannot carry: a Blokli endpoint that exposes the
-    /// Curvy deployment (`pool_cfg.blokli_url`). Under `submission: operator` it additionally
-    /// needs the Curvy operator key, read from the environment variable named by
-    /// `pool_cfg.operator_key_env` and checked here, so a build that would fail at the first
-    /// deposit fails at startup instead. A relayed node needs no such key. See
-    /// [`crate::pix::pools::curvy`] for the rest of the runtime requirements.
+    /// Curvy deployment (`pool_cfg.blokli_url`). Under `submission: operator`, or with
+    /// `withdrawal_submission: operator`, it additionally needs the Curvy operator key, read from
+    /// the environment variable named by `pool_cfg.operator_key_env` and checked here, so a build
+    /// that would fail at the first deposit fails at startup instead. A node that relays both
+    /// needs no such key. See [`crate::pix::pools::curvy`] for the rest of the runtime
+    /// requirements.
     ///
     /// # Examples
     ///
@@ -774,7 +971,13 @@ impl PixStrategy {
         );
         let safe_address = node.identity().safe_address;
 
-        self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
+        let mut builder = self;
+        if builder.cfg.sweep_gas_deferral.is_some() && builder.sweep_gas_price.is_none() {
+            // The pool's own client, so the price is read over the same endpoint and DNS override
+            // as everything else the pool does.
+            builder.sweep_gas_price = Some(pool.sweep_gas_price_source());
+        }
+        builder.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
     }
 
     /// Warns when a Curvy pool is built with no `funding` policy: the previous automatic initial
@@ -858,6 +1061,26 @@ impl PixStrategy {
             ));
         }
 
+        // A held-back key lives in the buffer, which is memory only. Without the store a restart
+        // while a sweep waits would drop the one thing that can move those funds.
+        if self.cfg.sweep_gas_deferral.is_some() && self.cfg.pix_recovery_db_path.is_none() {
+            return Err(StrategyError::InvalidConfiguration(
+                "`sweep_gas_deferral` needs `pix_recovery_db_path`: a deferred key is held in memory until gas falls, \
+                 and only the recovery store brings it back after a restart"
+                    .to_owned(),
+            ));
+        }
+        // The bundled builders wire one up from their own client; a pool handed in here carries no
+        // client for the strategy to read the price through.
+        if self.cfg.sweep_gas_deferral.is_some() && self.sweep_gas_price.is_none() {
+            return Err(StrategyError::InvalidConfiguration(
+                "`sweep_gas_deferral` needs a gas price source: build through `build_curvy` or \
+                 `build_non_anonymous_with_client`, which supply one from their client, or pass one with \
+                 `with_sweep_gas_price_source`"
+                    .to_owned(),
+            ));
+        }
+
         let recovery_store = open_recovery_store(&self.cfg)?;
 
         Ok(Box::new(PixStrategyInner {
@@ -880,6 +1103,9 @@ impl PixStrategy {
                 .build(),
             deposit_buffer: Vec::new(),
             withdrawal_buffer: Vec::new(),
+            withdrawal_buffer_since: None,
+            withdrawal_deferred: false,
+            sweep_gas_price: self.sweep_gas_price,
             spend_ledger: Arc::new(parking_lot::Mutex::new(SpendLedger::default())),
             detach_flushes: false,
             funding_gate: Arc::new(futures::lock::Mutex::new(())),
@@ -1139,6 +1365,24 @@ where
     deposit_buffer: Vec<BufferedDeposit<D, K>>,
     /// Debounced withdrawal buffer.
     withdrawal_buffer: Vec<(PixAddressId, PixDepositSecret)>,
+    /// When the oldest currently-buffered withdrawal entered [`Self::withdrawal_buffer`].
+    ///
+    /// The buffer is always drained whole, so the first entry is the oldest and the buffer's own
+    /// age is its age. `None` while the buffer is empty. Measured on the tokio clock, which is what
+    /// the loop's deadlines and a paused test use.
+    withdrawal_buffer_since: Option<tokio::time::Instant>,
+    /// Whether the buffered sweep is currently held back for cheap gas.
+    ///
+    /// Set by [`Self::hold_sweep`] and cleared by the flush that drains the buffer. It tells the
+    /// loop whether an arriving key may re-arm the deadline at all: while the buffer is deferred
+    /// the deadline belongs to the deferral, and only a batch worth sweeping at any price brings
+    /// it forward.
+    withdrawal_deferred: bool,
+    /// Where a configured [`SweepGasDeferral`] reads the price from; `None` when it is off.
+    ///
+    /// The loop polls it off the event path — a gas read must never be awaited on the loop, whose
+    /// `DepositDataRequest` arm has three seconds — and decides on the last published value.
+    sweep_gas_price: Option<Arc<dyn SweepGasPriceSource>>,
     /// Rolling record of deposits committed within [`PixStrategyConfig::spend_window`], oldest
     /// first. `Arc<Mutex<_>>` because a detached flush learns the outcome in a spawned task and
     /// has to refund the same ledger the event loop reads.
@@ -1213,6 +1457,9 @@ where
                 .build(),
             deposit_buffer: Vec::new(),
             withdrawal_buffer: Vec::new(),
+            withdrawal_buffer_since: None,
+            withdrawal_deferred: false,
+            sweep_gas_price: None,
             spend_ledger: Arc::new(parking_lot::Mutex::new(SpendLedger::default())),
             detach_flushes: false,
             funding_gate: Arc::new(futures::lock::Mutex::new(())),
@@ -1521,10 +1768,17 @@ where
 
                 self.withdrawal_buffer
                     .push((private_key_recovered.id, private_key_recovered.secret));
+                if self.withdrawal_buffer.len() == 1 {
+                    // The oldest key's clock starts here; see `withdrawal_buffer_since`.
+                    self.withdrawal_buffer_since = Some(tokio::time::Instant::now());
+                }
 
                 tracing::info!("withdrawal buffered, pending flush");
 
-                if self.cfg.withdrawal_buffer_period.is_zero() {
+                // With a deferral configured the loop decides, because it is the only place with a
+                // gas price; flushing here would ignore it. Its next deadline is already armed by
+                // the caller, since the buffer is not empty.
+                if self.cfg.withdrawal_buffer_period.is_zero() && self.cfg.sweep_gas_deferral.is_none() {
                     if self.detach_flushes {
                         self.detach_flush_withdrawals();
                     } else {
@@ -1785,9 +2039,14 @@ where
     /// Retries are the pool's responsibility. An entry that still fails keeps its persisted
     /// key so a later start can try again — see [`replay_pending_recoveries`].
     ///
-    /// Used on the shutdown path; the loop uses [`Self::detach_flush_withdrawals`].
+    /// Used on the shutdown path; the loop uses [`Self::detach_flush_withdrawals`]. Shutdown never
+    /// defers: a sweep that waits for cheap gas is urgent once the node is going down.
     async fn flush_withdrawals(&mut self) {
         let batch = std::mem::take(&mut self.withdrawal_buffer);
+        self.withdrawal_buffer_since = None;
+        self.withdrawal_deferred = false;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_PIX_SWEEPS_DEFERRED.set(0.0);
         flush_withdrawal_batch::<D, K>(
             self.pool.clone(),
             self.safe_address,
@@ -1796,6 +2055,103 @@ where
             batch,
         )
         .await;
+    }
+
+    /// How long the oldest buffered withdrawal has waited, as of `now`.
+    fn oldest_buffered_age(&self, now: tokio::time::Instant) -> Duration {
+        self.withdrawal_buffer_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    /// Whether a due sweep waits for cheaper gas; see [`sweep_defers`].
+    fn sweep_waits(&self, price: Option<u128>, now: tokio::time::Instant) -> bool {
+        match self.cfg.sweep_gas_deferral.as_ref() {
+            Some(deferral) => sweep_defers(
+                price,
+                deferral,
+                self.withdrawal_buffer.len(),
+                self.oldest_buffered_age(now),
+            ),
+            None => false,
+        }
+    }
+
+    /// Holds a due sweep back and returns when to look again.
+    ///
+    /// Only called once [`Self::sweep_waits`] said so. Re-claims every buffered id in
+    /// [`Self::in_flight_sweeps`], whose TTL is shorter than a long deferral, so a waiting key
+    /// stays claimed and a repeated `PrivateKeyRecovered` for it is still ignored.
+    fn hold_sweep(&mut self, price: Option<u128>, now: tokio::time::Instant) -> tokio::time::Instant {
+        let deferral = self
+            .cfg
+            .sweep_gas_deferral
+            .as_ref()
+            .expect("only called while a sweep waits");
+        let since = self
+            .withdrawal_buffer_since
+            .expect("a waiting buffer has a start instant");
+        self.withdrawal_deferred = true;
+        for (id, _) in &self.withdrawal_buffer {
+            self.in_flight_sweeps.insert(*id, ());
+        }
+        // Look again at the next recheck, but never past the oldest key's own deadline — a
+        // deferral that ends there must not wait for a recheck to notice — and never later than
+        // half the in-flight guard's life, which the re-claim above depends on outliving.
+        let next = (now + deferral.recheck_period)
+            .min(since + deferral.max_deferral)
+            .min(now + IN_FLIGHT_GUARD_TTL / 2);
+        let buffered = self.withdrawal_buffer.len();
+        tracing::info!(
+            price_wei = price.unwrap_or_default(),
+            threshold_wei = u128::from(deferral.max_gas_price_gwei) * 1_000_000_000,
+            buffered,
+            oldest = ?now.saturating_duration_since(since),
+            recheck_in = ?next.saturating_duration_since(now),
+            "holding recovered sweeps back until gas is cheaper"
+        );
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_PIX_SWEEPS_DEFERRED.set(buffered as f64);
+        next
+    }
+
+    /// Re-arms the withdrawal flush deadline after an event that grew the buffer.
+    ///
+    /// Only a growth re-arms it. An unrelated PIX event must not restart the debounce: a busy
+    /// stream would then keep pushing the deadline — and with it every batch-limit and max-age
+    /// check — forward for as long as the stream lasts, collapse the recheck cadence to the buffer
+    /// period, and carry the oldest key past `max_deferral`.
+    fn arm_withdrawal_flush(
+        &self,
+        flush_at: &mut Option<tokio::time::Instant>,
+        now: tokio::time::Instant,
+        price: Option<u128>,
+    ) {
+        let Some(deferral) = self.cfg.sweep_gas_deferral.as_ref() else {
+            *flush_at = Some(now + self.cfg.withdrawal_buffer_period);
+            return;
+        };
+        // A batch worth sweeping at any price goes now, deferred or not: with a long buffer period
+        // a burst of keys would otherwise keep pushing the debounce forward, past `max_batch` and
+        // up to `max_deferral`.
+        if self.withdrawal_buffer.len() >= deferral.max_batch {
+            *flush_at = Some(now);
+            return;
+        }
+        if self.withdrawal_deferred {
+            // Held back, and not yet worth a batch: the deadline `hold_sweep` armed stands, so the
+            // deferral keeps its cadence and its own deadline. A reading that ends the spike, or
+            // an age that reaches the deadline, brings it forward.
+            if !self.sweep_waits(price, now) {
+                *flush_at = Some(now);
+            }
+            return;
+        }
+        // Debounced, but never past the oldest key's deadline.
+        let next = now + self.cfg.withdrawal_buffer_period;
+        *flush_at = Some(match self.withdrawal_buffer_since {
+            Some(since) => next.min(since + deferral.max_deferral),
+            None => next,
+        });
     }
 
     /// Hand the buffered withdrawals to a task and return immediately.
@@ -1816,6 +2172,10 @@ where
         }
 
         let batch = std::mem::take(&mut self.withdrawal_buffer);
+        self.withdrawal_buffer_since = None;
+        self.withdrawal_deferred = false;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_PIX_SWEEPS_DEFERRED.set(0.0);
         let pool = self.pool.clone();
         let safe_address = self.safe_address;
         let in_flight_sweeps = self.in_flight_sweeps.clone();
@@ -2528,6 +2888,53 @@ fn refund(ledger: &parking_lot::Mutex<SpendLedger>, spend: SpendEntry, id: &PixA
     );
 }
 
+/// Whether a sweep that is due waits for cheaper gas.
+///
+/// Pure, and the whole rule: the loop, the tests and the documentation all read it here.
+///
+/// * `price` is the last gas price the poller read in wei, `None` when it is unknown — an unreachable endpoint must not
+///   hold funds, so unknown fails open.
+/// * The comparison is strict: a price of exactly `max_gas_price_gwei` gwei sweeps.
+/// * `buffered` is how many keys are waiting. An empty buffer never waits, and at `max_batch` the batch is worth paying
+///   any price for: `max_batch` caps how many keys are held back, so the next key is swept at whatever gas costs.
+/// * `oldest` is how long the oldest of them has waited; at `max_deferral` it goes whatever the price is.
+fn sweep_defers(price: Option<u128>, deferral: &SweepGasDeferral, buffered: usize, oldest: Duration) -> bool {
+    let Some(price) = price else {
+        return false;
+    };
+    buffered > 0
+        && price > u128::from(deferral.max_gas_price_gwei) * 1_000_000_000
+        && buffered < deferral.max_batch
+        && oldest < deferral.max_deferral
+}
+
+/// What the gas poller published, or that it has stopped publishing.
+enum GasPricePublication {
+    /// A new reading; `None` when the read failed, which the decision treats as unknown.
+    Read(Option<u128>),
+    /// The poller is gone: its sender was dropped, so nothing more will arrive.
+    Ended,
+}
+
+/// Resolves on the gas poller's next publication.
+///
+/// Never resolves when no poller runs, which is what makes it usable as a `select!` arm: the loop
+/// then wakes on the recheck schedule alone.
+///
+/// [`GasPricePublication::Ended`] is what keeps a finished poller from spinning the loop: a closed
+/// channel answers immediately on every poll, so the caller drops the receiver and this becomes
+/// pending instead of ready.
+async fn next_gas_publication(price: &mut Option<tokio::sync::watch::Receiver<Option<u128>>>) -> GasPricePublication {
+    match price {
+        Some(receiver) => match receiver.changed().await {
+            // Only a new publication resolves this; the current value was already acted on.
+            Ok(()) => GasPricePublication::Read(*receiver.borrow()),
+            Err(_) => GasPricePublication::Ended,
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// Sweep one drained buffer through the pool. The withdrawal counterpart of
 /// [`flush_deposit_batch`]; see [`PixStrategyInner::detach_flush_withdrawals`] for why the loop
 /// must not await it.
@@ -2856,6 +3263,40 @@ where
             ))
         });
 
+        // The gas price a sweep deferral decides on, read off the loop: a chain call on the loop
+        // would stall every PIX event for as long as it takes, and `DepositDataRequest` has three
+        // seconds. Aborted with the replay below, so it never outlives the loop.
+        let (gas_poller, mut gas_price) = match self.cfg.sweep_gas_deferral.as_ref().zip(self.sweep_gas_price.clone()) {
+            Some((deferral, source)) => {
+                let period = deferral.recheck_period;
+                let (publisher, subscriber) = tokio::sync::watch::channel(None);
+                let poller = hopr_utils::runtime::prelude::spawn(async move {
+                    let mut ticks = tokio::time::interval(period);
+                    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        ticks.tick().await;
+                        let price = match source.gas_price_wei().await {
+                            Ok(price) => Some(price),
+                            Err(error) => {
+                                // Published as unknown, which fails open: an endpoint outage must
+                                // not hold funds, and the reason belongs in the log.
+                                tracing::warn!(%error, "could not read the gas price; sweeps are not deferred");
+                                None
+                            }
+                        };
+                        if publisher.send(price).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (Some(poller), Some(subscriber))
+            }
+            None => (None, None),
+        };
+        // Mirrors the last published price. A plain copy, so no `select!` arm holds a borrow of
+        // the channel across the handler.
+        let mut latest_price: Option<u128> = None;
+
         // Debounce deadlines. `None` = not armed (no items buffered).
         let mut deposit_flush_at: Option<tokio::time::Instant> = None;
         let mut withdrawal_flush_at: Option<tokio::time::Instant> = None;
@@ -2881,6 +3322,7 @@ where
                     biased;
                     maybe = event_stream.next() => {
                         if let Some(event) = maybe {
+                            let buffered = self.withdrawal_buffer.len();
                             if let Err(error) = self.on_pix_event(event).await {
                                 tracing::error!(%error, "pix event failed");
                             }
@@ -2888,13 +3330,39 @@ where
                             if !self.deposit_buffer.is_empty() {
                                 deposit_flush_at = Some(tokio::time::Instant::now() + self.cfg.deposit_buffer_period);
                             }
-                            if !self.withdrawal_buffer.is_empty() {
-                                withdrawal_flush_at = Some(tokio::time::Instant::now() + self.cfg.withdrawal_buffer_period);
+                            // Only a key that was actually buffered re-arms the withdrawal
+                            // deadline; see `arm_withdrawal_flush`.
+                            if self.withdrawal_buffer.len() > buffered {
+                                let now = tokio::time::Instant::now();
+                                self.arm_withdrawal_flush(&mut withdrawal_flush_at, now, latest_price);
                             }
                         } else {
                             break;
                         }
                     }
+                    publication = next_gas_publication(&mut gas_price) => match publication {
+                        GasPricePublication::Read(price) => {
+                            latest_price = price;
+                            // Only a deferred buffer acts on a reading: while the buffer is still
+                            // debouncing, `withdrawal_buffer_period` decides, and a reading must
+                            // not cut it short. A deferred one sweeps as soon as gas is cheap
+                            // rather than at the next recheck, which may be a whole period away.
+                            let now = tokio::time::Instant::now();
+                            if self.withdrawal_deferred && !self.sweep_waits(price, now) {
+                                withdrawal_flush_at = Some(now);
+                            }
+                        }
+                        GasPricePublication::Ended => {
+                            // The poller is gone. Drop the receiver so this arm is inert instead
+                            // of ready on every poll, and forget the stale price: the decision
+                            // fails open on an unknown one, so a deferred sweep goes now.
+                            gas_price = None;
+                            latest_price = None;
+                            if self.withdrawal_deferred {
+                                withdrawal_flush_at = Some(tokio::time::Instant::now());
+                            }
+                        }
+                    },
                     _ = &mut sleep => {
                         // At least one deadline elapsed — hand off the ready buffers. Detached
                         // rather than awaited: the pool call carries its own retry budget, and
@@ -2907,8 +3375,14 @@ where
                             deposit_flush_at = None;
                         }
                         if withdrawal_flush_at.is_some_and(|d| d <= now) {
-                            self.detach_flush_withdrawals();
-                            withdrawal_flush_at = None;
+                            // A due sweep may still wait for cheaper gas, which keeps the buffer
+                            // and re-arms the deadline; see `sweep_defers`.
+                            withdrawal_flush_at = if self.sweep_waits(latest_price, now) {
+                                Some(self.hold_sweep(latest_price, now))
+                            } else {
+                                self.detach_flush_withdrawals();
+                                None
+                            };
                         }
                         if refill_retry_at.is_some_and(|d| d <= now) {
                             let is_owed = self.refill_owed.load(Ordering::Relaxed);
@@ -2924,14 +3398,17 @@ where
             } else {
                 match event_stream.next().await {
                     Some(event) => {
+                        let buffered = self.withdrawal_buffer.len();
                         if let Err(error) = self.on_pix_event(event).await {
                             tracing::error!(%error, "pix event failed");
                         }
                         if !self.deposit_buffer.is_empty() {
                             deposit_flush_at = Some(tokio::time::Instant::now() + self.cfg.deposit_buffer_period);
                         }
-                        if !self.withdrawal_buffer.is_empty() {
-                            withdrawal_flush_at = Some(tokio::time::Instant::now() + self.cfg.withdrawal_buffer_period);
+                        // As in the `select!` arm: only a growth re-arms the withdrawal deadline.
+                        if self.withdrawal_buffer.len() > buffered {
+                            let now = tokio::time::Instant::now();
+                            self.arm_withdrawal_flush(&mut withdrawal_flush_at, now, latest_price);
                         }
                     }
                     None => break,
@@ -2943,6 +3420,9 @@ where
 
         if let Some(replay) = replay {
             replay.abort();
+        }
+        if let Some(poller) = gas_poller {
+            poller.abort();
         }
 
         Ok(())
@@ -2989,8 +3469,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        PixStrategy, PixStrategyConfig, PixStrategyInner, SPEND_LEDGER_CAPACITY, SpendLedger, flush_deposit_batch,
-        report_deposit_flush_failure,
+        PixStrategy, PixStrategyConfig, PixStrategyInner, SPEND_LEDGER_CAPACITY, SpendLedger, SweepGasDeferral,
+        flush_deposit_batch, report_deposit_flush_failure, sweep_defers,
     };
     use crate::{
         errors::StrategyError,
@@ -3757,6 +4237,763 @@ mod tests {
         assert!(hopr_balance(&*cc, ra).await?.is_zero());
         assert!(hopr_balance(&*cc, *BOB).await? >= rib);
         insta::assert_yaml_snapshot!(*snap.refresh(), { ".chain_info.contract_addresses" => "[contract_addresses]" });
+        Ok(())
+    }
+
+    /// The Blokli figure is a decimal wei string; unstated and unparseable are both "unknown",
+    /// which the decision treats as a reason to sweep rather than to wait.
+    #[test]
+    fn a_gas_price_is_read_as_a_decimal_wei_amount() {
+        assert_eq!(super::gas_price_wei_from(Some("1000000000")).unwrap(), 1_000_000_000);
+        assert_eq!(super::gas_price_wei_from(Some(" 42 ")).unwrap(), 42);
+
+        assert!(super::gas_price_wei_from(None).is_err(), "unstated is unknown");
+        for unusable in ["", "1.5 gwei", "30gwei", "-1", "0x10", "n/a"] {
+            assert!(
+                super::gas_price_wei_from(Some(unusable)).is_err(),
+                "{unusable:?} is not a wei amount"
+            );
+        }
+    }
+
+    /// The source reads that figure out of the same Blokli client the pool uses.
+    #[test_log::test(tokio::test)]
+    async fn the_blokli_gas_price_source_reads_the_chain_info() -> anyhow::Result<()> {
+        use super::SweepGasPriceSource as _;
+
+        let client = BlokliTestStateBuilder::default().build_dynamic_client(MODULE_ADDRESS.into());
+        let source = super::BlokliSweepGasPrice::new(Arc::new(client));
+        assert_eq!(
+            source.gas_price_wei().await?,
+            1_000_000_000,
+            "the emulator's chain info prices gas at one gwei"
+        );
+        Ok(())
+    }
+
+    /// The rule, as one table: only a known price above the threshold, with room left in the batch
+    /// and time left before the deadline, holds a sweep back.
+    #[test]
+    fn sweep_defers_only_while_it_is_expensive_and_still_worth_waiting() {
+        let deferral = SweepGasDeferral {
+            max_gas_price_gwei: 30,
+            max_deferral: StdDuration::from_secs(600),
+            max_batch: 3,
+            recheck_period: StdDuration::from_secs(10),
+        };
+        let threshold = 30_000_000_000_u128;
+
+        assert!(sweep_defers(Some(threshold + 1), &deferral, 1, StdDuration::ZERO));
+        assert!(
+            !sweep_defers(Some(threshold), &deferral, 1, StdDuration::ZERO),
+            "the comparison is strict: exactly the maximum sweeps"
+        );
+        assert!(!sweep_defers(Some(threshold - 1), &deferral, 1, StdDuration::ZERO));
+        assert!(
+            !sweep_defers(None, &deferral, 1, StdDuration::ZERO),
+            "an unknown price fails open"
+        );
+        assert!(
+            !sweep_defers(Some(threshold + 1), &deferral, 3, StdDuration::ZERO),
+            "a full batch is worth sweeping at any price"
+        );
+        assert!(sweep_defers(
+            Some(threshold + 1),
+            &deferral,
+            2,
+            StdDuration::from_secs(599)
+        ));
+        assert!(
+            !sweep_defers(Some(threshold + 1), &deferral, 2, StdDuration::from_secs(600)),
+            "at the deadline the oldest key goes whatever gas costs"
+        );
+        assert!(
+            !sweep_defers(Some(threshold + 1), &deferral, 0, StdDuration::ZERO),
+            "nothing buffered is nothing to defer, and no oldest key to measure"
+        );
+    }
+
+    /// The stanza's own limits: a recheck longer than the deferral it serves would hold a sweep
+    /// past its deadline, and a batch of zero could never be reached.
+    #[test]
+    fn a_deferral_stanza_is_validated_against_itself() -> anyhow::Result<()> {
+        let cfg =
+            |json: &str| -> anyhow::Result<PixStrategyConfig> { Ok(serde_json::from_str::<PixStrategyConfig>(json)?) };
+
+        // The minimum stanza: only the threshold is required, and the rest defaults.
+        let minimal = cfg(r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30}}"#)?;
+        let deferral = minimal.sweep_gas_deferral.expect("the stanza is set");
+        assert_eq!(deferral.max_deferral, StdDuration::from_secs(1800));
+        assert_eq!(deferral.max_batch, 10);
+        assert_eq!(deferral.recheck_period, StdDuration::from_secs(60));
+        StrategyError::validate_config(&minimal)?;
+
+        // Off by default, and off means the current behaviour exactly.
+        assert_eq!(PixStrategyConfig::default().sweep_gas_deferral, None);
+        assert_eq!(cfg(r#"{"price_per_byte":"1 wxHOPR"}"#)?.sweep_gas_deferral, None);
+
+        for (json, why) in [
+            (r#"{"sweep_gas_deferral":{}}"#, "a threshold is required"),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":0}}"#,
+                "zero gwei defers nothing and says nothing",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_batch":0}}"#,
+                "a batch of zero is never reached",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"0s"}}"#,
+                "a deferral of nothing is not a deferral",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"recheck_period":"0s"}}"#,
+                "a recheck of nothing is a busy loop",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"10s","recheck_period":"30s"}}"#,
+                "a recheck longer than the deferral holds a sweep past its deadline",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_batch":1001}}"#,
+                "the batch limit is bounded",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral_seconds":10}}"#,
+                "an unknown key is refused rather than ignored",
+            ),
+        ] {
+            let parsed = cfg(json);
+            let refused = match parsed {
+                Err(_) => true,
+                Ok(cfg) => StrategyError::validate_config(&cfg).is_err(),
+            };
+            assert!(refused, "{why}: {json}");
+        }
+
+        // A recheck equal to the deferral is allowed: both are at least a second, and the deadline
+        // is reached on the last one.
+        StrategyError::validate_config(&cfg(
+            r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"1s","recheck_period":"1s"}}"#,
+        )?)?;
+        Ok(())
+    }
+
+    /// A gas price the test sets by hand; `None` is an unreadable endpoint.
+    struct ScriptedGasPrice(Arc<parking_lot::Mutex<Option<u128>>>);
+
+    #[async_trait::async_trait]
+    impl super::SweepGasPriceSource for ScriptedGasPrice {
+        async fn gas_price_wei(&self) -> anyhow::Result<u128> {
+            self.0.lock().ok_or_else(|| anyhow::anyhow!("the script has no price"))
+        }
+    }
+
+    /// A pool that records the sweeps it is asked for, and succeeds at them.
+    ///
+    /// The sweep path is all this test cares about, so every deposit-side call is a wiring mistake
+    /// and panics rather than returning something plausible.
+    struct SweepProbePool {
+        swept: Arc<parking_lot::Mutex<Vec<PixAddressId>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DepositPool<EthDepositKey> for SweepProbePool {
+        type Error = StrategyError;
+        type PoolDepositData = crate::pix::ByteDepositData;
+        type Receipt = ();
+
+        async fn generate_deposit_data(
+            &self,
+            _id: &PixAddressId,
+        ) -> std::result::Result<Self::PoolDepositData, StrategyError> {
+            unreachable!("a sweep generates no deposit data")
+        }
+
+        async fn fund(&self, _amount: HoprBalance) -> std::result::Result<(), StrategyError> {
+            unreachable!("a sweep funds nothing")
+        }
+
+        async fn available_balance(&self) -> std::result::Result<HoprBalance, StrategyError> {
+            Ok(HoprBalance::zero())
+        }
+
+        async fn deposit_funds_to(
+            &self,
+            _id: &PixAddressId,
+            _dst: &Address,
+            _amount: HoprBalance,
+            _additional_data: Self::PoolDepositData,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("a sweep deposits nothing")
+        }
+
+        fn notify_deposit(
+            &self,
+            _id: PixAddressId,
+            _dst: Address,
+            _min_amount: HoprBalance,
+        ) -> std::result::Result<hopr_api::chain::DepositNotification<'static, Address, StrategyError>, StrategyError>
+        {
+            unreachable!("a sweep watches nothing")
+        }
+
+        async fn withdraw_deposit(
+            &self,
+            id: &PixAddressId,
+            _key: &EthDepositKey,
+            _dst: Address,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            self.swept.lock().push(*id);
+            Ok(())
+        }
+
+        async fn pool_transfer(
+            &self,
+            _src: hopr_api::chain::PoolTransferSource<'_, EthDepositKey>,
+            _dst_id: &PixAddressId,
+            _dst: Address,
+            _additional_dst_data: Self::PoolDepositData,
+            _amount: Option<HoprBalance>,
+        ) -> std::result::Result<(), StrategyError> {
+            unreachable!("a sweep transfers nothing")
+        }
+    }
+
+    /// A node whose PIX events the test injects, over the stub chain `entry_side` connected.
+    async fn pix_node() -> anyhow::Result<(Arc<crate::testing::PixNode<SpendTestConnector>>, SpendTestConnector)> {
+        let (cc, _node, _pool) = entry_side(&[]).await?;
+        let node = Arc::new(crate::testing::PixNode::new(
+            Arc::clone(&cc),
+            NodeOnchainIdentity {
+                node_address: *BOB,
+                safe_address: *BOB,
+                module_address: MODULE_ADDRESS.into(),
+            },
+        ));
+        Ok((node, cc))
+    }
+
+    fn recovered(id: PixAddressId) -> PixEvent {
+        PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
+            id,
+            secret: hopr_api::chain::PixDepositSecret(
+                hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80").into(),
+            ),
+        })
+    }
+
+    /// A recovered key waits while gas is expensive and goes as soon as it is cheap — without
+    /// waiting for the next recheck, which is a whole period away here.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_recovered_key_waits_for_cheaper_gas_and_goes_when_it_is_cheap() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let price = Arc::new(parking_lot::Mutex::new(Some(100_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            // One second, so the first deadline is well before the first recheck.
+            withdrawal_buffer_period: StdDuration::from_secs(1),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(600),
+                max_batch: 10,
+                // A minute: the loop's own deadline after the first deferral is a minute and a
+                // second away, so a sweep just after the next poller tick proves the publication
+                // woke it.
+                recheck_period: StdDuration::from_secs(60),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        // One id, used for both the event and the assertion: `pix_id` randomizes its pseudonym.
+        let id = pix_id(1);
+        node.inject_pix(recovered(id));
+        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        assert!(swept.lock().is_empty(), "100 gwei is above the 30 gwei maximum");
+
+        // Cheap from here, but the poller only reads at its next tick — a minute in. The loop's
+        // own recheck is a minute after its first deferral, one second later than that tick.
+        *price.lock() = Some(1_000_000_000);
+        tokio::time::sleep(StdDuration::from_secs(58)).await;
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+        assert_eq!(
+            swept.lock().as_slice(),
+            [id],
+            "the published price swept the buffer without waiting for the loop's own deadline"
+        );
+
+        running.abort();
+        Ok(())
+    }
+
+    /// A spike that does not end still sweeps: once the buffer is worth a batch at any price, and
+    /// once the oldest key reaches its deadline.
+    ///
+    /// The recheck does not divide the deadline, so the second half only passes if the re-arm is
+    /// clamped to `oldest + max_deferral` rather than left at the next recheck.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_sustained_spike_sweeps_at_the_batch_limit_and_at_the_max_age() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let price = Arc::new(parking_lot::Mutex::new(Some(100_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            withdrawal_buffer_period: StdDuration::from_secs(1),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(100),
+                max_batch: 2,
+                // 7 s: the deferrals land on 8, 15, ..., 99, and then on 100 rather than on 106.
+                recheck_period: StdDuration::from_secs(7),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        // One id per key, used for both the event and the assertion: `pix_id` randomizes its
+        // pseudonym, so a second call for the same index names another SSA.
+        let (first, second, third) = (pix_id(1), pix_id(2), pix_id(3));
+
+        // One key on its own waits out a whole deferral.
+        node.inject_pix(recovered(first));
+        tokio::time::sleep(StdDuration::from_secs(12)).await;
+        assert!(swept.lock().is_empty(), "one key is not worth 100 gwei");
+
+        // The second makes the batch worth sweeping at any price.
+        node.inject_pix(recovered(second));
+        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        assert_eq!(swept.lock().len(), 2, "the batch limit flushes at any price");
+
+        // A third waits again, and goes at its own deadline — which the last recheck would
+        // otherwise overshoot by six seconds. It arrives at 14 s, so its deadline is 114 s, and
+        // the deferrals re-arm on 15, 22, ..., 113, where only the clamp brings the next one to
+        // 114 rather than to 120.
+        node.inject_pix(recovered(third));
+        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        assert_eq!(swept.lock().len(), 2, "the spike is still on");
+        tokio::time::sleep(StdDuration::from_millis(97_500)).await;
+        assert_eq!(swept.lock().len(), 2, "not before the oldest key's deadline");
+        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        assert_eq!(
+            swept.lock().as_slice(),
+            [first, second, third],
+            "the oldest key goes at its deadline whatever gas costs, not at the next recheck"
+        );
+
+        running.abort();
+        Ok(())
+    }
+
+    /// An event that buffers nothing must not restart a deferred sweep.
+    ///
+    /// The deadline a deferral arms is the deferral's own. Re-arming it from the event path — at
+    /// `now + withdrawal_buffer_period` — collapses the recheck cadence to the buffer period, and
+    /// any event arriving within one buffer period of the deadline carries the oldest key past
+    /// `max_deferral`. Here the period is 30 s and the deadline 60 s, so the repeats from 35 s on
+    /// are exactly that.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn an_event_that_buffers_nothing_does_not_restart_a_deferred_sweep() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let price = Arc::new(parking_lot::Mutex::new(Some(100_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            withdrawal_buffer_period: StdDuration::from_secs(30),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(60),
+                max_batch: 10,
+                // 45 s: its readings fall before the deadline, where a cheap one cannot bring it
+                // forward and mask what the event path did.
+                recheck_period: StdDuration::from_secs(45),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        // Buffered at 0 s, deferred at 30 s, and armed for the oldest key's deadline: 60 s.
+        let id = pix_id(1);
+        node.inject_pix(recovered(id));
+
+        // The same key again from 35 s on, each inside one buffer period of the deadline: the
+        // in-flight guard drops it, so the buffer does not grow and nothing may re-arm the
+        // deadline. This is where the old re-arm overshot `max_deferral`.
+        tokio::time::sleep(StdDuration::from_secs(35)).await;
+        node.inject_pix(recovered(id));
+        for _ in 0..2 {
+            tokio::time::sleep(StdDuration::from_secs(10)).await;
+            node.inject_pix(recovered(id));
+        }
+        assert!(swept.lock().is_empty(), "the spike is still on at 55 s");
+
+        // The deadline the deferral armed, not 30 s after the last repeat.
+        tokio::time::sleep(StdDuration::from_secs(6)).await;
+        assert_eq!(
+            swept.lock().as_slice(),
+            [id],
+            "the deferral kept its own deadline through the repeated events"
+        );
+
+        running.abort();
+        Ok(())
+    }
+
+    /// A cheap reading must not cut the debounce short: while the buffer is still gathering keys,
+    /// `withdrawal_buffer_period` decides, and the poller publishes on every recheck.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_cheap_reading_does_not_cut_the_buffer_period_short() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let price = Arc::new(parking_lot::Mutex::new(Some(1_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            withdrawal_buffer_period: StdDuration::from_secs(5),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(600),
+                max_batch: 10,
+                recheck_period: StdDuration::from_secs(1),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        let id = pix_id(1);
+        node.inject_pix(recovered(id));
+        // Two rechecks have published by now; neither may sweep before the five-second period.
+        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        assert!(
+            swept.lock().is_empty(),
+            "a cheap reading is not a reason to skip the debounce"
+        );
+        tokio::time::sleep(StdDuration::from_secs(4)).await;
+        assert_eq!(swept.lock().as_slice(), [id], "the period ends the debounce");
+
+        running.abort();
+        Ok(())
+    }
+
+    /// A held sweep wakes to re-claim the in-flight guard well before its TTL lapses, however
+    /// long the deferral and its recheck are.
+    ///
+    /// The guard lasts 600 s; a deferral that wakes less often than that lets a held key's claim
+    /// expire, and a repeated `PrivateKeyRecovered` for it is then buffered twice and swept twice.
+    #[test_log::test(tokio::test)]
+    async fn a_held_sweep_wakes_before_the_in_flight_guard_lapses() -> anyhow::Result<()> {
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                // Both longer than the guard, so only the clamp can bring the wake-up forward.
+                max_deferral: StdDuration::from_secs(3600),
+                max_batch: 10,
+                recheck_period: StdDuration::from_secs(1800),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+            node,
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.on_pix_event(recovered(pix_id(1))).await?;
+
+        let now = tokio::time::Instant::now();
+        let next = strategy.hold_sweep(Some(100_000_000_000), now);
+        assert!(
+            next <= now + super::IN_FLIGHT_GUARD_TTL / 2,
+            "the re-claim is due before the guard lapses: {next:?}"
+        );
+        Ok(())
+    }
+
+    /// A burst of keys must reach `max_batch` without waiting out the debounce.
+    ///
+    /// The batch limit is checked where the buffer grows, not only on the deferral's deadline: a
+    /// buffer period longer than the gap between keys would otherwise keep pushing the debounce
+    /// forward and hold a batch that is worth sweeping at any price.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn a_burst_of_keys_reaches_the_batch_limit_before_the_first_deferral() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let price = Arc::new(parking_lot::Mutex::new(Some(100_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            // Thirty seconds: longer than the gaps between the keys below, so only the batch limit
+            // can bring the flush forward.
+            withdrawal_buffer_period: StdDuration::from_secs(30),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(120),
+                max_batch: 3,
+                recheck_period: StdDuration::from_secs(60),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        let keys = [pix_id(1), pix_id(2), pix_id(3)];
+        node.inject_pix(recovered(keys[0]));
+        tokio::time::sleep(StdDuration::from_secs(10)).await;
+        node.inject_pix(recovered(keys[1]));
+        tokio::time::sleep(StdDuration::from_secs(10)).await;
+        assert!(swept.lock().is_empty(), "two keys are still worth waiting with");
+        node.inject_pix(recovered(keys[2]));
+        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        assert_eq!(
+            swept.lock().as_slice(),
+            keys,
+            "the third key completed the batch, which goes at any price"
+        );
+
+        running.abort();
+        Ok(())
+    }
+
+    /// A gas price source that answers once and then panics, as a task that dies does.
+    struct DyingGasPrice {
+        reads: std::sync::atomic::AtomicUsize,
+        price: u128,
+    }
+
+    #[async_trait::async_trait]
+    impl super::SweepGasPriceSource for DyingGasPrice {
+        async fn gas_price_wei(&self) -> anyhow::Result<u128> {
+            if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                panic!("the gas price endpoint died");
+            }
+            Ok(self.price)
+        }
+    }
+
+    /// A poller that dies must not spin the loop, and must not leave its stale price holding a
+    /// sweep: a closed watch channel answers every poll, and the answer is not a price.
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn a_dead_gas_poller_fails_open_without_spinning_the_loop() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (node, _cc) = pix_node().await?;
+        let cfg = PixStrategyConfig {
+            // Half a second: the first deadline is well inside the first recheck, so the sweep is
+            // deferred before the poller dies.
+            withdrawal_buffer_period: StdDuration::from_millis(500),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(600),
+                max_batch: 10,
+                // Two seconds: the poller's second read — the one that dies — lands after the
+                // deferral, and the deadline it armed is half a second later still.
+                recheck_period: StdDuration::from_secs(2),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            Arc::clone(&node),
+            cfg,
+            *BOB,
+            None,
+        );
+        // The first read is expensive, so the sweep is held; the second panics, which drops the
+        // poller's sender.
+        strategy.sweep_gas_price = Some(Arc::new(DyingGasPrice {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            price: 100_000_000_000,
+        }));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        let start = tokio::time::Instant::now();
+        let id = pix_id(1);
+        node.inject_pix(recovered(id));
+
+        // Deferred at 0.5 s: the sweep is held, so the poller's death is what ends the wait.
+        tokio::time::sleep_until(start + StdDuration::from_millis(700)).await;
+        assert!(swept.lock().is_empty(), "the sweep is deferred while gas is high");
+
+        // The poller dies at 2 s; the deadline it armed is 2.5 s, so a sweep by 2.3 s can only
+        // come from the end of the poller rather than from the deferral running out.
+        let failed_open = tokio::time::timeout_at(start + StdDuration::from_millis(2_300), async {
+            while swept.lock().is_empty() {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await;
+        running.abort();
+
+        failed_open.context("the loop did not fail open after the poller died")?;
+        assert_eq!(swept.lock().as_slice(), [id]);
+        Ok(())
+    }
+
+    /// A node whose PIX event stream the test ends, so `run` takes its shutdown path without a
+    /// chain behind it.
+    struct ClosingNode {
+        events: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<ActionableEvent>>>,
+    }
+
+    impl ActionableEventSource for ClosingNode {
+        fn subscribe_to_actionable_events(
+            &self,
+            _filter: Option<&[ActionableEventDiscriminant]>,
+        ) -> std::result::Result<futures::stream::BoxStream<'static, ActionableEvent>, String> {
+            self.events
+                .lock()
+                .take()
+                .map(StreamExt::boxed)
+                .ok_or_else(|| "already subscribed".to_owned())
+        }
+    }
+
+    /// Closing the event stream is shutdown, and shutdown sweeps everything: a key held back for
+    /// cheap gas is urgent once the node is going down.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn closing_the_event_stream_flushes_a_deferred_sweep() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let (events, stream) = mpsc::unbounded();
+        let node = Arc::new(ClosingNode {
+            events: parking_lot::Mutex::new(Some(stream)),
+        });
+        let price = Arc::new(parking_lot::Mutex::new(Some(100_000_000_000_u128)));
+        let swept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cfg = PixStrategyConfig {
+            withdrawal_buffer_period: StdDuration::from_secs(1),
+            sweep_gas_deferral: Some(SweepGasDeferral {
+                max_gas_price_gwei: 30,
+                max_deferral: StdDuration::from_secs(600),
+                max_batch: 10,
+                recheck_period: StdDuration::from_secs(60),
+            }),
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(
+            Arc::new(SweepProbePool {
+                swept: Arc::clone(&swept),
+            }),
+            node,
+            cfg,
+            *BOB,
+            None,
+        );
+        strategy.sweep_gas_price = Some(Arc::new(ScriptedGasPrice(Arc::clone(&price))));
+        let running = tokio::spawn(async move { strategy.run().await });
+
+        let id = pix_id(1);
+        events
+            .unbounded_send(ActionableEvent::Pix(recovered(id)))
+            .map_err(|_| anyhow::anyhow!("the strategy is not listening"))?;
+        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        assert!(swept.lock().is_empty(), "the sweep is deferred while gas is high");
+
+        drop(events);
+        timeout(StdDuration::from_secs(5), running)
+            .await
+            .context("run did not return when the stream ended")???;
+        assert_eq!(
+            swept.lock().as_slice(),
+            [id],
+            "shutdown sweeps what the deferral was holding"
+        );
+        Ok(())
+    }
+
+    /// A deferral needs the recovery store and a price source, and `build_with_pool` can supply
+    /// neither: it never sees a client, and a held-back key would otherwise be memory only.
+    #[test_log::test(tokio::test)]
+    async fn test_build_rejects_a_deferral_without_a_store_or_a_price_source() -> anyhow::Result<()> {
+        let (_cc, node, pool) = entry_side(&[]).await?;
+        let deferral = SweepGasDeferral {
+            max_gas_price_gwei: 30,
+            max_deferral: StdDuration::from_secs(600),
+            max_batch: 10,
+            recheck_period: StdDuration::from_secs(10),
+        };
+
+        let error = PixStrategy::new(PixStrategyConfig {
+            sweep_gas_deferral: Some(deferral),
+            ..Default::default()
+        })
+        .build_with_pool::<_, _, EthDepositKey>(Arc::clone(&pool), Arc::clone(&node), *BOB)
+        .err()
+        .expect("a deferral without a recovery store is refused");
+        assert!(error.to_string().contains("pix_recovery_db_path"), "{error}");
+
+        let dir = tempfile::tempdir()?;
+        let error = PixStrategy::new(PixStrategyConfig {
+            sweep_gas_deferral: Some(deferral),
+            pix_recovery_db_path: Some(dir.path().join("pix.redb")),
+            pix_recovery_password: Some("test password".to_owned().into()),
+            ..Default::default()
+        })
+        .build_with_pool::<_, _, EthDepositKey>(pool, node, *BOB)
+        .err()
+        .expect("a deferral without a price source is refused");
+        assert!(error.to_string().contains("gas price source"), "{error}");
         Ok(())
     }
 
