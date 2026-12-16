@@ -73,6 +73,7 @@ mod events;
 mod pipeline;
 pub mod selector;
 mod strategy;
+mod uplink;
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -463,6 +464,11 @@ struct ChannelLifecycleStrategyInner<N> {
     /// reset to zero on any tick the peer is connected, and pruned to live
     /// channels each tick so it cannot grow without bound.
     disconnect_streak: Arc<DashMap<Address, usize>>,
+    /// Notices an outage of this node's own uplink, after which quality- and
+    /// connectivity-based closes are held for
+    /// [`RestartGuardConfig::startup_close_grace_period`]. Sampled between ticks as well,
+    /// because an outage shorter than a tick leaves no trace in a tick's snapshot.
+    uplink_watch: Arc<Mutex<uplink::UplinkWatch>>,
 }
 
 impl<N> ChannelLifecycleStrategyInner<N> {

@@ -864,6 +864,11 @@ pub struct RestartGuardConfig {
     /// Channels to *connected* peers are shielded from closure for this long
     /// after startup, giving their quality data time to accumulate.
     /// Should exceed network bootstrap time + first heartbeat round.
+    ///
+    /// The same window applies after this node was cut off from most of its
+    /// peers at once (an outage of its own uplink): the probes it lost meanwhile
+    /// read as dead peers for minutes, so until the window has passed only
+    /// balance-drained and outside-allowlist channels close.
     /// Default: 5 min.
     #[serde(with = "humantime_serde")]
     #[default(Duration::from_secs(5 * 60))]

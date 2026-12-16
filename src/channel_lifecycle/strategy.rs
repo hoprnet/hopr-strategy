@@ -121,6 +121,7 @@ impl ChannelLifecycleStrategy {
             )),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            uplink_watch: Arc::default(),
         }))
     }
 }
@@ -208,13 +209,17 @@ where
 
         let tick_stream = futures_time::stream::interval(effective_interval.into()).map(|_| LoopEvent::Tick);
 
-        let mut driver = futures_concurrency::stream::Merge::merge((tick_stream, event_stream));
+        let sample_stream = futures_time::stream::interval(super::uplink::UPLINK_SAMPLE_INTERVAL.into())
+            .map(|_| LoopEvent::UplinkSample);
+
+        let mut driver = futures_concurrency::stream::Merge::merge((tick_stream, event_stream, sample_stream));
 
         while let Some(evt) = driver.next().await {
             match evt {
                 LoopEvent::Tick => {
                     self.run_pipeline().await;
                 }
+                LoopEvent::UplinkSample => self.sample_uplink(),
                 LoopEvent::Chain(e) => {
                     let is_own_outgoing = match &*e {
                         ChainEvent::ChannelBalanceDecreased(ch, _)
@@ -267,5 +272,6 @@ where
 
 enum LoopEvent {
     Tick,
+    UplinkSample,
     Chain(Box<ChainEvent>),
 }

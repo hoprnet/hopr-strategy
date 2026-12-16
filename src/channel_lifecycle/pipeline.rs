@@ -770,6 +770,22 @@ where
     // Pipeline
     // ─────────────────────────────────────────────────────────────────────
 
+    /// Feeds the connected-peer count to the uplink watch.
+    ///
+    /// Called between ticks and at the start of each one, so an outage is also seen
+    /// when a tick spends the sampling interval waiting for the chain.
+    pub(super) fn sample_uplink(&self) {
+        let connected = self.node.network_view().connected_peers().len();
+        if self.uplink_watch.lock().note(connected, std::time::Instant::now()) {
+            info!(
+                connected,
+                hold = ?self.cfg.restart.startup_close_grace_period,
+                "channel-lifecycle: this node lost most of its peers at once; holding quality- and \
+                 connectivity-based closes"
+            );
+        }
+    }
+
     /// `tick` is a fresh, monotonically increasing number per call — every `debug!`/
     /// `warn!` this tick's pipeline emits inherits it as a span field, so log lines from
     /// concurrent or closely spaced ticks (e.g. a tick-interval fire racing an
@@ -780,6 +796,7 @@ where
         fields(tick = self.tick_counter.fetch_add(1, Ordering::Relaxed))
     )]
     pub(super) async fn run_pipeline(&self) {
+        self.sample_uplink();
         if let Err(e) = self.pipeline_inner().await {
             warn!(%e, "channel-lifecycle: pipeline error");
         }
@@ -1383,6 +1400,38 @@ where
                 .map(|ch| *ch.get_id())
                 .collect();
 
+            // After an outage of this node's own uplink, neither the quality scores
+            // nor the connectivity snapshot are evidence about a peer: the probes
+            // were lost locally and the peers are still being re-dialled. As after a
+            // restart, the graph has to catch up first, so for the same
+            // `startup_close_grace_period` only an on-chain fact, a drained balance,
+            // retires a channel. The disconnect streaks above keep counting, so a
+            // peer that is still away when the hold ends is retired on that tick.
+            let hold = self.cfg.restart.startup_close_grace_period;
+            // Sampled again: the connectivity read above may be later than the
+            // sample this tick started with.
+            self.sample_uplink();
+            let own_outage = self.uplink_watch.lock().cut_off_within(hold, std::time::Instant::now());
+            let (closes_ranked, connectivity_closes) = if own_outage {
+                let judged = closes_ranked.iter().chain(&disconnected).collect::<HashSet<_>>().len();
+                let drained: Vec<ChannelId> = closes_ranked
+                    .into_iter()
+                    .filter(|id| {
+                        channel_by_id
+                            .get(id)
+                            .is_some_and(|ch| ch.balance <= self.cfg.closure.close_when_drained_below)
+                    })
+                    .collect();
+                debug!(
+                    held = judged.saturating_sub(drained.len()),
+                    ?hold,
+                    "channel-lifecycle: closes held: this node was cut off from most of its peers"
+                );
+                (drained, HashSet::new())
+            } else {
+                (closes_ranked, disconnected.clone())
+            };
+
             // Retired by the operator, so neither the population floor nor the
             // startup shielding keeps them; only the in-flight ceiling paces them.
             for ch in open_channels
@@ -1408,7 +1457,7 @@ where
             }
 
             let ranked: HashSet<ChannelId> = closes_ranked.iter().copied().collect();
-            let candidates = closes_ranked.iter().chain(disconnected.difference(&ranked));
+            let candidates = closes_ranked.iter().chain(connectivity_closes.difference(&ranked));
 
             // The selector already capped its ranked list at its own per-tick
             // budget; appending connectivity-triggered closes must not push the
@@ -3365,6 +3414,7 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                uplink_watch: Arc::default(),
             }
         }
 
@@ -3491,6 +3541,7 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                uplink_watch: Arc::default(),
             };
             old.close_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
             old.finalize_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
@@ -3517,6 +3568,7 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            uplink_watch: Arc::default(),
         };
 
         assert!(fresh.close_in_flight.is_empty());
@@ -3900,6 +3952,193 @@ mod tests {
         Ok(())
     }
 
+    /// Runs one tick over open channels to ALICE and CHRIS, both disconnected and due to
+    /// close on that tick, on a node that has just lost all of the `peers_before` peers it
+    /// had. Returns how many closes the tick dispatched.
+    async fn closes_after_losing_all_peers(
+        peers_before: usize,
+        alice_balance: u32,
+        hold: Duration,
+    ) -> anyhow::Result<usize> {
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(alice_balance)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let c2 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([c1, c2])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = hold;
+        cfg.closure.close_after_disconnected_ticks = 1;
+        cfg.closure.close_max_concurrent = 2;
+
+        // Empty network view: no peer is connected, as during an outage of the uplink.
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            crate::testing::TestNetworkView::new(),
+        ));
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+        // Long enough at `peers_before` for the watch to take it as normal.
+        for _ in 0..100 {
+            inner.uplink_watch.lock().note(peers_before, std::time::Instant::now());
+        }
+
+        inner.run_pipeline().await;
+
+        Ok(inner.close_in_flight.held_count())
+    }
+
+    /// A node that lost its 100 peers at once cannot judge any of them: the channels to
+    /// its two disconnected peers stay open, where the same tick closes both on a node
+    /// that never had more peers than those two.
+    #[tokio::test]
+    async fn closes_are_held_after_this_node_lost_most_of_its_peers() -> anyhow::Result<()> {
+        let hold = ChannelLifecycleConfig::default().restart.startup_close_grace_period;
+        assert_eq!(
+            closes_after_losing_all_peers(2, 5, hold).await?,
+            2,
+            "too few peers to tell an outage"
+        );
+        assert_eq!(
+            closes_after_losing_all_peers(100, 5, hold).await?,
+            0,
+            "an own outage holds both closes"
+        );
+        Ok(())
+    }
+
+    /// A zero `startup_close_grace_period` switches the hold off, as it does the restart guard.
+    #[tokio::test]
+    async fn closes_are_not_held_when_the_hold_is_disabled() -> anyhow::Result<()> {
+        assert_eq!(closes_after_losing_all_peers(100, 5, Duration::ZERO).await?, 2);
+        Ok(())
+    }
+
+    /// A drained balance is an on-chain fact, not a judgement of the peer, so its close
+    /// goes out during the hold; the other channel stays open.
+    #[tokio::test]
+    async fn a_drained_channel_is_closed_during_the_hold() -> anyhow::Result<()> {
+        let hold = ChannelLifecycleConfig::default().restart.startup_close_grace_period;
+        assert_eq!(closes_after_losing_all_peers(100, 0, hold).await?, 1);
+        Ok(())
+    }
+
+    /// Runs the strategy loop over two ticks, one second apart, on a node with 100 connected
+    /// peers and open channels to ALICE and CHRIS, who are never connected and so are due
+    /// to close from the second tick on. With `outage_between_ticks`, all 100 peers are gone for
+    /// a few sampling intervals between the two ticks and back before the second. Returns
+    /// how many of the two channels the second tick started to close.
+    async fn closes_on_the_second_tick(outage_between_ticks: bool) -> anyhow::Result<usize> {
+        use crate::strategy::Strategy as _;
+
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let c2 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([c1, c2])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.closure.close_after_disconnected_ticks = 2;
+        cfg.closure.close_max_concurrent = 2;
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.jitter = Duration::ZERO;
+
+        let others: Vec<Address> = (100..200u8).map(|i| [i; Address::SIZE].into()).collect();
+        let network = crate::testing::TestNetworkView::new();
+        others.iter().for_each(|peer| network.connect(peer));
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network.clone(),
+        ));
+        let mut inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+        let started = std::time::Instant::now();
+        let strategy = tokio::spawn(async move { inner.run().await });
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if outage_between_ticks {
+            others.iter().for_each(|peer| network.disconnect(peer));
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        others.iter().for_each(|peer| network.connect(peer));
+
+        tokio::time::sleep(Duration::from_millis(1700).saturating_sub(started.elapsed())).await;
+        strategy.abort();
+
+        // A close holds its slot only until its transaction confirms, so count the
+        // channels that have entered their notice period instead.
+        let mut closing = 0;
+        for destination in [&*ALICE, &*CHRIS] {
+            let channel = connector.channel_by_parties(&BOB, destination)?;
+            if channel.is_some_and(|channel| matches!(channel.status, ChannelStatus::PendingToClose(_))) {
+                closing += 1;
+            }
+        }
+        Ok(closing)
+    }
+
+    /// An outage that begins and ends between two ticks leaves no trace in either tick's
+    /// snapshot. The samples the run loop takes in between are what hold the closes.
+    #[tokio::test]
+    async fn an_outage_between_two_ticks_holds_the_closes_of_the_next_tick() -> anyhow::Result<()> {
+        assert!(
+            closes_on_the_second_tick(false).await? > 0,
+            "without an outage the second tick starts closing"
+        );
+        assert_eq!(
+            closes_on_the_second_tick(true).await?,
+            0,
+            "an outage seen only between ticks holds every close"
+        );
+        Ok(())
+    }
+
     /// Runs one tick over open channels to ALICE, CHRIS and DAVE, every peer connected, an
     /// allowlist of ALICE only, and a population floor above the channel count. Returns
     /// whether a close, then whether a top-up, is in flight for each channel, in that order.
@@ -4057,6 +4296,7 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            uplink_watch: Arc::default(),
         }
     }
 
