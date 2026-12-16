@@ -469,6 +469,13 @@ struct ChannelLifecycleStrategyInner<N> {
     /// reset to zero on any tick the peer is connected, and pruned to live
     /// channels each tick so it cannot grow without bound.
     disconnect_streak: Arc<DashMap<Address, usize>>,
+    /// Lets a spawned write's in-task dispatch check wake the run loop for an unscheduled tick,
+    /// so a late `Degraded` refusal reaches the published state well before `tick_interval` (which
+    /// can be minutes) would otherwise bring it there. Capacity 1 and a non-blocking send: several
+    /// refusals arriving close together collapse into a single extra tick rather than queuing one
+    /// each. `run` is the sole reader.
+    wake: tokio::sync::mpsc::Sender<()>,
+    wake_rx: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl<N> ChannelLifecycleStrategyInner<N> {

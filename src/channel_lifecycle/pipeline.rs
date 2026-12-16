@@ -460,6 +460,7 @@ where
 
         let leases = Arc::clone(leases);
         let node = self.node.clone();
+        let wake = self.wake.clone();
         let action = async move {
             // Checked again here, not only above: this task may not get its first poll until
             // well after `spawn_leased` returns (e.g. other synchronous work still running on a
@@ -468,6 +469,13 @@ where
             if !HasChainApi::status(&*node).is_ready() {
                 debug!("channel-lifecycle: chain degraded before the spawned write ran; dropping it unsent");
                 leases.release_owned(&key, holder);
+                // This refusal happens after the tick that queued it already published its
+                // state (`StatePublisher` dropped at the end of that tick's synchronous run), so
+                // it cannot reach that publish. Wakes the run loop for an unscheduled tick instead
+                // of leaving the published state stale until `tick_interval` naturally comes
+                // around again. A full capacity-1 channel means a wake is already pending; no
+                // need to queue another.
+                let _ = wake.try_send(());
                 return;
             }
             submit().await;
@@ -3422,6 +3430,7 @@ mod tests {
         use parking_lot::Mutex;
 
         fn fresh_inner(cfg: ChannelLifecycleConfig) -> ChannelLifecycleStrategyInner<()> {
+            let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
             ChannelLifecycleStrategyInner {
                 cfg,
                 node: Arc::new(()),
@@ -3439,6 +3448,8 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                wake,
+                wake_rx: Some(wake_rx),
             }
         }
 
@@ -3548,6 +3559,7 @@ mod tests {
 
         // ── Simulate old instance: accumulate in-flight state, then drop ─────
         {
+            let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
             let old = ChannelLifecycleStrategyInner {
                 cfg: ChannelLifecycleConfig::default(),
                 node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -3565,6 +3577,8 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                wake,
+                wake_rx: Some(wake_rx),
             };
             old.close_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
             old.finalize_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
@@ -3574,6 +3588,7 @@ mod tests {
         }
 
         // ── Fresh instance starts cold ────────────────────────────────────────
+        let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
         let fresh = ChannelLifecycleStrategyInner {
             cfg: ChannelLifecycleConfig::default(),
             node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -3591,6 +3606,8 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            wake,
+            wake_rx: Some(wake_rx),
         };
 
         assert!(fresh.close_in_flight.is_empty());
@@ -4500,6 +4517,7 @@ mod tests {
         selector: Arc<dyn selector::Selector>,
         node: Arc<N>,
     ) -> ChannelLifecycleStrategyInner<N> {
+        let (wake, wake_rx) = tokio::sync::mpsc::channel(1);
         ChannelLifecycleStrategyInner {
             cfg,
             node,
@@ -4517,6 +4535,8 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            wake,
+            wake_rx: Some(wake_rx),
         }
     }
 
