@@ -874,6 +874,8 @@ pub struct TicketNode<C> {
     /// Receiver, taken on the first `subscribe_to_actionable_events` call and
     /// merged into the actionable-event stream.
     injected_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<ActionableEvent>>>,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
 }
 
 impl<C> TicketNode<C> {
@@ -884,7 +886,13 @@ impl<C> TicketNode<C> {
             tickets,
             injected_tx,
             injected_rx: Mutex::new(Some(injected_rx)),
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Emits a `WinningTicket` actionable event for the first queued ticket,
@@ -900,7 +908,38 @@ impl<C> TicketNode<C> {
     }
 }
 
-impl_has_chain_api!(TicketNode, |node| &node.chain);
+impl<C> HasChainApi for TicketNode<C>
+where
+    C: HoprChainApi + ComponentStatusReporter + Clone + Send + Sync + 'static,
+{
+    type ChainApi = C;
+    type ChainError = <C as HoprChainApi>::ChainError;
+
+    fn identity(&self) -> &NodeOnchainIdentity {
+        static IDENTITY: std::sync::OnceLock<NodeOnchainIdentity> = std::sync::OnceLock::new();
+        IDENTITY.get_or_init(NodeOnchainIdentity::default)
+    }
+
+    fn chain_api(&self) -> &C {
+        &self.chain
+    }
+
+    fn status(&self) -> ComponentStatus {
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
+    }
+
+    fn wait_for_on_chain_event<F>(
+        &self,
+        _predicate: F,
+        _context: String,
+        _timeout: Duration,
+    ) -> EventWaitResult<Self::ChainError, Self::ChainError>
+    where
+        F: Fn(&ChainEvent) -> bool + Send + Sync + 'static,
+    {
+        unimplemented!("tests do not call wait_for_on_chain_event")
+    }
+}
 
 impl<C> HasTicketManagement for TicketNode<C>
 where
