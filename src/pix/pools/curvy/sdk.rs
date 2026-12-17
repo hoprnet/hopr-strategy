@@ -683,8 +683,8 @@ pub enum RsSdkCurvyAdapterError {
         out_of_funding: bool,
     },
     /// A failure with the call's deposits the journal can place: the ones already completed, and the
-    /// ones no aggregation ever carried. A reconciliation failure leaves the latter empty, because the
-    /// deposits waiting behind the earlier operation stay pending.
+    /// ones no aggregation ever carried. A failure before the chunk loop (a reconciliation, a conflicting
+    /// record) leaves the latter empty, because the deposits waiting behind the earlier operation stay pending.
     /// `error` keeps its own class: the pool's classifiers look through this wrapper.
     #[error("{error}")]
     WithProgress {
@@ -3519,28 +3519,30 @@ where
         }
     }
 
-    async fn allocate_all(
+    /// Finishes what earlier operations left behind, ahead of `allocate_all`'s chunk loop: reconciles the
+    /// journals and sorts `deposits` into the ones still to allocate and the ones an earlier run completed
+    /// (the flag), then commits the pending notes. Must be called with the chain lock held.
+    async fn settle_earlier_operations(
         &self,
         deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
-    ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
-        let _chain = self.chain.lock().await;
-        let call_ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
-        let (client, endpoints) = self.client().await?;
+    ) -> Result<
+        (
+            Vec<(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)>,
+            bool,
+            Vec<TxLedger>,
+        ),
+        RsSdkCurvyAdapterError,
+    > {
         // Reconciliation resumes an aggregation an earlier run may have broadcast, and a rebuild
-        // re-proves one it may still land. Whatever the error, it is not a pre-submission
-        // refusal, so it is tagged as such rather than read as fund-free.
-        // The batch may be a retry of a call whose first chunk landed, so what it settled is kept.
-        self.reconcile_relay_aggregation()
-            .await
-            .map_err(|error| self.with_settled_progress(tag_after_submission(error), deposits))?;
+        // re-proves one it may still land. Whatever the error here, it is not a pre-submission
+        // refusal: the caller tags it as such rather than reading it as fund-free.
+        self.reconcile_relay_aggregation().await?;
         let ambiguous = self.state.lock().ambiguous_allocation;
         if ambiguous && !self.reconcile_ambiguous_allocation().await? {
             return Err(RsSdkCurvyAdapterError::AmbiguousAllocation);
         }
-        self.reconcile_operator_aggregation()
-            .await
-            .map_err(|error| self.with_settled_progress(tag_after_submission(error), deposits))?;
-        let (deposits, completed_earlier) = {
+        self.reconcile_operator_aggregation().await?;
+        let (pending, completed_earlier) = {
             // Every journal has been reconciled above, so a prepared record none of them names
             // was never submitted: its preparation was interrupted before the attempt was
             // journalled. It is prepared again rather than blocking the allocation for good.
@@ -3584,7 +3586,22 @@ where
             }
             (pending, completed_earlier)
         };
-        let mut receipts = self.recover_pending().await?;
+        let receipts = self.recover_pending().await?;
+        Ok((pending, completed_earlier, receipts))
+    }
+
+    async fn allocate_all(
+        &self,
+        deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
+    ) -> Result<Vec<TxLedger>, RsSdkCurvyAdapterError> {
+        let _chain = self.chain.lock().await;
+        let call_ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+        let (client, endpoints) = self.client().await?;
+        // The batch may be a retry of a call whose first chunk landed, so what it settled is kept.
+        let (pending, completed_earlier, mut receipts) = self
+            .settle_earlier_operations(deposits)
+            .await
+            .map_err(|error| self.with_settled_progress(tag_after_submission(error), deposits))?;
         // Whether any aggregation has been submitted (or reconciled) ahead of the current chunk.
         // Once true, no later error proves the call moved no funds: a chunk it follows may land.
         //
@@ -3593,7 +3610,7 @@ where
         // deposits are skipped here, but the caller fans a failure out to every deposit it handed
         // in, and would refund theirs.
         let mut submitted = !receipts.is_empty() || completed_earlier;
-        for chunk in deposits.chunks(MAX_ALLOCATIONS_PER_PROOF) {
+        for chunk in pending.chunks(MAX_ALLOCATIONS_PER_PROOF) {
             let chunk_result = self.allocate_chunk(client, endpoints, chunk).await;
             // A failure here may follow an aggregation a previous chunk (or this one, before the
             // failure) already submitted, so it does not prove the call moved no funds.
@@ -3637,8 +3654,8 @@ where
         }
     }
 
-    /// Like [`Self::with_batch_progress`] for a reconciliation failure: only the settled deposits are kept, so
-    /// the ones waiting behind the earlier operation keep the error's class. A deposit is settled when its
+    /// Like [`Self::with_batch_progress`] for a failure before the chunk loop: only the settled deposits are
+    /// kept, so the ones waiting behind the earlier operation keep the error's class. A deposit is settled when its
     /// record is `Completed` with these very terms; an id reused with others is refused later. A record that
     /// cannot be read is logged and counts as not settled. With nothing settled, `error` is returned as it is.
     fn with_settled_progress(
@@ -10045,6 +10062,182 @@ mod tests {
         };
         assert_eq!(settled, &vec![landed.deposit.id]);
         assert!(unsubmitted.is_empty());
+        Ok(())
+    }
+
+    /// The exits of `allocate_all` between the client and the chunk loop that read an earlier operation's state.
+    #[derive(Clone, Copy, Debug)]
+    enum EarlyExit {
+        /// `recover_pending` fails on a pending note, the chain read answering 500.
+        PendingNotes,
+        /// An ambiguous set of an older journal whose outputs the chain does not know yet.
+        AmbiguousUnseen,
+        /// The same set, the chain read failing.
+        AmbiguousChainDown,
+        /// An id reused with other terms.
+        ReusedId,
+        /// A `Prepared` record an ambiguous set names.
+        JournalledPrepared,
+    }
+
+    impl EarlyExit {
+        const ALL: [Self; 5] = [
+            Self::PendingNotes,
+            Self::AmbiguousUnseen,
+            Self::AmbiguousChainDown,
+            Self::ReusedId,
+            Self::JournalledPrepared,
+        ];
+
+        fn reads_the_chain(self) -> bool {
+            matches!(
+                self,
+                Self::PendingNotes | Self::AmbiguousUnseen | Self::AmbiguousChainDown
+            )
+        }
+
+        fn is_the_failure(self, error: &RsSdkCurvyAdapterError) -> bool {
+            match self {
+                Self::PendingNotes | Self::AmbiguousChainDown => !matches!(
+                    error,
+                    RsSdkCurvyAdapterError::AmbiguousAllocation
+                        | RsSdkCurvyAdapterError::ConflictingAllocation
+                        | RsSdkCurvyAdapterError::WithProgress { .. }
+                ),
+                Self::AmbiguousUnseen | Self::JournalledPrepared => {
+                    matches!(error, RsSdkCurvyAdapterError::AmbiguousAllocation)
+                }
+                Self::ReusedId => matches!(error, RsSdkCurvyAdapterError::ConflictingAllocation),
+            }
+        }
+    }
+
+    /// Runs `allocate_all` into `exit` over `[landed?, rest]`, `landed` being a `Completed` deposit when `settle`
+    /// is set. Returns the error and the chain queries the server saw.
+    async fn allocate_into_exit(
+        exit: EarlyExit,
+        settle: bool,
+    ) -> anyhow::Result<(
+        RsSdkCurvyAdapterError,
+        CommittedCurvyNote,
+        CommittedCurvyNote,
+        Vec<String>,
+    )> {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let down = matches!(exit, EarlyExit::PendingNotes | EarlyExit::AmbiguousChainDown);
+        let server = relayer::http_tests::Server::new({
+            let seen = seen.clone();
+            move |_, body| {
+                seen.lock().push(body["query"].as_str().unwrap_or_default().to_owned());
+                Some(if down {
+                    (500, serde_json::json!({"error":"chain read is down"}))
+                } else {
+                    note_status_response(false)
+                })
+            }
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let (landed, rest) = (fixture(7), fixture(8));
+        let note = StoredNote::from(&Adapter::owned_note(&fixture(5))?);
+        let mut records = Vec::new();
+        if settle {
+            let mut record =
+                StoredAllocation::new(landed.deposit.id, &landed.deposit.address, key, landed.deposit.amount)?;
+            record.stage = StoredAllocationStage::Completed;
+            records.push(record);
+        }
+        {
+            let mut current = adapter.state.lock();
+            match exit {
+                EarlyExit::PendingNotes => current.pending = vec![note],
+                EarlyExit::AmbiguousUnseen | EarlyExit::AmbiguousChainDown => {
+                    current.ambiguous_allocation = true;
+                    current.ambiguous_inputs = vec![note.clone()];
+                    current.ambiguous_change = Some(note.clone());
+                    current.ambiguous_emitted = vec![note];
+                }
+                EarlyExit::ReusedId => records.push(StoredAllocation::new(
+                    rest.deposit.id,
+                    &rest.deposit.address,
+                    key,
+                    HoprBalance::from(U256::from(9)),
+                )?),
+                EarlyExit::JournalledPrepared => {
+                    current.ambiguous_allocation_ids = vec![id_bytes(&rest.deposit.id)];
+                    records.push(StoredAllocation::new(
+                        rest.deposit.id,
+                        &rest.deposit.address,
+                        key,
+                        rest.deposit.amount,
+                    )?);
+                }
+            }
+            adapter.store.save_update(&current, &records, &[])?;
+        }
+        let deposit = |note: &CommittedCurvyNote| (note.deposit.id, note.deposit.address, key, note.deposit.amount);
+        let batch = if settle {
+            vec![deposit(&landed), deposit(&rest)]
+        } else {
+            vec![deposit(&rest)]
+        };
+        let error = adapter.allocate_all(&batch).await.unwrap_err();
+        let seen = seen.lock().clone();
+        Ok((error, landed, rest, seen))
+    }
+
+    /// `allocate` runs the batch again after a retryable error. When that run fails before its chunk loop, the
+    /// deposits the first run settled stay settled and the rest keep the failure's class.
+    #[tokio::test]
+    async fn an_early_failure_keeps_the_settled_items() -> anyhow::Result<()> {
+        for exit in EarlyExit::ALL {
+            let (error, landed, rest, seen) = allocate_into_exit(exit, true).await?;
+            let RsSdkCurvyAdapterError::WithProgress {
+                error: failure,
+                settled,
+                unsubmitted,
+            } = &error
+            else {
+                panic!("{exit:?}: expected WithProgress, got {error:?}");
+            };
+            assert!(exit.is_the_failure(failure), "{exit:?}: {failure:?}");
+            assert_eq!(settled, &vec![landed.deposit.id], "{exit:?}");
+            assert!(
+                unsubmitted.is_empty(),
+                "{exit:?}: the waiting deposit must not turn fund-free"
+            );
+            // The chain was read for the exits that need it, and by nothing but the note status.
+            assert_eq!(!seen.is_empty(), exit.reads_the_chain(), "{exit:?}: {seen:?}");
+            assert!(
+                seen.iter().all(|query| query.contains("curvyNoteStatus")),
+                "{exit:?}: {seen:?}"
+            );
+
+            let error: crate::errors::StrategyError =
+                crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+            assert!(
+                matches!(
+                    crate::pix::pools::curvy::batch_item_outcome(&error, landed.deposit.id),
+                    Ok((id, ())) if id == landed.deposit.id
+                ),
+                "{exit:?}"
+            );
+            let waiting = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
+            let pending = matches!(exit, EarlyExit::AmbiguousUnseen | EarlyExit::JournalledPrepared);
+            assert_eq!(waiting.is_reconciliation_pending(), pending, "{exit:?}: {waiting}");
+        }
+        Ok(())
+    }
+
+    /// With nothing settled, an early failure is returned as it is.
+    #[tokio::test]
+    async fn an_early_failure_with_nothing_settled_stays_bare() -> anyhow::Result<()> {
+        for exit in EarlyExit::ALL {
+            let (error, ..) = allocate_into_exit(exit, false).await?;
+            assert!(exit.is_the_failure(&error), "{exit:?}: {error:?}");
+        }
         Ok(())
     }
 
