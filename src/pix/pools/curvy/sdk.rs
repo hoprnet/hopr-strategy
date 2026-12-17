@@ -684,7 +684,8 @@ pub enum RsSdkCurvyAdapterError {
     },
     /// A failure with the call's deposits the journal can place: the ones already completed, and the
     /// ones no aggregation ever carried. A failure before the chunk loop (a reconciliation, a conflicting
-    /// record) leaves the latter empty, because the deposits waiting behind the earlier operation stay pending.
+    /// record, a failed note commit) leaves the latter empty: the deposits waiting behind it keep `error`'s
+    /// own class, pending for the pending classes.
     /// `error` keeps its own class: the pool's classifiers look through this wrapper.
     #[error("{error}")]
     WithProgress {
@@ -3521,7 +3522,8 @@ where
 
     /// Finishes what earlier operations left behind, ahead of `allocate_all`'s chunk loop: reconciles the
     /// journals and sorts `deposits` into the ones still to allocate and the ones an earlier run completed
-    /// (the flag), then commits the pending notes. Must be called with the chain lock held.
+    /// (the flag), then commits the pending notes in operator mode; a relayer deployment leaves them to its
+    /// batch-prover. Must be called with the chain lock held.
     async fn settle_earlier_operations(
         &self,
         deposits: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
@@ -3614,22 +3616,45 @@ where
             let chunk_result = self.allocate_chunk(client, endpoints, chunk).await;
             // A failure here may follow an aggregation a previous chunk (or this one, before the
             // failure) already submitted, so it does not prove the call moved no funds.
-            let chunk_result = chunk_result.map_err(|error| {
-                if submitted {
-                    self.with_batch_progress(tag_after_submission(error), &call_ids)
-                } else {
-                    error
-                }
-            });
+            let chunk_result =
+                chunk_result.map_err(|error| self.after_chunk_failure(error, submitted, chunk, &call_ids));
             submitted = true;
             receipts.extend(chunk_result?);
         }
         Ok(receipts)
     }
 
+    /// What a failed chunk's `error` becomes. Past an earlier submission, or when the chunk's own aggregation
+    /// settled some of its deposits before the failure (a note commit after the submission), it carries the
+    /// progress of `call_ids`. Otherwise nothing of the call is known to have settled, and it keeps its own
+    /// class: a refusal before the submission stays fund-free, an unknown outcome stays ambiguous.
+    /// A record that cannot be read does not count as settled.
+    fn after_chunk_failure(
+        &self,
+        error: RsSdkCurvyAdapterError,
+        submitted: bool,
+        chunk: &[(PixAddressId, BjjPublicKey, CurvyScanPublicKey, HoprBalance)],
+        call_ids: &[PixAddressId],
+    ) -> RsSdkCurvyAdapterError {
+        let settled_here = || {
+            chunk.iter().any(|(id, ..)| {
+                matches!(
+                    self.store.allocation(&id_bytes(id)),
+                    Ok(Some(record)) if record.stage == StoredAllocationStage::Completed
+                )
+            })
+        };
+        if submitted || settled_here() {
+            self.with_batch_progress(tag_after_submission(error), call_ids)
+        } else {
+            error
+        }
+    }
+
     /// Wraps `error` with which of `ids` an earlier chunk settled and which no aggregation carried.
-    /// Every allocation record is saved before its aggregation is submitted, so an id with no record
-    /// moved nothing. A store that cannot be read leaves `error` as it is: ambiguous.
+    /// Every allocation record is saved before its aggregation is submitted, and removed only when no attempt
+    /// can land any more, so an id with no record moved nothing. A store that cannot be read leaves `error` as
+    /// it is: ambiguous.
     fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
         let progress = ids
             .iter()
@@ -3655,9 +3680,9 @@ where
     }
 
     /// Like [`Self::with_batch_progress`] for a failure before the chunk loop: only the settled deposits are
-    /// kept, so the ones waiting behind the earlier operation keep the error's class. A deposit is settled when its
-    /// record is `Completed` with these very terms; an id reused with others is refused later. A record that
-    /// cannot be read is logged and counts as not settled. With nothing settled, `error` is returned as it is.
+    /// kept, so the ones waiting behind the earlier operation keep the error's class. A deposit is settled when
+    /// its record is `Completed` with these very terms, so an id reused with others is not. A record that cannot
+    /// be read is logged and counts as not settled. With nothing settled, `error` is returned as it is.
     fn with_settled_progress(
         &self,
         error: RsSdkCurvyAdapterError,
@@ -10188,6 +10213,51 @@ mod tests {
         Ok((error, landed, rest, seen))
     }
 
+    /// The first chunk settles in operator mode and its note commit fails: the chunk's deposits are settled, the
+    /// chunks never sent are unsubmitted, and the failure no longer proves the call moved no funds. A refusal
+    /// before anything settled stays fund-free.
+    #[tokio::test]
+    async fn a_chunk_that_settled_before_its_failure_reports_its_progress() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|_, _| None).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let deposits = (1..=8)
+            .map(|amount| {
+                let note = fixture(amount);
+                (note.deposit.id, note.deposit.address, key, note.deposit.amount)
+            })
+            .collect::<Vec<_>>();
+        let ids = deposits.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+        let chunk = &deposits[..MAX_ALLOCATIONS_PER_PROOF];
+
+        let error = adapter.after_chunk_failure(RsSdkCurvyAdapterError::NoFunding { required: 10 }, false, chunk, &ids);
+        assert!(matches!(error, RsSdkCurvyAdapterError::NoFunding { .. }), "{error:?}");
+
+        let records = chunk
+            .iter()
+            .map(|(id, address, key, amount)| {
+                let mut record = StoredAllocation::new(*id, address, *key, *amount)?;
+                record.stage = StoredAllocationStage::Completed;
+                Ok(record)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        adapter.store.save_update(&adapter.state.lock(), &records, &[])?;
+        let error = adapter.after_chunk_failure(RsSdkCurvyAdapterError::NoFunding { required: 10 }, false, chunk, &ids);
+        let RsSdkCurvyAdapterError::WithProgress {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error:?}");
+        };
+        assert_eq!(settled, &ids[..MAX_ALLOCATIONS_PER_PROOF]);
+        assert_eq!(unsubmitted, &ids[MAX_ALLOCATIONS_PER_PROOF..]);
+        let error: crate::errors::StrategyError =
+            crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
+        assert!(!error.moved_no_funds(), "{error}");
+        Ok(())
+    }
+
     /// `allocate` runs the batch again after a retryable error. When that run fails before its chunk loop, the
     /// deposits the first run settled stay settled and the rest keep the failure's class.
     #[tokio::test]
@@ -10227,6 +10297,7 @@ mod tests {
             let waiting = crate::pix::pools::curvy::batch_item_outcome(&error, rest.deposit.id).unwrap_err();
             let pending = matches!(exit, EarlyExit::AmbiguousUnseen | EarlyExit::JournalledPrepared);
             assert_eq!(waiting.is_reconciliation_pending(), pending, "{exit:?}: {waiting}");
+            assert!(!waiting.moved_no_funds(), "{exit:?}: {waiting}");
         }
         Ok(())
     }
