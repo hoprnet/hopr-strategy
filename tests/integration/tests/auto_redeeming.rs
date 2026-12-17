@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use hopr_api::{
     chain::ChainValues,
+    node::ComponentStatus,
     types::{
         crypto::prelude::{ChainKeypair, HalfKey, Hash, Keypair, Response},
         internal::prelude::{RedeemableTicket, TicketBuilder, WinningProbability},
@@ -165,6 +166,59 @@ async fn redeems_all_tickets_on_channel_closure(fixture: IntegrationFixture) -> 
         scenario.destination_addr,
         timeouts.action,
         "ticket redeemed on channel closure",
+        move |channel| channel.ticket_index > initial_index,
+    )
+    .await?;
+    assert_eq!(redeemed.balance, initial_balance - ticket_amount);
+    assert!(!handle.is_finished(), "auto-redeeming strategy exited unexpectedly");
+    handle.stop().await;
+    Ok(())
+}
+
+/// Regression (review, @NumberFour8): `redeems_all_tickets_on_channel_closure` above isolates
+/// the on-close path by setting `redeem_on_winning = true`, which disables the periodic scan
+/// entirely. That leaves the more realistic combination — scan enabled
+/// (`redeem_on_winning = false`), chain reporting degraded — uncovered: the scan's own
+/// redeemable-channel window only picks up a `PendingToClose` channel while its deadline is
+/// still far enough away, so it cannot be trusted to paper over a closure notice the strategy
+/// failed to act on directly. The tick interval here is set far in the future so the scan cannot
+/// plausibly fire during the wait below, isolating the notice as the only possible trigger.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn redeems_ticket_on_channel_closure_while_chain_degraded(fixture: IntegrationFixture) -> Result<()> {
+    let timeouts = fixture.timeouts();
+    let [issuer, redeemer] = fixture.claim_accounts::<2>();
+    let (scenario, node, ticket_amount) = ticket_scenario(&fixture, &issuer, &redeemer).await?;
+    let initial_index = scenario.initial.ticket_index;
+    let initial_balance = scenario.initial.balance;
+
+    node.chain_status()
+        .set(ComponentStatus::Degraded("simulated chain trouble".into()));
+
+    let mut strategy = AutoRedeemingStrategy::new(
+        AutoRedeemingStrategyConfig {
+            minimum_redeem_ticket_value: HoprBalance::zero(),
+            redeem_on_winning: false,
+            redeem_all_on_close: true,
+        },
+        Duration::from_secs(3600),
+    )
+    .build(node)?;
+    let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
+
+    // Trigger the incoming-channel closure while the chain reports degraded; the public
+    // builder's `reporting_only()` wrapping must keep reading events regardless.
+    scenario
+        .initiate_closure()
+        .await
+        .context("failed to initiate channel closure")?;
+
+    let redeemed = await_channel_where(
+        &scenario.connector,
+        scenario.source_addr,
+        scenario.destination_addr,
+        timeouts.action,
+        "ticket redeemed on channel closure while chain degraded",
         move |channel| channel.ticket_index > initial_index,
     )
     .await?;

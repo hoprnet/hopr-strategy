@@ -102,6 +102,7 @@ impl ChannelLifecycleStrategy {
             None => Arc::new(DefaultSelector),
         };
 
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         Ok(Box::new(ChannelLifecycleStrategyInner {
             cfg: self.cfg,
             node,
@@ -121,6 +122,8 @@ impl ChannelLifecycleStrategy {
             )),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            wake,
+            wake_rx: Some(wake_rx),
         }))
     }
 }
@@ -208,11 +211,19 @@ where
 
         let tick_stream = futures_time::stream::interval(effective_interval.into()).map(|_| LoopEvent::Tick);
 
-        let mut driver = futures_concurrency::stream::Merge::merge((tick_stream, event_stream));
+        // Lets a spawned write's in-task dispatch refusal (see `spawn_leased`) bring forward an
+        // unscheduled tick instead of leaving the published state stale until `tick_interval`.
+        let wake_stream = self
+            .wake_rx
+            .take()
+            .expect("run is only ever called once")
+            .map(|()| LoopEvent::Wake);
+
+        let mut driver = futures_concurrency::stream::Merge::merge((tick_stream, event_stream, wake_stream));
 
         while let Some(evt) = driver.next().await {
             match evt {
-                LoopEvent::Tick => {
+                LoopEvent::Tick | LoopEvent::Wake => {
                     self.run_pipeline().await;
                 }
                 LoopEvent::Chain(e) => {
@@ -268,4 +279,7 @@ where
 enum LoopEvent {
     Tick,
     Chain(Box<ChainEvent>),
+    /// A spawned write's in-task dispatch check refused after its tick already published —
+    /// brings the next tick forward instead of waiting for the next scheduled one.
+    Wake,
 }

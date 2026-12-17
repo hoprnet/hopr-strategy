@@ -47,6 +47,22 @@ use crate::strategy::StrategyState;
 /// stream on every tick.
 const PEER_ADDR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// Outcome of one call to [`ChannelLifecycleStrategyInner::spawn_leased`], and so of
+/// `try_fund_channel`/`try_close_channel`/`try_finalize_channel`, which only forward it. Kept
+/// distinct from a plain `bool` so a caller can tell a chain-health refusal — which must be
+/// folded into the tick's `state` — from ordinary backpressure, which must not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DispatchOutcome {
+    /// The write was submitted.
+    Dispatched,
+    /// Not submitted: the lease was already held, or the action budget was exhausted —
+    /// ordinary backpressure, not a reason to report anything more severe than `Running`.
+    Throttled,
+    /// Not submitted: the chain reported not-`Ready` at dispatch time, after this tick's own
+    /// start-of-tick check (or the caller's own pre-check) passed.
+    ChainDegraded,
+}
+
 /// Outcome of one call to [`ChannelLifecycleStrategyInner::try_open_channel`]. Kept
 /// distinct from a plain `Option<HoprBalance>` so the redirect-to-fund path can report
 /// "wanted to spend, but the safe can't afford it" back to the caller as data, instead
@@ -62,6 +78,9 @@ enum OpenAttempt {
     /// The on-chain re-read found the channel needs a top-up, redirecting from a plain
     /// open — but the safe cannot afford that top-up.
     Underfunded,
+    /// The chain reported not-`Ready` at dispatch time: same as `Underfunded` for the tick's
+    /// `state`, kept as its own variant because the reason is different.
+    Degraded,
 }
 
 /// Result of [`ChannelLifecycleStrategyInner::safe_balance_budget`]: the safe's two
@@ -402,8 +421,7 @@ where
     // ─────────────────────────────────────────────────────────────────────
 
     /// Takes `key`'s slot, charges it against the action budget, and runs
-    /// `submit` under it.  Returns `false` if the slot was held or the budget
-    /// spent.
+    /// `submit` under it. See [`DispatchOutcome`] for what a non-dispatch means.
     ///
     /// Every chain write goes through here so that taking the slot, honouring
     /// [`ConcurrencyConfig::max_concurrent_actions`] and releasing on *either*
@@ -414,14 +432,14 @@ where
         leases: &Arc<ActionLeases<K>>,
         key: K,
         submit: impl FnOnce() -> Fut + Send + 'static,
-    ) -> bool
+    ) -> DispatchOutcome
     where
         K: Eq + std::hash::Hash + Clone + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let Some(holder) = leases.acquire(key.clone(), self.cfg.concurrency.action_lease_timeout) else {
             debug!("channel-lifecycle: action lease already held, skipping dispatch");
-            return false;
+            return DispatchOutcome::Throttled;
         };
         let in_flight = self.total_in_flight();
         if in_flight > self.cfg.concurrency.max_concurrent_actions {
@@ -431,11 +449,35 @@ where
                 "channel-lifecycle: action budget exhausted, skipping dispatch"
             );
             leases.release_owned(&key, holder);
-            return false;
+            return DispatchOutcome::Throttled;
+        }
+        // Read again here, where every write passes: a tick that began on a ready chain can reach its
+        // dispatches after the chain has degraded.
+        if !self.chain_is_ready() {
+            leases.release_owned(&key, holder);
+            return DispatchOutcome::ChainDegraded;
         }
 
         let leases = Arc::clone(leases);
+        let node = self.node.clone();
+        let mut wake = self.wake.clone();
         let action = async move {
+            // Checked again here, not only above: this task may not get its first poll until
+            // well after `spawn_leased` returns (e.g. other synchronous work still running on a
+            // current-thread runtime), and the chain can degrade in that window. The check above
+            // only proves the chain was ready at the moment the slot was taken.
+            if !HasChainApi::status(&*node).is_ready() {
+                debug!("channel-lifecycle: chain degraded before the spawned write ran; dropping it unsent");
+                leases.release_owned(&key, holder);
+                // This refusal happens after the tick that queued it already published its
+                // state (`StatePublisher` dropped at the end of that tick's synchronous run), so
+                // it cannot reach that publish. Wakes the run loop for an unscheduled tick instead
+                // of leaving the published state stale until `tick_interval` naturally comes
+                // around again. A full capacity-1 channel means a wake is already pending; no
+                // need to queue another.
+                let _ = wake.try_send(());
+                return;
+            }
             submit().await;
             // Released however it went.  A confirmation resolves only once the
             // state it wrote is readable, so the next pass sees that state
@@ -445,13 +487,11 @@ where
         // The transaction outlives the tick, but its lines keep the `tick` of the pass that started it.
         hopr_utils::runtime::prelude::spawn(action.instrument(tracing::Span::current()));
 
-        true
+        DispatchOutcome::Dispatched
     }
 
-    /// Spawn a funding transaction for `channel`.  Returns `true` if the task
-    /// was submitted; `false` if it was already in-flight or the concurrency
-    /// cap was reached.
-    pub(super) fn try_fund_channel(&self, channel: &ChannelEntry, topup: HoprBalance) -> bool {
+    /// Spawn a funding transaction for `channel`. See [`DispatchOutcome`].
+    pub(super) fn try_fund_channel(&self, channel: &ChannelEntry, topup: HoprBalance) -> DispatchOutcome {
         let channel_id = *channel.get_id();
         let channel = *channel;
         let chain = self.node.chain_api().clone();
@@ -480,11 +520,11 @@ where
         })
     }
 
-    /// Spawn a closure transaction for `channel`.  Returns `true` if submitted.
+    /// Spawn a closure transaction for `channel`. See [`DispatchOutcome`].
     ///
     /// This is the first of the two steps that retire a channel: it moves an
     /// `Open` channel to `PendingToClose` and starts its notice period.
-    fn try_close_channel(&self, channel: &ChannelEntry) -> bool {
+    fn try_close_channel(&self, channel: &ChannelEntry) -> DispatchOutcome {
         let channel_id = *channel.get_id();
         let channel = *channel;
         let chain = self.node.chain_api().clone();
@@ -513,12 +553,11 @@ where
         })
     }
 
-    /// Spawn a finalization transaction for a `PendingToClose` channel.
-    /// Returns `true` if submitted.
+    /// Spawn a finalization transaction for a `PendingToClose` channel. See [`DispatchOutcome`].
     ///
     /// The second closure step: once the notice period has elapsed, this moves
     /// the channel to `Closed` and releases its stake.
-    fn try_finalize_channel(&self, channel: &ChannelEntry) -> bool {
+    fn try_finalize_channel(&self, channel: &ChannelEntry) -> DispatchOutcome {
         let channel_id = *channel.get_id();
         let channel = *channel;
         let chain = self.node.chain_api().clone();
@@ -589,10 +628,10 @@ where
                         return OpenAttempt::Underfunded;
                     }
                     debug!(%dest, balance = %existing.balance, "channel-lifecycle: already open below threshold, funding immediately");
-                    return if self.try_fund_channel(&existing, topup) {
-                        OpenAttempt::Spent(topup)
-                    } else {
-                        OpenAttempt::Skipped
+                    return match self.try_fund_channel(&existing, topup) {
+                        DispatchOutcome::Dispatched => OpenAttempt::Spent(topup),
+                        DispatchOutcome::Throttled => OpenAttempt::Skipped,
+                        DispatchOutcome::ChainDegraded => OpenAttempt::Degraded,
                     };
                 }
                 ChannelStatus::PendingToClose(_) => {
@@ -623,10 +662,10 @@ where
                 Err(e) => warn!(%dest, %e, "channel-lifecycle: failed to submit open tx"),
             }
         });
-        if dispatched {
-            OpenAttempt::Spent(amount)
-        } else {
-            OpenAttempt::Skipped
+        match dispatched {
+            DispatchOutcome::Dispatched => OpenAttempt::Spent(amount),
+            DispatchOutcome::Throttled => OpenAttempt::Skipped,
+            DispatchOutcome::ChainDegraded => OpenAttempt::Degraded,
         }
     }
 
@@ -726,12 +765,16 @@ where
             if close_count >= self.cfg.closure.close_max_concurrent {
                 break;
             }
-            if let Some(c) = by_id.get(id)
-                && self.try_close_channel(&c.channel)
-            {
-                close_count += 1;
-                state.set(StrategyState::Degraded);
-                debug!(channel = %c.channel, "channel-lifecycle: consolidation close");
+            if let Some(c) = by_id.get(id) {
+                match self.try_close_channel(&c.channel) {
+                    DispatchOutcome::Dispatched => {
+                        close_count += 1;
+                        state.set(StrategyState::Degraded);
+                        debug!(channel = %c.channel, "channel-lifecycle: consolidation close");
+                    }
+                    DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                    DispatchOutcome::Throttled => {}
+                }
             }
         }
 
@@ -759,9 +802,13 @@ where
                 state.set(StrategyState::Degraded);
                 break;
             }
-            if self.try_fund_channel(&c.channel, topup) {
-                *safe_remaining -= topup;
-                debug!(channel = %c.channel, %topup, "channel-lifecycle: consolidation top-up to face value");
+            match self.try_fund_channel(&c.channel, topup) {
+                DispatchOutcome::Dispatched => {
+                    *safe_remaining -= topup;
+                    debug!(channel = %c.channel, %topup, "channel-lifecycle: consolidation top-up to face value");
+                }
+                DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                DispatchOutcome::Throttled => {}
             }
         }
     }
@@ -785,6 +832,16 @@ where
         }
     }
 
+    /// Whether the chain reports itself ready. Logs the status when it is not.
+    pub(super) fn chain_is_ready(&self) -> bool {
+        let status = HasChainApi::status(&*self.node);
+        if status.is_ready() {
+            return true;
+        }
+        debug!(%status, "channel-lifecycle: chain is not ready, pausing chain actions");
+        false
+    }
+
     async fn pipeline_inner(&self) -> crate::errors::Result<()> {
         let chain = self.node.chain_api();
         let me = *chain.me();
@@ -797,6 +854,20 @@ where
         // Reclaim slots of operations that never reported back, so this tick's
         // budget and per-channel checks see only genuinely pending work.
         self.sweep_action_leases();
+
+        // While the chain reports anything but ready (for example writes that keep timing out), every
+        // chain action is paused, and the strategy says so. The chain connector is what detects the
+        // trouble; acting on stale views or an unanswered write path only builds a backlog that lands
+        // when the chain recovers.
+        if !self.chain_is_ready() {
+            state.set(StrategyState::Degraded);
+            // A paused tick runs no connectivity check, so a streak it would otherwise have
+            // reset (the peer reconnected) or extended (still disconnected) is frozen instead.
+            // The pause breaks the "consecutive" in "consecutive disconnected ticks": clearing
+            // here means recovery starts its own run rather than resuming a stale one.
+            self.disconnect_streak.clear();
+            return Ok(());
+        }
 
         // One budget for every read this tick makes, not one each: see `read`.
         let deadline = self.read_deadline();
@@ -1116,8 +1187,10 @@ where
                         debug!(%ch, reason, safe_remaining = %safe_remaining, "channel-lifecycle: fund candidate");
                     }
 
-                    if self.try_fund_channel(ch, amount) {
-                        safe_remaining -= amount;
+                    match self.try_fund_channel(ch, amount) {
+                        DispatchOutcome::Dispatched => safe_remaining -= amount,
+                        DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                        DispatchOutcome::Throttled => {}
                     }
                 }
             }
@@ -1402,8 +1475,10 @@ where
                     continue;
                 }
                 debug!(dest = %ch.destination, "channel-lifecycle: closing channel outside the allowlist");
-                if self.try_close_channel(ch) {
-                    close_count += 1;
+                match self.try_close_channel(ch) {
+                    DispatchOutcome::Dispatched => close_count += 1,
+                    DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                    DispatchOutcome::Throttled => {}
                 }
             }
 
@@ -1454,9 +1529,13 @@ where
                         );
                         continue;
                     }
-                    if self.try_close_channel(ch) {
-                        close_count += 1;
-                        dispatched_this_tick += 1;
+                    match self.try_close_channel(ch) {
+                        DispatchOutcome::Dispatched => {
+                            close_count += 1;
+                            dispatched_this_tick += 1;
+                        }
+                        DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                        DispatchOutcome::Throttled => {}
                     }
                 }
             }
@@ -1529,9 +1608,12 @@ where
                     // skip rather than treating it as zero (would fire prematurely).
                     if let Ok(elapsed) = closure_time.elapsed()
                         && elapsed >= overdue
-                        && self.try_finalize_channel(ch)
                     {
-                        finalize_count += 1;
+                        match self.try_finalize_channel(ch) {
+                            DispatchOutcome::Dispatched => finalize_count += 1,
+                            DispatchOutcome::ChainDegraded => state.set(StrategyState::Degraded),
+                            DispatchOutcome::Throttled => {}
+                        }
                     }
                 }
             }
@@ -1591,7 +1673,7 @@ where
             }
             match self.try_open_channel(*addr, funding.initial_balance, &funding, safe_remaining) {
                 OpenAttempt::Spent(committed) => safe_remaining -= committed,
-                OpenAttempt::Underfunded => state.set(StrategyState::Degraded),
+                OpenAttempt::Underfunded | OpenAttempt::Degraded => state.set(StrategyState::Degraded),
                 OpenAttempt::Skipped => {}
             }
         }
@@ -1952,7 +2034,7 @@ mod tests {
     // `super` here is `pipeline`; `super::super` is `channel_lifecycle`.
     // Private items (ChannelLifecycleStrategyInner, OpenAttempt) are accessible from
     // descendant modules.
-    use super::{OpenAttempt, base_units, channels_at_or_below, total_channel_balance};
+    use super::{DispatchOutcome, OpenAttempt, base_units, channels_at_or_below, total_channel_balance};
     use crate::{
         errors::StrategyError,
         strategy::{Strategy as _, StrategyState},
@@ -3348,6 +3430,7 @@ mod tests {
         use parking_lot::Mutex;
 
         fn fresh_inner(cfg: ChannelLifecycleConfig) -> ChannelLifecycleStrategyInner<()> {
+            let (wake, wake_rx) = futures::channel::mpsc::channel(1);
             ChannelLifecycleStrategyInner {
                 cfg,
                 node: Arc::new(()),
@@ -3365,6 +3448,8 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                wake,
+                wake_rx: Some(wake_rx),
             }
         }
 
@@ -3474,6 +3559,7 @@ mod tests {
 
         // ── Simulate old instance: accumulate in-flight state, then drop ─────
         {
+            let (wake, wake_rx) = futures::channel::mpsc::channel(1);
             let old = ChannelLifecycleStrategyInner {
                 cfg: ChannelLifecycleConfig::default(),
                 node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -3491,6 +3577,8 @@ mod tests {
                 state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
                 tick_counter: std::sync::atomic::AtomicU64::new(0),
                 disconnect_streak: Arc::new(DashMap::new()),
+                wake,
+                wake_rx: Some(wake_rx),
             };
             old.close_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
             old.finalize_in_flight.acquire(*ch_close.get_id(), TEST_LEASE);
@@ -3500,6 +3588,7 @@ mod tests {
         }
 
         // ── Fresh instance starts cold ────────────────────────────────────────
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         let fresh = ChannelLifecycleStrategyInner {
             cfg: ChannelLifecycleConfig::default(),
             node: Arc::new(ChainNode::new(Arc::clone(&connector))),
@@ -3517,6 +3606,8 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            wake,
+            wake_rx: Some(wake_rx),
         };
 
         assert!(fresh.close_in_flight.is_empty());
@@ -3900,6 +3991,84 @@ mod tests {
         Ok(())
     }
 
+    /// Regression (review, @NumberFour8): a tick that skips the connectivity check (because the
+    /// chain was paused) must not let its disconnect streak survive untouched. With a threshold
+    /// of 3 consecutive disconnected ticks: 2 disconnected ticks, then 4 paused ticks while the
+    /// peer is actually connected, then 1 disconnected tick after recovery — the peer was
+    /// connected the whole pause, so the close must not fire on that single post-recovery tick.
+    #[tokio::test]
+    async fn a_paused_tick_does_not_let_a_stale_disconnect_streak_survive_to_close_after_recovery() -> anyhow::Result<()>
+    {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+
+        let blokli_sim = BlokliTestStateBuilder::default()
+            // Announced (true) so the peer→address map resolves ALICE; the network view then
+            // decides connected vs. disconnected.
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0; // closing is allowed
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.closure.close_after_disconnected_ticks = 3;
+        cfg.closure.close_max_concurrent = 1;
+
+        let network = crate::testing::TestNetworkView::new();
+        let network_handle = network.clone();
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        // ALICE starts disconnected (the network view is empty by default): two disconnected
+        // ticks build the streak to 2, one short of the threshold.
+        inner.run_pipeline().await;
+        inner.run_pipeline().await;
+        assert!(
+            inner.close_in_flight.is_empty(),
+            "two disconnected ticks must not yet reach the threshold of three"
+        );
+
+        // The chain degrades, and ALICE reconnects — but every tick during the pause returns
+        // before the close pass ever observes it.
+        status.set(ComponentStatus::Degraded("writes stalled".into()));
+        network_handle.connect(&ALICE);
+        for _ in 0..4 {
+            inner.run_pipeline().await;
+        }
+
+        // Recovery, and ALICE drops again for one tick.
+        status.reset();
+        network_handle.disconnect(&ALICE);
+        inner.run_pipeline().await;
+
+        assert!(
+            inner.close_in_flight.is_empty(),
+            "the pause must not let a stale pre-pause streak combine with one post-recovery disconnect to close a \
+             channel whose peer was connected the whole time it was paused"
+        );
+        Ok(())
+    }
+
     /// Runs one tick over open channels to ALICE, CHRIS and DAVE, every peer connected, an
     /// allowlist of ALICE only, and a population floor above the channel count. Returns
     /// whether a close, then whether a top-up, is in flight for each channel, in that order.
@@ -4032,6 +4201,370 @@ mod tests {
         Ok(())
     }
 
+    /// How a top-up is started in [`top_up_with_chain`].
+    #[derive(Clone, Copy)]
+    enum TopUpPath {
+        /// A balance-decrease event for a drained channel.
+        Event,
+        /// A direct dispatch, as a tick that began on a ready chain makes after the chain has degraded.
+        Direct,
+    }
+
+    /// Runs one tick on a healthy chain so the strategy knows its funding economics, then starts a
+    /// top-up of the allowlisted channel through `path` and reports whether it went out. The chain
+    /// reports `chain_status` from the moment that happens.
+    async fn top_up_with_chain(chain_status: ComponentStatus, path: TopUpPath) -> anyhow::Result<bool> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 1;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.closure.close_max_concurrent = 0;
+        cfg.eligibility.allowlist = Some(HashSet::from([*ALICE]));
+
+        let network = crate::testing::TestNetworkView::new();
+        network.connect(&ALICE);
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        inner.run_pipeline().await;
+        inner.fund_in_flight.release(channel.get_id());
+        status.set(chain_status);
+
+        let mut drained = channel;
+        drained.balance = HoprBalance::zero();
+        Ok(match path {
+            TopUpPath::Event => {
+                inner.on_balance_decreased(drained, *BOB).await;
+                inner.fund_in_flight.is_held(channel.get_id())
+            }
+            TopUpPath::Direct => {
+                inner.try_fund_channel(&drained, HoprBalance::new_base(1)) == DispatchOutcome::Dispatched
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn event_driven_top_up_is_paused_while_the_chain_is_not_ready() -> anyhow::Result<()> {
+        assert!(
+            !top_up_with_chain(ComponentStatus::Degraded("writes stalled".into()), TopUpPath::Event).await?,
+            "a degraded chain must not get a top-up"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_driven_top_up_goes_out_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            top_up_with_chain(ComponentStatus::Ready, TopUpPath::Event).await?,
+            "the same drain on a ready chain is topped up, so the pause above is the status and nothing else"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_is_refused_when_the_chain_degrades_after_the_tick_started() -> anyhow::Result<()> {
+        assert!(
+            !top_up_with_chain(ComponentStatus::Degraded("writes stalled".into()), TopUpPath::Direct).await?,
+            "the write must not be submitted once the chain reports degraded, whatever the tick saw at its start"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_goes_out_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            top_up_with_chain(ComponentStatus::Ready, TopUpPath::Direct).await?,
+            "the same dispatch on a ready chain is submitted, so the refusal above is the status and nothing else"
+        );
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): the pre-spawn check in `spawn_leased` only proves the
+    /// chain was ready at the moment the lease was taken. On a current-thread runtime the
+    /// spawned write task gets no poll until this (synchronous) call returns and something
+    /// yields, so a status change in that window must still be honoured — checked again inside
+    /// the task, immediately before `submit()`.
+    #[tokio::test]
+    async fn a_dispatch_is_refused_if_the_chain_degrades_before_the_spawned_task_first_runs() -> anyhow::Result<()> {
+        use futures_time::future::FutureExt as _;
+
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+        let events = connector.subscribe()?;
+
+        let network = crate::testing::TestNetworkView::new();
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        status.set(ComponentStatus::Ready);
+        let inner = fresh_inner_over(
+            ChannelLifecycleConfig::default(),
+            Arc::new(selector::DefaultSelector),
+            node,
+        );
+
+        // Admitted: the chain is Ready when the lease is taken and the write task is spawned —
+        // a current-thread runtime gives that task no poll until this call returns and
+        // something yields.
+        inner.try_fund_channel(&channel, HoprBalance::new_base(1));
+
+        // The chain degrades before the spawned task gets a turn.
+        status.set(ComponentStatus::Degraded("writes stalled".into()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let unexpected = events
+            .filter(|event| {
+                futures::future::ready(
+                    matches!(event, ChainEvent::ChannelBalanceIncreased(c, _) if c.get_id() == channel.get_id()),
+                )
+            })
+            .next()
+            .timeout(futures_time::time::Duration::from_millis(200))
+            .await;
+        assert!(
+            unexpected.is_err(),
+            "the write must not go out once the spawned task sees the chain is degraded"
+        );
+        assert!(
+            inner.fund_in_flight.is_empty(),
+            "the lease must be released when the spawned task refuses to submit"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): the refusal in the test above happens inside a spawned
+    /// task, after the tick that queued it already published its state (`StatePublisher` dropped
+    /// at the end of that tick's synchronous run) — it has no way to reach that publish. It must
+    /// instead wake the run loop for an unscheduled tick, so the published state does not sit
+    /// stale until the next scheduled `tick_interval`, which can be minutes.
+    #[tokio::test]
+    async fn a_late_dispatch_refusal_wakes_the_run_loop_for_an_unscheduled_tick() -> anyhow::Result<()> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let network = crate::testing::TestNetworkView::new();
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        let status = node.chain_status();
+        status.set(ComponentStatus::Ready);
+        let mut inner = fresh_inner_over(
+            ChannelLifecycleConfig::default(),
+            Arc::new(selector::DefaultSelector),
+            node,
+        );
+        let mut wake_rx = inner.wake_rx.take().expect("constructed with a wake channel");
+
+        // Same race as the test above: admitted while ready, refused inside the spawned task once
+        // the chain degrades before that task's first poll.
+        inner.try_fund_channel(&channel, HoprBalance::new_base(1));
+        status.set(ComponentStatus::Degraded("writes stalled".into()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "a late refusal inside the spawned task must wake the run loop for an unscheduled tick"
+        );
+
+        Ok(())
+    }
+
+    /// Regression (review, @NumberFour8): every pass's `state.set(StrategyState::Degraded)` for
+    /// `DispatchOutcome::ChainDegraded` is wired through an exhaustive `match` — a missing arm is
+    /// a compile error (see the precedent at `open_pass_does_not_redirect_to_an_unaffordable_topup`
+    /// for why a full-tick race reproduction of the dispatch-time window is not added here).
+    /// What the compiler cannot catch is the two refusal reasons collapsing into the same
+    /// variant: if `ChainDegraded` and `Throttled` ever became the same value, every one of
+    /// those `match` arms would still compile, but the tick would silently stop reporting
+    /// `Degraded` for a chain-health refusal.
+    #[tokio::test]
+    async fn chain_degraded_and_throttled_dispatch_refusals_stay_distinguishable() -> anyhow::Result<()> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            crate::testing::TestNetworkView::new(),
+        ));
+        let status = node.chain_status();
+        let inner = fresh_inner_over(
+            ChannelLifecycleConfig::default(),
+            Arc::new(selector::DefaultSelector),
+            node,
+        );
+
+        status.set(ComponentStatus::Degraded("writes stalled".into()));
+        assert_eq!(
+            inner.try_fund_channel(&channel, HoprBalance::new_base(1)),
+            DispatchOutcome::ChainDegraded,
+            "a degraded chain must report its own variant, not fold into ordinary backpressure"
+        );
+
+        status.reset();
+        inner.fund_in_flight.acquire(*channel.get_id(), TEST_LEASE);
+        assert_eq!(
+            inner.try_fund_channel(&channel, HoprBalance::new_base(1)),
+            DispatchOutcome::Throttled,
+            "a lease already held on a ready chain is ordinary backpressure, not chain health"
+        );
+
+        Ok(())
+    }
+
+    /// Whether the finalize pass closed an elapsed `PendingToClose` channel, on a chain that reports
+    /// `chain_status` from the first tick.
+    async fn finalization_done_with_chain(chain_status: ComponentStatus) -> anyhow::Result<bool> {
+        let channel = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::PendingToClose(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+            ))
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(100_000_000),
+            )
+            .with_channels(vec![channel])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.restart.startup_close_grace_period = Duration::ZERO;
+        cfg.finalizer.enabled = true;
+        // The channel's notice period ended a minute ago; the finalizer waits this long beyond it.
+        cfg.finalizer.max_closure_overdue = Duration::ZERO;
+
+        let network = crate::testing::TestNetworkView::new();
+        network.connect(&ALICE);
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network,
+        ));
+        node.chain_status().set(chain_status);
+        let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+
+        inner.run_pipeline().await;
+        // The write runs in a spawned task and the simulator confirms at once.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        use hopr_api::chain::ChainReadChannelOperations as _;
+        Ok(connector
+            .channel_by_parties(&BOB, &ALICE)?
+            .is_some_and(|ch| ch.status == ChannelStatus::Closed))
+    }
+
+    #[tokio::test]
+    async fn finalization_is_paused_while_the_chain_is_not_ready() -> anyhow::Result<()> {
+        assert!(
+            !finalization_done_with_chain(ComponentStatus::Degraded("writes stalled".into())).await?,
+            "a degraded chain must not get a finalization"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalization_starts_while_the_chain_is_ready() -> anyhow::Result<()> {
+        assert!(
+            finalization_done_with_chain(ComponentStatus::Ready).await?,
+            "the same channel is finalized on a ready chain, so the pause above is the status and nothing else"
+        );
+        Ok(())
+    }
+
     /// Build an inner directly over an arbitrary node and selector — used by tests
     /// that need a controllable network view (`LifecycleNode` + `TestNetworkView`)
     /// or a non-default selector, which the `ChainNode`-based helpers can't provide.
@@ -4040,6 +4573,7 @@ mod tests {
         selector: Arc<dyn selector::Selector>,
         node: Arc<N>,
     ) -> ChannelLifecycleStrategyInner<N> {
+        let (wake, wake_rx) = futures::channel::mpsc::channel(1);
         ChannelLifecycleStrategyInner {
             cfg,
             node,
@@ -4057,6 +4591,8 @@ mod tests {
             state: Arc::new(crate::strategy::AtomicStrategyState::new(StrategyState::Running)),
             tick_counter: std::sync::atomic::AtomicU64::new(0),
             disconnect_streak: Arc::new(DashMap::new()),
+            wake,
+            wake_rx: Some(wake_rx),
         }
     }
 

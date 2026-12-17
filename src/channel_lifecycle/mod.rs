@@ -59,6 +59,12 @@
 //! expiry the next tick re-reads the channel and acts only if the operation is
 //! still needed: the chain is the source of truth, not this bookkeeping.
 //!
+//! A lease expiring says nothing about whether the chain answered, so a write path that no longer
+//! confirms would be retried again and again. The strategy does not try to detect that itself: the
+//! chain reports it through its component status (`HasChainApi::status`). While that status is not
+//! `Ready`, a tick submits no open, top-up, close or finalization, the event-driven top-up is
+//! skipped, and the strategy reports `Degraded`.
+//!
 //! The cooldown is keyed by peer `Address` with an `Instant`-stamped map entry.
 //!
 //! ### Feature flag
@@ -463,6 +469,13 @@ struct ChannelLifecycleStrategyInner<N> {
     /// reset to zero on any tick the peer is connected, and pruned to live
     /// channels each tick so it cannot grow without bound.
     disconnect_streak: Arc<DashMap<Address, usize>>,
+    /// Lets a spawned write's in-task dispatch check wake the run loop for an unscheduled tick,
+    /// so a late `Degraded` refusal reaches the published state well before `tick_interval` (which
+    /// can be minutes) would otherwise bring it there. Capacity 1 and a non-blocking send: several
+    /// refusals arriving close together collapse into a single extra tick rather than queuing one
+    /// each. `run` is the sole reader.
+    wake: futures::channel::mpsc::Sender<()>,
+    wake_rx: Option<futures::channel::mpsc::Receiver<()>>,
 }
 
 impl<N> ChannelLifecycleStrategyInner<N> {

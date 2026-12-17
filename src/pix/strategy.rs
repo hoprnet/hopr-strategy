@@ -29,11 +29,13 @@ use std::{
 };
 
 use futures::{SinkExt, StreamExt};
+// Only the builders behind these two features bound `N: HasChainApi` (to wrap with `ChainAware`);
+// `build_with_pool`, the one builder bare `strategy-pix` alone still exposes, does not.
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+use hopr_api::node::HasChainApi;
 use hopr_api::{
     chain::{DepositPool, PixDepositAddress, PixDepositSecret},
-    node::{
-        ActionableEventDiscriminant, ActionableEventSource, HasChainApi, PixAddressId, PixDepositDataRequest, PixEvent,
-    },
+    node::{ActionableEventDiscriminant, ActionableEventSource, PixAddressId, PixDepositDataRequest, PixEvent},
     types::{
         crypto::prelude::Keypair,
         internal::prelude::HoprPseudonym,
@@ -45,6 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use validator::Validate;
 
+#[cfg(any(feature = "strategy-pix-test", feature = "strategy-pix-curvy"))]
+use crate::chain_aware::wrap_boxed;
 use crate::{
     errors::{Result, StrategyError},
     pix::recovery_store::PixRecoveryStore,
@@ -698,7 +702,9 @@ impl PixStrategy {
         let safe_address = node.identity().safe_address;
 
         // The key is named rather than inferred: it is the choice this builder exists to make.
-        self.build_with_pool::<_, _, crate::pix::pools::plain::PoolKeypair>(pool, node, safe_address)
+        let strategy =
+            self.build_with_pool::<_, _, crate::pix::pools::plain::PoolKeypair>(pool, node.clone(), safe_address)?;
+        Ok(wrap_boxed(strategy, node))
     }
 
     /// Build with the [`CurvyDepositPool`](crate::pix::pools::curvy::CurvyDepositPool), settling to
@@ -774,7 +780,9 @@ impl PixStrategy {
         );
         let safe_address = node.identity().safe_address;
 
-        self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
+        let strategy =
+            self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node.clone(), safe_address)?;
+        Ok(wrap_boxed(strategy, node))
     }
 
     /// Warns when a Curvy pool is built with no `funding` policy: the previous automatic initial
@@ -812,7 +820,9 @@ impl PixStrategy {
         self.warn_if_curvy_unfunded();
         let safe_address = node.identity().safe_address;
 
-        self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node, safe_address)
+        let strategy =
+            self.build_with_pool::<_, _, crate::pix::pools::curvy::PoolKeypair>(pool, node.clone(), safe_address)?;
+        Ok(wrap_boxed(strategy, node))
     }
 
     /// Build with an arbitrary [`DepositPool`] implementation.
@@ -3803,6 +3813,51 @@ mod tests {
         assert_eq!(s.to_string(), "pix");
         fn assert_send<T: Send>(_: &T) {}
         assert_send(&s);
+        Ok(())
+    }
+
+    /// The strategy depends on the chain through its node, so it follows the chain's status: while
+    /// the chain reports anything but ready it reports degraded, and the wrapper pauses it.
+    #[test_log::test(tokio::test)]
+    async fn test_build_non_anonymous_reports_degraded_while_the_chain_is_not_ready() -> anyhow::Result<()> {
+        let sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                false,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .build_dynamic_client(MODULE_ADDRESS.into());
+        let mut cc = TestChainConnector::new(sim, *BOB, BOB_KP.clone(), MODULE_ADDRESS.into());
+        cc.connect().await?;
+        let node = Arc::new(crate::testing::PixNode::new(
+            Arc::new(cc),
+            NodeOnchainIdentity {
+                node_address: *BOB,
+                safe_address: *BOB,
+                module_address: MODULE_ADDRESS.into(),
+            },
+        ));
+        let build = |node: &Arc<_>| {
+            PixStrategy::new(PixStrategyConfig {
+                price_per_byte: HoprBalance::new_base(1),
+                max_ssa_allocation: HoprBalance::new_base(100),
+                pix_recovery_db_path: None,
+                pix_recovery_password_env: None,
+                deposit_buffer_period: StdDuration::ZERO,
+                withdrawal_buffer_period: StdDuration::ZERO,
+                ..Default::default()
+            })
+            .build_non_anonymous::<_, Address>(Arc::clone(node), BOB_KP.clone(), Default::default())
+        };
+
+        let ready = build(&node)?;
+        assert_eq!(ready.state(), crate::strategy::StrategyState::Running);
+
+        node.chain_status()
+            .set(hopr_api::node::ComponentStatus::Degraded("writes stalled".into()));
+        let degraded = build(&node)?;
+        assert_eq!(degraded.state(), crate::strategy::StrategyState::Degraded);
         Ok(())
     }
 
