@@ -110,6 +110,7 @@
 //!
 //! [`DepositPool`]: hopr_api::chain::DepositPool
 
+pub mod commit_watchdog;
 mod detect;
 pub mod indexer;
 mod lifecycle;
