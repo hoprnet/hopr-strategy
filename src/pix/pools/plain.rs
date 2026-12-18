@@ -48,7 +48,7 @@ use hopr_api::{
         ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
         SubmissionFailure,
     },
-    node::{HasChainApi, PixAddressId},
+    node::{HasChainApi, PixAddressId, PixPoolId},
     types::{
         crypto::prelude::Keypair,
         primitive::prelude::{Address, GeneralError, HoprBalance, XDaiBalance},
@@ -1022,6 +1022,11 @@ where
     /// that carries nothing at all can use an empty `ByteDepositData` and stop there.
     type PoolDepositData = ByteDepositData;
     type Receipt = ();
+
+    // This strategy runs a single non-anonymous pool per node; there is no registry of several yet.
+    fn pool_id(&self) -> PixPoolId {
+        PixPoolId::ORIGINAL
+    }
 
     /// Always [`DEPOSIT_MARKER_PAYLOAD`], filed under `id`.
     ///
