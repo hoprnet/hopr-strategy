@@ -52,13 +52,21 @@ to recover from missed events and failed transactions. It reads the current allo
 in flight.
 
 ```yaml
+- AutoApproval: {}
+```
+
+By default both values follow the ticket economics. When the strategy starts it reads the minimum ticket price and winning probability and
+sets `allowance_amount` to 750 single-hop ticket face values (`ticket_price / win_prob`: 3 hops × 50 channels × 5 tickets), and
+`min_allowance_threshold` to a tenth of that. To use fixed values instead, set both:
+
+```yaml
 - AutoApproval:
     min_allowance_threshold: "100 wxHOPR"
     allowance_amount: "1000 wxHOPR"
 ```
 
-These are the defaults. The threshold must be greater than zero and the amount must be greater than the threshold. Pick a threshold at least
-as large as the biggest amount moved into a channel at once.
+The threshold must be greater than zero and the amount must be greater than the threshold. Pick a threshold at least as large as the biggest
+amount moved into a channel at once.
 
 Construct it with `AutoApprovalStrategy::new(config, interval).build(node)?`. The returned strategy can be passed to `MultiStrategy`.
 
