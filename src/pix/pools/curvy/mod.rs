@@ -857,22 +857,26 @@ fn clone_error(error: &StrategyError) -> StrategyError {
     }
 }
 
-/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
-/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
-/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
-fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
-    let adapter = match error {
+/// The SDK adapter's own error inside a pool error, when that is what it holds.
+fn adapter_error(error: &StrategyError) -> Option<&sdk::RsSdkCurvyAdapterError> {
+    match error {
         StrategyError::Other(error) => match error.downcast_ref::<CurvyDepositPoolError>() {
             Some(CurvyDepositPoolError::Adapter(adapter)) => adapter.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
             _ => None,
         },
         _ => None,
-    };
+    }
+}
+
+/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
+/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
+/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
+fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
     if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
         error: failure,
         settled,
         unsubmitted,
-    }) = adapter
+    }) = adapter_error(error)
     {
         if settled.contains(&id) {
             return Ok((id, ()));
@@ -1730,7 +1734,22 @@ where
             // Kept typed rather than collapsed to `CriteriaNotSatisfied`, so
             // `is_out_of_funding` can tell exhaustion from any other fund-free failure
             // and the strategy can refund it.
-            StrategyError::other(error)
+            let error = StrategyError::other(error);
+            // The settled deposits turn into `Ok`. If all of them settled, nothing else would show the failure.
+            if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
+                error: failure,
+                settled,
+                ..
+            }) = adapter_error(&error)
+                && !settled.is_empty()
+            {
+                tracing::warn!(
+                    error = %failure,
+                    settled = settled.len(),
+                    "a Curvy allocation failed after some of its deposits had settled"
+                );
+            }
+            error
         })
     }
 
@@ -2238,7 +2257,21 @@ where
             .into());
         }
         let amount = amount.ok_or(CurvyDepositPoolError::FundingTransferNeedsAmount)?;
-        self.allocate(vec![(*dst_id, dst, *additional_dst_data.scan_key(), amount)])
-            .await
+        let result = self
+            .allocate(vec![(*dst_id, dst, *additional_dst_data.scan_key(), amount)])
+            .await;
+        match result {
+            // The journal may place the deposit: paid although the call failed, or carried by no aggregation.
+            // Only this error is rebuilt, any other keeps its typed source.
+            Err(error)
+                if matches!(
+                    adapter_error(&error),
+                    Some(sdk::RsSdkCurvyAdapterError::WithProgress { .. })
+                ) =>
+            {
+                batch_item_outcome(&error, *dst_id).map(|_| ())
+            }
+            other => other,
+        }
     }
 }
