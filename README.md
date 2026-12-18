@@ -116,6 +116,28 @@ recommendation — above it a cycle can take a second top-up, and no more than t
 
 Enabling `strategy-pix` alone gives the engine without a pool, for a consumer supplying its own.
 
+#### Several pools on one node
+
+A PIX Session names its deposit pool by an 8-bit id from the network's pool registry (RFC-0012, Appendix 6); 0 is the network's original
+pool. Every PIX event carries that id, and a strategy acts only on the events of its own pool. A node that serves several pools therefore
+runs one PIX strategy per pool, each with its own price, limits and funding policy. The id is `pool_id` in the pool's configuration and
+defaults to 0.
+
+Two Curvy pools on one node are kept apart as follows:
+
+- **State.** A pool other than the original one keeps its state in `curvy-pix-<node address>-pool-<id>.redb` by default. Give each strategy
+  its own `pix_recovery_db_path` as well.
+- **Environment overrides.** The settings that an environment variable overrides are `HOPRD_CURVY_SHIELDING`, `HOPRD_CURVY_SUBMISSION`,
+  `HOPRD_CURVY_RELAYER_URL`, `HOPRD_CURVY_NOTE_SOURCE`, `HOPRD_CURVY_INDEXER_URL` and `HOPRD_CURVY_TOKEN`. For each of them a pool reads
+  `<variable>_POOL_<id>` first and the plain variable only when its own is not set, so the plain variables apply to every Curvy pool that
+  has none of its own. The operator key is not one of them: a pool reads it from the variable that its `operator_key_env` names, so a pool
+  with a key of its own needs a variable name of its own there.
+- **Metrics.** Every `hopr_strategy_pix_*` metric has a `pool` label.
+
+On a network the registry lists, the Curvy pool checks the deployment it discovers through Blokli (chain id and aggregator) against the one
+registered for its id, and refuses to work on any other. A network the registry does not list, such as a local one, is not checked. The
+plain test pool is not checked.
+
 ## License
 
 GPL-3.0-only
