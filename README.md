@@ -125,15 +125,15 @@ defaults to 0.
 
 Two Curvy pools on one node are kept apart as follows:
 
-- **State.** A pool other than the original one keeps its state in `curvy-pix-<node address>-pool-<id>.redb` by default. Give each
-  strategy its own `pix_recovery_db_path` as well.
+- **State.** A pool other than the original one keeps its state in `curvy-pix-<node address>-pool-<id>.redb` by default. Give each strategy
+  its own `pix_recovery_db_path` as well.
 - **Environment overrides.** A pool reads `HOPRD_CURVY_<NAME>_POOL_<id>` first and `HOPRD_CURVY_<NAME>` only when its own variable is not
   set, so the plain variables apply to every Curvy pool that has none of its own.
 - **Metrics.** Every `hopr_strategy_pix_*` metric has a `pool` label.
 
-On a network the registry lists, the Curvy pool checks the deployment it discovers through Blokli (chain id and aggregator) against the
-one registered for its id, and refuses to work on any other. A network the registry does not list, such as a local one, is not checked.
-The plain test pool is not checked.
+On a network the registry lists, the Curvy pool checks the deployment it discovers through Blokli (chain id and aggregator) against the one
+registered for its id, and refuses to work on any other. A network the registry does not list, such as a local one, is not checked. The
+plain test pool is not checked.
 
 ## License
 
