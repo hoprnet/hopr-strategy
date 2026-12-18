@@ -127,8 +127,11 @@ Two Curvy pools on one node are kept apart as follows:
 
 - **State.** A pool other than the original one keeps its state in `curvy-pix-<node address>-pool-<id>.redb` by default. Give each strategy
   its own `pix_recovery_db_path` as well.
-- **Environment overrides.** A pool reads `HOPRD_CURVY_<NAME>_POOL_<id>` first and `HOPRD_CURVY_<NAME>` only when its own variable is not
-  set, so the plain variables apply to every Curvy pool that has none of its own.
+- **Environment overrides.** The settings that an environment variable overrides are `HOPRD_CURVY_SHIELDING`, `HOPRD_CURVY_SUBMISSION`,
+  `HOPRD_CURVY_RELAYER_URL`, `HOPRD_CURVY_NOTE_SOURCE`, `HOPRD_CURVY_INDEXER_URL` and `HOPRD_CURVY_TOKEN`. For each of them a pool reads
+  `<variable>_POOL_<id>` first and the plain variable only when its own is not set, so the plain variables apply to every Curvy pool that
+  has none of its own. The operator key is not one of them: a pool reads it from the variable that its `operator_key_env` names, so a pool
+  with a key of its own needs a variable name of its own there.
 - **Metrics.** Every `hopr_strategy_pix_*` metric has a `pool` label.
 
 On a network the registry lists, the Curvy pool checks the deployment it discovers through Blokli (chain id and aggregator) against the one

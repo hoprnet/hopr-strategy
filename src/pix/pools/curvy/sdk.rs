@@ -4131,10 +4131,12 @@ where
                 }
             }
         }
+        // Discovered even for an empty journal: this check is what a fresh pool passes before it hands
+        // out deposit data, and it must not pass on a deployment the registry refuses for the pool id.
+        let (client, _) = self.client().await?;
         if funding.is_empty() && pending.is_empty() {
             return Ok(true);
         }
-        let (client, _) = self.client().await?;
         Self::all_notes_have_status(client, funding.iter().chain(pending.iter()), |status| status != 0).await
     }
 
@@ -4971,7 +4973,8 @@ mod tests {
         Ok(())
     }
 
-    /// What `client()` answers for a pool with the id `pool` when Blokli reports `network` and `aggregator`.
+    /// What a fresh pool with the id `pool` answers to its first consistency check, the one it has to pass
+    /// before it hands out deposit data, when Blokli reports `network` and `aggregator`.
     async fn discover_as(
         pool: PixPoolId,
         network: &'static str,
@@ -4999,7 +5002,12 @@ mod tests {
         let mut adapter = test_adapter(&state, discovery.url.clone())?;
         adapter.client = tokio::sync::OnceCell::new();
         adapter.config.pool = pool;
-        Ok(adapter.client().await.map(|_| ()))
+        Ok(adapter.chain_state_is_consistent().await.map(|consistent| {
+            assert!(
+                consistent,
+                "an empty journal is consistent with any deployment it may use"
+            );
+        }))
     }
 
     /// The registry binds a pool id to one deployment per public network. An adapter refuses any

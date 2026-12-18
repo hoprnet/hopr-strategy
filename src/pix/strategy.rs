@@ -1288,13 +1288,8 @@ where
     /// [`DepositAddressReceived`] and [`DepositDataRequest`] are handled immediately, each in a
     /// task of its own.
     async fn on_pix_event(&mut self, event: PixEvent) -> Result<()> {
-        // The event of another pool's Session is for that pool's strategy. Dropping it here also
-        // drops this strategy's copy of its reply channel, which leaves the answer to the other one.
+        #[cfg(all(feature = "telemetry", not(test)))]
         let pool_id = self.pool.pool_id();
-        if event.pool() != pool_id {
-            tracing::trace!(pool = %pool_id, event_pool = %event.pool(), "pix event of another deposit pool, skipping");
-            return Ok(());
-        }
 
         match event {
             PixEvent::NewDepositAddress(new_deposit_address) => {
@@ -2877,11 +2872,22 @@ where
         // A fresh signal, not a reset: dropping the old sender stops what the previous run left in flight.
         self.funding_stop = tokio::sync::watch::channel(false).0;
 
+        // Every strategy of a node sees every PIX event. Another pool's event is dropped here, with this
+        // strategy's copy of its reply channel, so it reaches neither the handler nor the flush deadlines.
+        let pool_id = self.pool.pool_id();
         let mut event_stream = self
             .node
             .subscribe_to_actionable_events(Some(&[ActionableEventDiscriminant::Pix]))
             .map_err(|e| StrategyError::Other(anyhow::anyhow!(e)))?
-            .filter_map(|event| futures::future::ready(event.try_as_pix()));
+            .filter_map(move |event| {
+                futures::future::ready(event.try_as_pix().filter(|event| {
+                    let is_own = event.pool() == pool_id;
+                    if !is_own {
+                        tracing::trace!(pool = %pool_id, event_pool = %event.pool(), "pix event of another deposit pool, skipping");
+                    }
+                    is_own
+                }))
+            });
 
         // Only now that there is a strategy to fund for: a failed subscription returns above, and
         // a task spawned before it would still have debited the Safe. A lazy policy — the default —
@@ -9159,11 +9165,26 @@ mod tests {
         (events, data_rx, deposit_rx)
     }
 
+    /// A node that fans injected PIX events out to every strategy subscribed to it, as a real node does.
+    async fn pix_node() -> anyhow::Result<Arc<crate::testing::PixNode<SpendTestConnector>>> {
+        let (cc, ..) = entry_side(&[]).await?;
+        Ok(Arc::new(crate::testing::PixNode::new(
+            cc,
+            NodeOnchainIdentity {
+                node_address: *BOB,
+                safe_address: *BOB,
+                module_address: MODULE_ADDRESS.into(),
+            },
+        )))
+    }
+
     /// Every strategy of a node sees every PIX event. One that serves another pool must leave an
     /// event alone, its reply channels included, and the pool's own strategy must act on it.
     #[test_log::test(tokio::test)]
     async fn a_strategy_acts_only_on_the_events_of_its_own_pool() -> anyhow::Result<()> {
-        let (_cc, node, _pool) = entry_side(&[]).await?;
+        use crate::strategy::Strategy as _;
+
+        let node = pix_node().await?;
         let second = PixPoolId::new(7);
         let cfg = PixStrategyConfig {
             deposit_buffer_period: StdDuration::ZERO,
@@ -9182,7 +9203,7 @@ mod tests {
             *BOB,
             None,
         );
-        let mut of_second = PixStrategyInner::new(Arc::clone(&pool_of_second), node, cfg, *BOB, None);
+        let mut of_second = PixStrategyInner::new(Arc::clone(&pool_of_second), Arc::clone(&node), cfg, *BOB, None);
         assert_eq!(of_original.to_string(), "pix");
         assert_eq!(
             of_second.to_string(),
@@ -9190,27 +9211,22 @@ mod tests {
             "strategies of two pools must be told apart"
         );
 
+        let running = [
+            tokio::spawn(async move { of_original.run().await }),
+            tokio::spawn(async move { of_second.run().await }),
+        ];
+        settle(|| node.subscriber_count() == 2).await;
+        assert_eq!(node.subscriber_count(), 2, "both strategies must be listening");
+
         let id = pix_id(1);
-
         let (events, data_rx, deposit_rx) = events_of_pool(second, id);
         for event in events {
-            of_original.on_pix_event(event).await?;
+            node.inject_pix(event);
         }
-        // Both channels close without an item once the foreign strategy has dropped its copies.
+        // Both channels close once each strategy has dropped its copy: the other pool's unused.
         let answered: Vec<_> = timeout(StdDuration::from_secs(5), data_rx.collect()).await?;
         let confirmed: Vec<_> = timeout(StdDuration::from_secs(5), deposit_rx.collect()).await?;
-        assert!(answered.is_empty(), "another pool's request must not be answered");
-        assert!(confirmed.is_empty(), "another pool's deposit must not be confirmed");
-        assert_eq!(pool_of_original.calls(), 0, "the original pool was asked nothing");
-        assert!(of_original.deposit_buffer.is_empty() && of_original.withdrawal_buffer.is_empty());
-
-        let (events, data_rx, deposit_rx) = events_of_pool(second, id);
-        for event in events {
-            of_second.on_pix_event(event).await?;
-        }
-        let answered: Vec<_> = timeout(StdDuration::from_secs(5), data_rx.collect()).await?;
-        let confirmed: Vec<_> = timeout(StdDuration::from_secs(5), deposit_rx.collect()).await?;
-        assert_eq!(answered.len(), 1, "the pool's own strategy answers the request");
+        assert_eq!(answered.len(), 1, "only the pool's own strategy answers the request");
         assert_eq!(answered[0].pool, second, "the answer names the pool that generated it");
         assert_eq!(answered[0].id, id);
         assert_eq!(confirmed.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![id]);
@@ -9219,6 +9235,57 @@ mod tests {
         assert_eq!(*pool_of_second.deposited.lock(), vec![id]);
         assert_eq!(*pool_of_second.tracked.lock(), vec![id]);
         assert_eq!(*pool_of_second.withdrawn.lock(), vec![id]);
+        assert_eq!(pool_of_original.calls(), 0, "the original pool was asked nothing");
+
+        for task in running {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    /// Regression: every event the loop handles postpones the buffered flushes. Another pool's events
+    /// must not, or a busy pool keeps a quiet one's deposits waiting for as long as it stays busy.
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn the_events_of_another_pool_do_not_postpone_a_flush() -> anyhow::Result<()> {
+        use crate::strategy::Strategy as _;
+
+        let node = pix_node().await?;
+        let period = StdDuration::from_millis(500);
+        let pool = Arc::new(RecordingPool::default());
+        let cfg = PixStrategyConfig {
+            deposit_buffer_period: period,
+            ..Default::default()
+        };
+        let mut strategy = PixStrategyInner::new(Arc::clone(&pool), Arc::clone(&node), cfg, *BOB, None);
+        let running = tokio::spawn(async move { strategy.run().await });
+        settle(|| node.subscriber_count() == 1).await;
+
+        let id = pix_id(1);
+        let address: Address = [0x42u8; 20].into();
+        node.inject_pix(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
+            id,
+            address.into(),
+            20,
+            PixDepositData::new(PixPoolId::ORIGINAL, id, Vec::new()),
+        )));
+        // The other pool stays busy for four buffer periods, with an event every half period.
+        for n in 0..8 {
+            tokio::time::sleep(period / 2).await;
+            node.inject_pix(PixEvent::PrivateKeyRecovered(
+                hopr_api::node::PixPrivateKeyRecovered::new(
+                    PixPoolId::new(7),
+                    pix_id(100 + n),
+                    hopr_api::chain::PixDepositSecret([0x11u8; 32].into()),
+                ),
+            ));
+        }
+        assert_eq!(
+            *pool.deposited.lock(),
+            vec![id],
+            "the deposit must be flushed while the other pool is still busy"
+        );
+
+        running.abort();
         Ok(())
     }
 }

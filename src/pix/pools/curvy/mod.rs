@@ -360,7 +360,8 @@ fn default_safe_multisend_address() -> Address {
 /// The name of the override `name` that applies to `pool` alone, e.g. `HOPRD_CURVY_SUBMISSION_POOL_7`.
 ///
 /// A pool reads its own variable first and the plain `name` otherwise, so the plain variables
-/// configure every Curvy pool of the process that has none of its own.
+/// configure every Curvy pool of the process that has none of its own. The operator key is not an
+/// override: it is read from the variable [`CurvyDepositPoolConfig::operator_key_env`] names.
 ///
 /// ```
 /// use hopr_api::node::PixPoolId;
