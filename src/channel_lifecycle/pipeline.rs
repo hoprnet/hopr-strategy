@@ -343,11 +343,14 @@ where
                         // The direct stream's own `score()` is withheld the same way while the
                         // relay reads starved (hopr-network-graph >=0.15, hopr-impls#160), so a
                         // zero there is ambiguous: it is the forced zero as often as it is a
-                        // genuinely dead direct link. `average_probe_rate()` is not withheld, so a
-                        // real positive rate tells the forced zero apart from one backed by actual
-                        // failed probes; a peer with no such evidence either way stays at zero.
+                        // genuinely dead direct link. `average_probe_rate()` is not withheld, so it
+                        // tells the forced zero apart from one backed by actual failed probes --
+                        // and, same as `average_probe_rate()` on its own, `None` (never probed)
+                        // apart from both: a channel-less peer with no probe history at all must
+                        // not read as "measured dead" just because it's never had the chance to
+                        // measure healthy.
                         let direct_score = e.immediate_qos().and_then(|qos| match qos.score() {
-                            Some(0.0) => qos.average_probe_rate().filter(|&rate| rate > 0.0).or(Some(0.0)),
+                            Some(0.0) => qos.average_probe_rate(),
                             other => other,
                         });
                         debug!(
@@ -3260,9 +3263,22 @@ mod tests {
     #[tokio::test]
     async fn open_pass_still_excludes_a_peer_whose_direct_probes_measured_it_dead() -> anyhow::Result<()> {
         assert_eq!(
-            run_open_pass_against_a_starved_edge(0.0, None).await?,
+            run_open_pass_against_a_starved_edge(0.0, Some(0.0)).await?,
             StrategyState::Running,
             "a channel-less peer whose direct probes measured it dead must stay filtered out"
+        );
+        Ok(())
+    }
+
+    /// Lacking any probe history at all is not the same as having measured one dead:
+    /// a channel-less peer never probed on its direct stream must still clear the
+    /// gate at the fallback's neutral, unmeasured treatment.
+    #[tokio::test]
+    async fn open_pass_treats_a_never_probed_channel_less_peer_as_unmeasured() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(0.0, None).await?,
+            StrategyState::Degraded,
+            "a channel-less peer with no probe history at all must clear the open-eligibility gate"
         );
         Ok(())
     }
