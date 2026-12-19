@@ -1399,8 +1399,8 @@ where
                 // every other event — including the flush deadlines.
                 let pool = self.pool.clone();
                 hopr_utils::runtime::prelude::spawn(async move {
-                    // `pool` is ignored: this strategy runs a single pool per node, so every
-                    // request it receives is already its own.
+                    // The request's `pool` field is ignored: this strategy runs a single pool
+                    // per node, so every request it receives is already its own.
                     let PixDepositDataRequest {
                         deposit_ids,
                         mut deposit_data_created,
