@@ -142,7 +142,7 @@ enum LoopbackVerdict {
     /// The peer has a channel, so a loopback can route: a zeroed edge is measured-dead.
     Trusted,
     /// The peer has no channel, so every loopback fails for lack of one: a zeroed edge
-    /// falls back to the direct probe stream instead of reading as measured-dead.
+    /// falls back to the direct probe rate instead of reading as measured-dead.
     Unroutable,
 }
 
@@ -319,16 +319,23 @@ where
     /// Returns default (zero) values when no edge record exists.
     ///
     /// `verdict` says whether the graph's loopback-based starvation verdict is usable
-    /// evidence for this peer. For an unroutable (channel-less) peer, a zeroed combined
-    /// score falls back to the direct probe stream's own score instead of reading as
-    /// measured-dead.
+    /// evidence for this peer. A channel-less peer's loopback always fails for lack of a
+    /// channel to route it through, so a zeroed combined score is a starvation artifact
+    /// rather than a measurement — it falls back to the direct probe rate, which the
+    /// graph does not gate on loopback starvation, so it still tells "never probed"
+    /// (`None`) apart from "probed and measured dead" (`Some(0.0)`). The probe rate alone
+    /// is a weaker signal than the graph's own composite score: it has no latency term,
+    /// so it over-scores a slow-but-reachable peer relative to how the same peer would
+    /// score once trusted. That's corrected once a channel opens and the peer is
+    /// re-scored on `LoopbackVerdict::Trusted`; the close pass evicts it below
+    /// `close_below_quality_score` if the latency-aware score doesn't hold up.
     fn peer_edge_info(&self, peer_offchain: &OffchainPublicKey, verdict: LoopbackVerdict) -> PeerEdgeInfo {
         let my_key = self.node.graph().identity();
         match self.node.graph().edge(my_key, peer_offchain) {
             Some(e) => {
                 let (average_latency, probe_success_rate, ack_rate) = if let Some(qos) = e.immediate_qos() {
-                    // An unmeasured rate collapses to `0.0`, which is what the previous
-                    // `average_probe_rate() -> f64` returned for the same case.
+                    // `None` means never probed; `PeerEdgeInfo::quality_score`/`probe_score`/
+                    // `ack_score` treat that as the neutral `UNMEASURED`, not as a measured `0.0`.
                     (qos.average_latency(), qos.average_probe_rate(), qos.ack_rate())
                 } else {
                     (None, None, None)
@@ -336,18 +343,18 @@ where
                 let combined_score = e.score();
                 let edge_score = match (combined_score, verdict) {
                     (Some(0.0), LoopbackVerdict::Unroutable) => {
-                        // A zero combined score with a non-zero direct score can only come
-                        // from the graph's starvation short-circuit: the normal
-                        // `(immediate + intermediate) / 2` combination would be > 0.
-                        let direct_score = e.immediate_qos().and_then(|qos| qos.score());
+                        // The graph's combined score and the immediate stream's own `score()` are
+                        // both gated by the same loopback-starvation check, so neither can tell a
+                        // starvation artifact from a genuinely dead direct link here. The probe
+                        // rate above is driven by direct pings, not loopback evidence, so it is
+                        // never gated and still carries the real signal.
                         debug!(
                             peer = %peer_offchain,
-                            combined_score = ?combined_score,
-                            direct_score = ?direct_score,
+                            probe_success_rate = ?probe_success_rate,
                             "channel-lifecycle: loopback starvation on a channel-less peer; \
-                             scoring on the direct probe stream"
+                             scoring on the direct probe rate instead"
                         );
-                        direct_score
+                        probe_success_rate
                     }
                     (score, _) => score,
                 };
@@ -2357,9 +2364,10 @@ mod tests {
         fn record(&mut self, _measurement: hopr_api::graph::traits::EdgeWeightType) {}
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct StubMeasurement {
         score: Option<f64>,
+        probe_rate: Option<f64>,
     }
 
     impl hopr_api::graph::EdgeLinkObservable for StubMeasurement {
@@ -2370,7 +2378,7 @@ mod tests {
         }
 
         fn average_probe_rate(&self) -> Option<f64> {
-            None
+            self.probe_rate
         }
 
         fn score(&self) -> Option<f64> {
@@ -3161,9 +3169,9 @@ mod tests {
     }
 
     /// Runs one open pass for a connected, channel-less peer whose combined edge
-    /// score is `0.0` (the graph's starved verdict) and whose direct probe stream
-    /// scores `direct_score`.
-    async fn run_open_pass_against_a_starved_edge(direct_score: f64) -> anyhow::Result<StrategyState> {
+    /// score is `0.0` (the graph's starved verdict) and whose direct probe rate
+    /// is `probe_rate` (`None` for never probed).
+    async fn run_open_pass_against_a_starved_edge(probe_rate: Option<f64>) -> anyhow::Result<StrategyState> {
         let module_address: Address = [1; Address::SIZE].into();
 
         let blokli_sim = BlokliTestStateBuilder::default()
@@ -3205,7 +3213,8 @@ mod tests {
                 last_update: Duration::from_secs(1),
                 score: 0.0,
                 immediate: Some(StubMeasurement {
-                    score: Some(direct_score),
+                    score: Some(0.0),
+                    probe_rate,
                 }),
             },
         );
@@ -3225,14 +3234,27 @@ mod tests {
     }
 
     /// A starved loopback must not read as measured-dead when the peer
-    /// has no channel for the loopback to route over. The direct probe stream is
+    /// has no channel for the loopback to route over. The direct probe rate is
     /// healthy, so the candidate clears the gate and the tick fails to afford it.
     #[tokio::test]
     async fn open_pass_ignores_loopback_starvation_without_a_channel() -> anyhow::Result<()> {
         assert_eq!(
-            run_open_pass_against_a_starved_edge(1.0).await?,
+            run_open_pass_against_a_starved_edge(Some(1.0)).await?,
             StrategyState::Degraded,
             "a channel-less peer whose direct probes are healthy must clear the open-eligibility gate"
+        );
+        Ok(())
+    }
+
+    /// A channel-less peer that has never been probed at all must get the same
+    /// neutral, unmeasured treatment as any other unprobed peer — not excluded by a
+    /// starvation verdict it has no way to have earned.
+    #[tokio::test]
+    async fn open_pass_treats_a_never_probed_channel_less_peer_as_unmeasured() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(None).await?,
+            StrategyState::Degraded,
+            "a channel-less peer with no probe history at all must clear the open-eligibility gate"
         );
         Ok(())
     }
@@ -3242,7 +3264,7 @@ mod tests {
     #[tokio::test]
     async fn open_pass_still_excludes_a_peer_whose_direct_probes_measured_it_dead() -> anyhow::Result<()> {
         assert_eq!(
-            run_open_pass_against_a_starved_edge(0.0).await?,
+            run_open_pass_against_a_starved_edge(Some(0.0)).await?,
             StrategyState::Running,
             "a channel-less peer whose direct probes measured it dead must stay filtered out"
         );
