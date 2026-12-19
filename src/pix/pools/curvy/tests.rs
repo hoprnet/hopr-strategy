@@ -29,7 +29,7 @@ use curvy_core::{
 use hopr_api::{
     ChainKeypair,
     chain::{DepositPool, PoolTransferSource},
-    node::{HasChainApi, PixAddressId, PixDepositData},
+    node::{HasChainApi, PixAddressId, PixDepositData, PixPoolId},
     types::{
         chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjKeypair, BjjPublicKey, Bn254Keypair, CurvyScanPublicKey, CurvyScanSecret, Keypair},
@@ -1717,15 +1717,9 @@ fn deposit_data_round_trips_through_the_wire_form() -> anyhow::Result<()> {
     assert_eq!(back.scan_key(), &secret.public());
 
     // Not a scan identity: refused at the boundary, before any pool logic runs.
-    let garbage = PixDepositData {
-        id,
-        data: vec![7u8; 65].into(),
-    };
+    let garbage = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![7u8; 65]);
     assert!(CurvyDepositData::try_from(garbage).is_err());
-    let empty = PixDepositData {
-        id,
-        data: Box::default(),
-    };
+    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Box::<[u8]>::default());
     assert!(CurvyDepositData::try_from(empty).is_err());
     Ok(())
 }
