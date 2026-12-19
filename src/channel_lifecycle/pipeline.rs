@@ -336,10 +336,23 @@ where
                 let combined_score = e.score();
                 let edge_score = match (combined_score, verdict) {
                     (Some(0.0), LoopbackVerdict::Unroutable) => {
-                        // A zero combined score with a non-zero direct score can only come
-                        // from the graph's starvation short-circuit: the normal
+                        // A zero combined score on a channel-less peer is the graph's starvation
+                        // short-circuit, not evidence the peer is dead — the normal
                         // `(immediate + intermediate) / 2` combination would be > 0.
-                        let direct_score = e.immediate_qos().and_then(|qos| qos.score());
+                        //
+                        // The direct stream's own `score()` is withheld the same way while the
+                        // relay reads starved (hopr-network-graph >=0.15, hopr-impls#160), so a
+                        // zero there is ambiguous: it is the forced zero as often as it is a
+                        // genuinely dead direct link. `average_probe_rate()` is not withheld, so it
+                        // tells the forced zero apart from one backed by actual failed probes --
+                        // and, same as `average_probe_rate()` on its own, `None` (never probed)
+                        // apart from both: a channel-less peer with no probe history at all must
+                        // not read as "measured dead" just because it's never had the chance to
+                        // measure healthy.
+                        let direct_score = e.immediate_qos().and_then(|qos| match qos.score() {
+                            Some(0.0) => qos.average_probe_rate(),
+                            other => other,
+                        });
                         debug!(
                             peer = %peer_offchain,
                             combined_score = ?combined_score,
@@ -2357,9 +2370,12 @@ mod tests {
         fn record(&mut self, _measurement: hopr_api::graph::traits::EdgeWeightType) {}
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct StubMeasurement {
         score: Option<f64>,
+        /// Independent of `score`: a starved relay's forced-zero `score()` still leaves this set,
+        /// which is what tells the forced zero apart from a probe stream that is genuinely dead.
+        probe_rate: Option<f64>,
     }
 
     impl hopr_api::graph::EdgeLinkObservable for StubMeasurement {
@@ -2370,7 +2386,7 @@ mod tests {
         }
 
         fn average_probe_rate(&self) -> Option<f64> {
-            None
+            self.probe_rate
         }
 
         fn score(&self) -> Option<f64> {
@@ -3162,8 +3178,12 @@ mod tests {
 
     /// Runs one open pass for a connected, channel-less peer whose combined edge
     /// score is `0.0` (the graph's starved verdict) and whose direct probe stream
-    /// scores `direct_score`.
-    async fn run_open_pass_against_a_starved_edge(direct_score: f64) -> anyhow::Result<StrategyState> {
+    /// scores `direct_score`, with `probe_rate` as its independent probe success rate
+    /// (what a starved relay's forced-zero `score()` does not withhold).
+    async fn run_open_pass_against_a_starved_edge(
+        direct_score: f64,
+        probe_rate: Option<f64>,
+    ) -> anyhow::Result<StrategyState> {
         let module_address: Address = [1; Address::SIZE].into();
 
         let blokli_sim = BlokliTestStateBuilder::default()
@@ -3206,6 +3226,7 @@ mod tests {
                 score: 0.0,
                 immediate: Some(StubMeasurement {
                     score: Some(direct_score),
+                    probe_rate,
                 }),
             },
         );
@@ -3230,7 +3251,7 @@ mod tests {
     #[tokio::test]
     async fn open_pass_ignores_loopback_starvation_without_a_channel() -> anyhow::Result<()> {
         assert_eq!(
-            run_open_pass_against_a_starved_edge(1.0).await?,
+            run_open_pass_against_a_starved_edge(1.0, None).await?,
             StrategyState::Degraded,
             "a channel-less peer whose direct probes are healthy must clear the open-eligibility gate"
         );
@@ -3242,9 +3263,38 @@ mod tests {
     #[tokio::test]
     async fn open_pass_still_excludes_a_peer_whose_direct_probes_measured_it_dead() -> anyhow::Result<()> {
         assert_eq!(
-            run_open_pass_against_a_starved_edge(0.0).await?,
+            run_open_pass_against_a_starved_edge(0.0, Some(0.0)).await?,
             StrategyState::Running,
             "a channel-less peer whose direct probes measured it dead must stay filtered out"
+        );
+        Ok(())
+    }
+
+    /// Lacking any probe history at all is not the same as having measured one dead:
+    /// a channel-less peer never probed on its direct stream must still clear the
+    /// gate at the fallback's neutral, unmeasured treatment.
+    #[tokio::test]
+    async fn open_pass_treats_a_never_probed_channel_less_peer_as_unmeasured() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(0.0, None).await?,
+            StrategyState::Degraded,
+            "a channel-less peer with no probe history at all must clear the open-eligibility gate"
+        );
+        Ok(())
+    }
+
+    /// hopr-network-graph >=0.15 also withholds the direct stream's own `score()` while the relay
+    /// reads starved (hopr-impls#160), forcing it to `0.0` the same as the combined score even when
+    /// direct probes are landing. A channel-less peer must still clear the gate in that case: its
+    /// probe success rate — which the graph does not withhold — tells the forced zero apart from a
+    /// direct link that is genuinely dead.
+    #[tokio::test]
+    async fn open_pass_falls_back_to_probe_rate_when_the_direct_score_is_also_forced_zero() -> anyhow::Result<()> {
+        assert_eq!(
+            run_open_pass_against_a_starved_edge(0.0, Some(1.0)).await?,
+            StrategyState::Degraded,
+            "a channel-less peer whose direct probes are landing must clear the open-eligibility gate even when the \
+             graph's own direct score reads zero"
         );
         Ok(())
     }

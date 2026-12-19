@@ -96,7 +96,7 @@ pub mod recovery_store;
 mod store;
 pub mod strategy;
 
-use hopr_api::node::{PixAddressId, PixDepositData};
+use hopr_api::node::{PixAddressId, PixDepositData, PixPoolId};
 
 use crate::errors::StrategyError;
 
@@ -159,7 +159,7 @@ use crate::errors::StrategyError;
 /// use std::num::NonZeroU32;
 ///
 /// use hopr_api::{
-///     node::{PixAddressId, PixDepositData},
+///     node::{PixAddressId, PixDepositData, PixPoolId},
 ///     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
 /// };
 /// use hopr_strategy::pix::ByteDepositData;
@@ -170,10 +170,7 @@ use crate::errors::StrategyError;
 ///     NonZeroU32::new(1).expect("non-zero"),
 /// );
 ///
-/// let received = PixDepositData {
-///     id,
-///     data: vec![0xde, 0xad].into(),
-/// };
+/// let received = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![0xde, 0xad]);
 ///
 /// let payload = ByteDepositData::try_from(received)?;
 /// assert_eq!(payload.id(), &id);
@@ -305,10 +302,7 @@ impl TryFrom<ByteDepositData> for PixDepositData {
     type Error = StrategyError;
 
     fn try_from(value: ByteDepositData) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: value.0,
-            data: value.1,
-        })
+        Ok(Self::new(PixPoolId::ORIGINAL, value.0, value.1))
     }
 }
 

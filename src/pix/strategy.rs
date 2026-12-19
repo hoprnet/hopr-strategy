@@ -1399,9 +1399,12 @@ where
                 // every other event — including the flush deadlines.
                 let pool = self.pool.clone();
                 hopr_utils::runtime::prelude::spawn(async move {
+                    // `pool` is ignored: this strategy runs a single pool per node, so every
+                    // request it receives is already its own.
                     let PixDepositDataRequest {
                         deposit_ids,
                         mut deposit_data_created,
+                        ..
                     } = request;
 
                     // Sequentially, in the order asked. The Exit matches payloads by their own
@@ -2984,7 +2987,7 @@ mod tests {
         node::{
             ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, ComponentStatus,
             ComponentStatusReporter, EventWaitResult, HasChainApi, NodeOnchainIdentity, PixAddressId,
-            PixDepositAddressReceived, PixDepositData, PixDepositDataRequest, PixEvent,
+            PixDepositAddressReceived, PixDepositData, PixDepositDataRequest, PixEvent, PixPoolId,
         },
         types::{
             crypto::{
@@ -3043,10 +3046,7 @@ mod tests {
     /// `id` has to be the same value the event carries, so callers bind it to a local first rather
     /// than calling `pix_id` twice — [`pix_id`] is random per call.
     fn pool_deposit_data(id: PixAddressId) -> PixDepositData {
-        PixDepositData {
-            id,
-            data: DEPOSIT_MARKER_PAYLOAD.into(),
-        }
+        PixDepositData::new(PixPoolId::ORIGINAL, id, DEPOSIT_MARKER_PAYLOAD)
     }
 
     /// Registers the node account with **itself** as its Safe, and credits that account.
@@ -3231,13 +3231,13 @@ mod tests {
         };
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
         let id = pix_id(1);
-        s.on_pix_event(PixEvent::DepositAddressReceived(PixDepositAddressReceived {
+        s.on_pix_event(PixEvent::DepositAddressReceived(PixDepositAddressReceived::new(
             id,
-            address: addr.into(),
-            quota: 100,
-            deposit_updated: tx,
-            deposit_data: pool_deposit_data(id),
-        }))
+            addr.into(),
+            100,
+            pool_deposit_data(id),
+            tx,
+        )))
         .await?;
         let n = timeout(StdDuration::from_secs(10), rx.next())
             .await?
@@ -3323,12 +3323,12 @@ mod tests {
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
         let bb: HoprBalance = hopr_balance(&*cc, *BOB).await?;
         let id = pix_id(1);
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: da.into(),
-            quota: 20,
-            deposit_data: pool_deposit_data(id),
-        }))
+            da.into(),
+            20,
+            pool_deposit_data(id),
+        )))
         .await?;
         s.flush_deposits().await;
         assert_eq!(hopr_balance(&*cc, *BOB).await?, bb - HoprBalance::new_base(20));
@@ -3370,12 +3370,12 @@ mod tests {
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
         let id = pix_id(1);
         let r = s
-            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
                 id,
-                address: Address::from([0x42u8; 20]).into(),
-                quota: 10,
-                deposit_data: pool_deposit_data(id),
-            }))
+                Address::from([0x42u8; 20]).into(),
+                10,
+                pool_deposit_data(id),
+            )))
             .await;
         assert!(matches!(r, Err(StrategyError::CriteriaNotSatisfied)));
         Ok(())
@@ -3439,15 +3439,12 @@ mod tests {
         s.detach_flushes = detached;
 
         let id = pix_id(1);
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: dest_addr.into(),
-            quota: 10,
-            deposit_data: PixDepositData {
-                id,
-                data: vec![0xde, 0xad, 0xbe, 0xef].into(),
-            },
-        }))
+            dest_addr.into(),
+            10,
+            PixDepositData::new(PixPoolId::ORIGINAL, id, vec![0xde, 0xad, 0xbe, 0xef]),
+        )))
         .await?;
         tokio::time::timeout(StdDuration::from_secs(10), async {
             while s.in_flight_destinations.contains_key(&dest_addr) {
@@ -3474,12 +3471,12 @@ mod tests {
         // The payload is the only thing that differed, so the same allocation and the same
         // destination now settle — which is what makes the assertions above about the payload
         // rather than about the deposit path being broken in some unrelated way.
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: dest_addr.into(),
-            quota: 10,
-            deposit_data: pool_deposit_data(id),
-        }))
+            dest_addr.into(),
+            10,
+            pool_deposit_data(id),
+        )))
         .await?;
         tokio::time::timeout(StdDuration::from_secs(10), async {
             while !s.processed_deposits.contains_key(&id) {
@@ -3535,14 +3532,14 @@ mod tests {
 
         let dest_addr = Address::from([0x43u8; 20]);
         let r = s
-            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
-                id: pix_id(1),
-                address: dest_addr.into(),
-                quota: 10,
+            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
+                pix_id(1),
+                dest_addr.into(),
+                10,
                 // A well-formed, readable, *empty* payload — it is only the id that is wrong, so
                 // this cannot be mistaken for the payload-format rejection above.
-                deposit_data: pool_deposit_data(pix_id(2)),
-            }))
+                pool_deposit_data(pix_id(2)),
+            )))
             .await;
 
         assert!(
@@ -3603,10 +3600,11 @@ mod tests {
         // spawned handler must survive.
         let (tx, rx) = mpsc::channel(0);
 
-        s.on_pix_event(PixEvent::DepositDataRequest(PixDepositDataRequest {
-            deposit_ids: requested.clone(),
-            deposit_data_created: tx,
-        }))
+        s.on_pix_event(PixEvent::DepositDataRequest(PixDepositDataRequest::new(
+            PixPoolId::ORIGINAL,
+            requested.clone(),
+            tx,
+        )))
         .await?;
 
         let delivered: Vec<_> = timeout(StdDuration::from_secs(10), rx.collect()).await?;
@@ -3663,10 +3661,11 @@ mod tests {
 
         // The event itself still succeeds: the handler is spawned, so the failure is the task's and
         // is reported through the log. What must not happen is a hang or a panic.
-        s.on_pix_event(PixEvent::DepositDataRequest(PixDepositDataRequest {
-            deposit_ids: vec![pix_id(1), pix_id(2)],
-            deposit_data_created: tx,
-        }))
+        s.on_pix_event(PixEvent::DepositDataRequest(PixDepositDataRequest::new(
+            PixPoolId::ORIGINAL,
+            vec![pix_id(1), pix_id(2)],
+            tx,
+        )))
         .await?;
 
         Ok(())
@@ -3705,12 +3704,15 @@ mod tests {
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
         let id = pix_id(1);
         // Buffer a sweep with an invalid secret — on_pix_event succeeds.
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id,
-            secret: hopr_api::chain::PixDepositSecret(
-                hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").into(),
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                id,
+                hopr_api::chain::PixDepositSecret(
+                    hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").into(),
+                ),
             ),
-        }))
+        ))
         .await?;
         // Flush should fail with the invalid secret and release the guard.
         s.flush_withdrawals().await;
@@ -3758,10 +3760,13 @@ mod tests {
             ..Default::default()
         };
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id: pix_id(1),
-            secret: hopr_api::chain::PixDepositSecret(rk.into()),
-        }))
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                pix_id(1),
+                hopr_api::chain::PixDepositSecret(rk.into()),
+            ),
+        ))
         .await?;
         s.flush_withdrawals().await;
         assert!(hopr_balance(&*cc, ra).await?.is_zero());
@@ -3932,12 +3937,12 @@ mod tests {
         // what these tests need: distinct ids to distinct addresses clear the dedupe cache and the
         // in-flight guard, leaving the spend limit as the only thing that can refuse them.
         let id = pix_id(1);
-        PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: address.into(),
+            address.into(),
             quota,
-            deposit_data: pool_deposit_data(id),
-        })
+            pool_deposit_data(id),
+        ))
     }
 
     /// The aggregate ceiling the per-address one never provided.
@@ -4078,12 +4083,12 @@ mod tests {
         // payload names a different allocation than the address it arrived with.
         let id = pix_id(1);
         let refused = s
-            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+            .on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
                 id,
-                address: mismatched.into(),
-                quota: 50,
-                deposit_data: pool_deposit_data(pix_id(2)),
-            }))
+                mismatched.into(),
+                50,
+                pool_deposit_data(pix_id(2)),
+            )))
             .await;
         assert!(
             matches!(refused, Err(StrategyError::GeneralError(_))),
@@ -4436,6 +4441,10 @@ mod tests {
         type Error = StrategyError;
         type PoolDepositData = ByteDepositData;
         type Receipt = ();
+
+        fn pool_id(&self) -> PixPoolId {
+            PixPoolId::ORIGINAL
+        }
 
         async fn generate_deposit_data(
             &self,
@@ -5238,12 +5247,12 @@ mod tests {
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
         let id = pix_id(1);
         let mk = |id| {
-            PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+            PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
                 id,
-                address: da.into(),
-                quota: 20,
-                deposit_data: pool_deposit_data(id),
-            })
+                da.into(),
+                20,
+                pool_deposit_data(id),
+            ))
         };
         let bb: HoprBalance = hopr_balance(&*cc, *BOB).await?;
         s.on_pix_event(mk(id)).await?;
@@ -5334,10 +5343,13 @@ mod tests {
             .as_ref()
             .unwrap()
             .insert(&id, &hopr_api::chain::PixDepositSecret(rk.into()))?;
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id,
-            secret: hopr_api::chain::PixDepositSecret(rk.into()),
-        }))
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                id,
+                hopr_api::chain::PixDepositSecret(rk.into()),
+            ),
+        ))
         .await?;
         s.flush_withdrawals().await;
         assert!(!s.recovery_store.as_ref().unwrap().contains(&id)?);
@@ -6009,12 +6021,12 @@ mod tests {
 
         let running = tokio::spawn(async move { s.run().await });
         let id = pix_id(1);
-        node.inject_pix(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        node.inject_pix(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: da.into(),
+            da.into(),
             quota,
-            deposit_data: pool_deposit_data(id),
-        }));
+            pool_deposit_data(id),
+        )));
 
         let landed = timeout(StdDuration::from_secs(10), async {
             loop {
@@ -6099,19 +6111,22 @@ mod tests {
         let running = tokio::spawn(async move { s.run().await });
 
         // Start the doomed sweep first, then ask for a deposit while it is still retrying.
-        node.inject_pix(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id: pix_id(1),
-            secret: hopr_api::chain::PixDepositSecret(rk.into()),
-        }));
+        node.inject_pix(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                pix_id(1),
+                hopr_api::chain::PixDepositSecret(rk.into()),
+            ),
+        ));
         tokio::time::sleep(StdDuration::from_millis(200)).await;
 
         let id = pix_id(2);
-        node.inject_pix(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        node.inject_pix(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: da.into(),
+            da.into(),
             quota,
-            deposit_data: pool_deposit_data(id),
-        }));
+            pool_deposit_data(id),
+        )));
 
         let landed = timeout(StdDuration::from_secs(10), async {
             loop {
@@ -6179,10 +6194,13 @@ mod tests {
 
         // `flush_withdrawals` logs the failure rather than propagating it, so the event
         // itself reports success — what matters is that the key was not discarded.
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id,
-            secret: hopr_api::chain::PixDepositSecret(rk.into()),
-        }))
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                id,
+                hopr_api::chain::PixDepositSecret(rk.into()),
+            ),
+        ))
         .await?;
 
         assert!(
@@ -6313,19 +6331,19 @@ mod tests {
         let amount2 = HoprBalance::new_base(30);
         let id1 = pix_id(1);
         let id2 = pix_id(2);
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
-            id: id1,
-            address: da1.into(),
-            quota: 20,
-            deposit_data: pool_deposit_data(id1),
-        }))
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
+            id1,
+            da1.into(),
+            20,
+            pool_deposit_data(id1),
+        )))
         .await?;
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
-            id: id2,
-            address: da2.into(),
-            quota: 30,
-            deposit_data: pool_deposit_data(id2),
-        }))
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
+            id2,
+            da2.into(),
+            30,
+            pool_deposit_data(id2),
+        )))
         .await?;
         // Nothing has moved yet: the window is still open.
         assert_eq!(s.deposit_buffer.len(), 2, "both events must still be buffered");
@@ -6383,15 +6401,21 @@ mod tests {
             ..Default::default()
         };
         let mut s = PixStrategyInner::new(pool, node, cfg, *BOB, None);
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id: pix_id(1),
-            secret: hopr_api::chain::PixDepositSecret(rk1.into()),
-        }))
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                pix_id(1),
+                hopr_api::chain::PixDepositSecret(rk1.into()),
+            ),
+        ))
         .await?;
-        s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-            id: pix_id(2),
-            secret: hopr_api::chain::PixDepositSecret(rk2.into()),
-        }))
+        s.on_pix_event(PixEvent::PrivateKeyRecovered(
+            hopr_api::node::PixPrivateKeyRecovered::new(
+                PixPoolId::ORIGINAL,
+                pix_id(2),
+                hopr_api::chain::PixDepositSecret(rk2.into()),
+            ),
+        ))
         .await?;
         assert_eq!(s.withdrawal_buffer.len(), 2, "both events must still be buffered");
 
@@ -6466,10 +6490,9 @@ mod tests {
             (id2, bad_secret),
             (id3, hopr_api::chain::PixDepositSecret(rk3.into())),
         ] {
-            s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-                id,
-                secret,
-            }))
+            s.on_pix_event(PixEvent::PrivateKeyRecovered(
+                hopr_api::node::PixPrivateKeyRecovered::new(PixPoolId::ORIGINAL, id, secret),
+            ))
             .await?;
         }
         assert_eq!(s.withdrawal_buffer.len(), 3, "all three must be buffered");
@@ -6711,10 +6734,13 @@ mod tests {
 
         let (id1, id2) = (pix_id(1), pix_id(2));
         for id in [id1, id2] {
-            s.on_pix_event(PixEvent::PrivateKeyRecovered(hopr_api::node::PixPrivateKeyRecovered {
-                id,
-                secret: hopr_api::chain::PixDepositSecret([0u8; 32].into()),
-            }))
+            s.on_pix_event(PixEvent::PrivateKeyRecovered(
+                hopr_api::node::PixPrivateKeyRecovered::new(
+                    PixPoolId::ORIGINAL,
+                    id,
+                    hopr_api::chain::PixDepositSecret([0u8; 32].into()),
+                ),
+            ))
             .await?;
         }
 
@@ -6760,6 +6786,10 @@ mod tests {
         type Error = StrategyError;
         type PoolDepositData = crate::pix::ByteDepositData;
         type Receipt = ();
+
+        fn pool_id(&self) -> PixPoolId {
+            PixPoolId::ORIGINAL
+        }
 
         async fn generate_deposit_data(
             &self,
@@ -7179,12 +7209,12 @@ mod tests {
         let id = pix_id(1);
         s.deposit_cancel.cancel_session(id.session_id());
 
-        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress {
+        s.on_pix_event(PixEvent::NewDepositAddress(hopr_api::node::PixNewDepositAddress::new(
             id,
-            address: first.into(),
-            quota: 30,
-            deposit_data: pool_deposit_data(id),
-        }))
+            first.into(),
+            30,
+            pool_deposit_data(id),
+        )))
         .await?;
         assert!(s.deposit_buffer.is_empty(), "nothing is buffered for a closed session");
         assert_eq!(s.spent_in_window(), HoprBalance::zero());
@@ -8629,6 +8659,10 @@ mod tests {
         type Error = StrategyError;
         type PoolDepositData = crate::pix::ByteDepositData;
         type Receipt = ();
+
+        fn pool_id(&self) -> PixPoolId {
+            PixPoolId::ORIGINAL
+        }
 
         async fn generate_deposit_data(
             &self,
