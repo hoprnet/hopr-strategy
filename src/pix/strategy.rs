@@ -1418,6 +1418,8 @@ where
                 // every other event — including the flush deadlines.
                 let pool = self.pool.clone();
                 hopr_utils::runtime::prelude::spawn(async move {
+                    // The request's `pool` field is not read here: another pool's request never
+                    // reaches this handler, so every request it sees is this pool's own.
                     let PixDepositDataRequest {
                         deposit_ids,
                         mut deposit_data_created,

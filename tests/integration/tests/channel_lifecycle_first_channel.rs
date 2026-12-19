@@ -26,15 +26,34 @@ use rstest::rstest;
 /// As many connected relays as the piz-palu-dev client saw when it stalled.
 const RELAYS: usize = 7;
 
-/// Healthy pings on every relay edge, plus a window of failed loopbacks if asked.
-fn observe_relays(source: Address, relays: &[Address], loopbacks_failed: bool) -> ChannelGraph {
+/// What direct-ping evidence a relay edge carries.
+#[derive(Clone, Copy)]
+enum DirectProbes {
+    /// No `Immediate` records at all: `average_probe_rate()` reads `None`.
+    NeverSent,
+    /// 5 successful pings: `average_probe_rate()` reads `Some(1.0)`.
+    Healthy,
+    /// 5 failed pings: `average_probe_rate()` reads `Some(0.0)`.
+    MeasuredDead,
+}
+
+/// Direct-ping evidence per `probes` on every relay edge, plus a window of failed
+/// loopbacks if asked.
+fn observe_relays(source: Address, relays: &[Address], loopbacks_failed: bool, probes: DirectProbes) -> ChannelGraph {
     let me = test_offchain_key(&source);
     let graph = ChannelGraph::new(me);
     for relay in relays {
         graph.upsert_edge(&me, &test_offchain_key(relay), |obs| {
             obs.record(EdgeWeightType::Connected(true));
-            for _ in 0..5 {
-                obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(30))));
+            if !matches!(probes, DirectProbes::NeverSent) {
+                for _ in 0..5 {
+                    let probe = if matches!(probes, DirectProbes::Healthy) {
+                        Ok(Duration::from_millis(30))
+                    } else {
+                        Err(())
+                    };
+                    obs.record(EdgeWeightType::Immediate(probe));
+                }
             }
             if loopbacks_failed {
                 for _ in 0..DEFAULT_MIN_LOOPBACKS_FOR_RATE {
@@ -61,7 +80,11 @@ fn first_channel_config() -> ChannelLifecycleConfig {
 }
 
 /// Runs the strategy on a channel-less node and waits for any relay channel to open.
-async fn first_channel_opens(fixture: &IntegrationFixture, loopbacks_failed: bool) -> Result<Address> {
+async fn first_channel_opens(
+    fixture: &IntegrationFixture,
+    loopbacks_failed: bool,
+    probes: DirectProbes,
+) -> Result<Address> {
     let [source] = fixture.claim_accounts::<1>();
     let relays = fixture.claim_accounts::<RELAYS>();
     let relay_addrs: Vec<Address> = relays.iter().map(|relay| relay.address).collect();
@@ -72,7 +95,7 @@ async fn first_channel_opens(fixture: &IntegrationFixture, loopbacks_failed: boo
     for relay in &relay_addrs {
         scenario.network.connect(relay);
     }
-    let graph = observe_relays(source.address, &relay_addrs, loopbacks_failed);
+    let graph = observe_relays(source.address, &relay_addrs, loopbacks_failed, probes);
 
     let node = Arc::new(LifecycleNode::with_views(
         scenario.connector.clone(),
@@ -110,7 +133,7 @@ async fn first_channel_opens(fixture: &IntegrationFixture, loopbacks_failed: boo
 #[rstest]
 #[test_log::test(tokio::test)]
 async fn opens_first_channel_to_unprobed_relays(fixture: IntegrationFixture) -> Result<()> {
-    first_channel_opens(&fixture, false).await?;
+    first_channel_opens(&fixture, false, DirectProbes::Healthy).await?;
     Ok(())
 }
 
@@ -118,8 +141,38 @@ async fn opens_first_channel_to_unprobed_relays(fixture: IntegrationFixture) -> 
 #[rstest]
 #[test_log::test(tokio::test)]
 async fn opens_first_channel_although_every_loopback_failed(fixture: IntegrationFixture) -> Result<()> {
-    first_channel_opens(&fixture, true)
+    first_channel_opens(&fixture, true, DirectProbes::Healthy)
         .await
         .context("failed loopbacks marked every relay starved")?;
+    Ok(())
+}
+
+/// The starvation fallback is not a blanket pass: a channel-less peer whose own direct
+/// probes also measured it dead must stay excluded, not just the ones whose loopback
+/// starved purely for lack of a channel to route it through.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn never_opens_a_channel_to_a_peer_whose_direct_probes_also_measured_it_dead(
+    fixture: IntegrationFixture,
+) -> Result<()> {
+    let result = first_channel_opens(&fixture, true, DirectProbes::MeasuredDead).await;
+    assert!(
+        result.is_err(),
+        "a channel-less peer whose own direct probes measured it dead must never clear the open-eligibility gate"
+    );
+    Ok(())
+}
+
+/// Lacking any direct-ping history is not the same as having measured one dead: a
+/// channel-less peer that has never been probed at all must still get the gate's
+/// neutral, unmeasured treatment, not the fallback's exclusion.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn opens_first_channel_to_a_peer_never_probed_at_all_despite_the_failed_loopback(
+    fixture: IntegrationFixture,
+) -> Result<()> {
+    first_channel_opens(&fixture, true, DirectProbes::NeverSent)
+        .await
+        .context("no probe history at all must not read as measured-dead")?;
     Ok(())
 }
