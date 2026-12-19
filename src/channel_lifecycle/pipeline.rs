@@ -146,6 +146,12 @@ enum LoopbackVerdict {
     Unroutable,
 }
 
+/// Mirrors `hopr_network_graph::weight::link::DEFAULT_UNMEASURED_LATENCY_SCORE`: the latency
+/// factor the graph itself applies to a link with confirmed delivery but no latency reading.
+/// The starvation fallback is in the same position -- a probe rate without a latency factor --
+/// and isn't worth a direct dependency on the graph crate for one constant.
+const FALLBACK_UNMEASURED_LATENCY_SCORE: f64 = 0.5;
+
 /// wxHOPR held by all open outgoing channels together.
 #[cfg(any(test, feature = "telemetry"))]
 fn total_channel_balance(open_channels: &[&ChannelEntry]) -> HoprBalance {
@@ -349,8 +355,14 @@ where
                         // apart from both: a channel-less peer with no probe history at all must
                         // not read as "measured dead" just because it's never had the chance to
                         // measure healthy.
+                        //
+                        // The probe rate alone has no latency term, unlike a normal combined
+                        // score, so a slow fallback-scored peer could otherwise outrank a faster
+                        // one in the same open-candidate ranking. Discounting it the same way the
+                        // graph discounts a link with confirmed delivery but no latency reading
+                        // keeps the two comparable.
                         let direct_score = e.immediate_qos().and_then(|qos| match qos.score() {
-                            Some(0.0) => qos.average_probe_rate(),
+                            Some(0.0) => probe_success_rate.map(|rate| rate * FALLBACK_UNMEASURED_LATENCY_SCORE),
                             other => other,
                         });
                         debug!(
