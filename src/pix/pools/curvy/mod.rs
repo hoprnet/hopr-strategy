@@ -868,6 +868,9 @@ fn adapter_error(error: &StrategyError) -> Option<&sdk::RsSdkCurvyAdapterError> 
 /// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
 /// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
 /// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
+///
+/// The journal keys its records by id. A caller must not use this for an id that occurs more than
+/// once in the batch: the journal cannot tell which entry its record belongs to.
 fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
     if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
         error: failure,
@@ -1732,7 +1735,8 @@ where
             // `is_out_of_funding` can tell exhaustion from any other fund-free failure
             // and the strategy can refund it.
             let error = StrategyError::other(error);
-            // The settled deposits turn into `Ok`. If all of them settled, nothing else would show the failure.
+            // The settled deposits turn into `Ok`, except an id repeated in a batch.
+            // If all of them settled, nothing else would show the failure.
             if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
                 error: failure,
                 settled,
@@ -2077,11 +2081,18 @@ where
         } else {
             self.allocate(batch).await
         };
+        let mut occurrences = std::collections::HashMap::<PixAddressId, usize>::new();
+        for (_, (id, ..)) in &valid {
+            *occurrences.entry(*id).or_default() += 1;
+        }
         for (index, (id, ..)) in valid {
             outcomes[index] = Some(match &result {
                 Ok(()) => Ok((id, ())),
                 // One allocation call fails for the whole chunk, so every item carries the same
-                // failure, except where the journal tells an item's own outcome apart.
+                // failure, except where the journal tells an item's own outcome apart. An id that
+                // occurs more than once keeps the whole failure: the journal keys its record by id
+                // and cannot tell the entries apart.
+                Err(error) if occurrences[&id] > 1 => Err(clone_error(error)),
                 Err(error) => batch_item_outcome(error, id),
             });
         }

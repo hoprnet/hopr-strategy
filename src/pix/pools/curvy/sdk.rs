@@ -3653,29 +3653,28 @@ where
 
     /// Wraps `error` with which of `ids` an earlier chunk settled and which no aggregation carried.
     /// Every allocation record is saved before its aggregation is submitted, and removed only when no attempt
-    /// can land any more, so an id with no record moved nothing. A store that cannot be read leaves `error` as
-    /// it is: ambiguous.
+    /// can land any more, so an id with no record moved nothing. A record that cannot be read is logged and
+    /// leaves its own id ambiguous, in neither list, while the others keep what their records say.
     fn with_batch_progress(&self, error: RsSdkCurvyAdapterError, ids: &[PixAddressId]) -> RsSdkCurvyAdapterError {
-        let progress = ids
-            .iter()
-            .try_fold((Vec::new(), Vec::new()), |(mut settled, mut unsubmitted), id| {
-                match self.store.allocation(&id_bytes(id))? {
-                    Some(record) if record.stage == StoredAllocationStage::Completed => settled.push(*id),
-                    Some(_) => {}
-                    None => unsubmitted.push(*id),
+        let (mut settled, mut unsubmitted) = (Vec::new(), Vec::new());
+        for id in ids {
+            match self.store.allocation(&id_bytes(id)) {
+                Ok(Some(record)) if record.stage == StoredAllocationStage::Completed => settled.push(*id),
+                Ok(Some(_)) => {}
+                Ok(None) => unsubmitted.push(*id),
+                Err(read_error) => {
+                    tracing::warn!(
+                        %read_error,
+                        allocation = ?id,
+                        "could not read an allocation record; it stays ambiguous"
+                    );
                 }
-                Ok::<_, RsSdkCurvyAdapterError>((settled, unsubmitted))
-            });
-        match progress {
-            Ok((settled, unsubmitted)) => RsSdkCurvyAdapterError::WithProgress {
-                error: Box::new(error),
-                settled,
-                unsubmitted,
-            },
-            Err(read_error) => {
-                tracing::warn!(%read_error, "could not read the allocation journal; the batch stays ambiguous");
-                error
             }
+        }
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(error),
+            settled,
+            unsubmitted,
         }
     }
 
@@ -10255,6 +10254,39 @@ mod tests {
         let error: crate::errors::StrategyError =
             crate::pix::pools::curvy::CurvyDepositPoolError::Adapter(error.into()).into();
         assert!(!error.moved_no_funds(), "{error}");
+        Ok(())
+    }
+
+    /// One unreadable record leaves its own id ambiguous and keeps what the other records say.
+    #[tokio::test]
+    async fn an_unreadable_record_leaves_only_its_own_id_ambiguous() -> anyhow::Result<()> {
+        let server = relayer::http_tests::Server::new(|_, _| None).await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = operator_adapter(&state, server.url.clone())?;
+        let key = scan_key("07", "0b")?;
+        let (a, b, c) = (fixture(1), fixture(2), fixture(3));
+        let mut record = StoredAllocation::new(a.deposit.id, &a.deposit.address, key, a.deposit.amount)?;
+        record.stage = StoredAllocationStage::Completed;
+        adapter.store.save_update(&adapter.state.lock(), &[record], &[])?;
+        {
+            let write = adapter.store.db.begin_write()?;
+            write
+                .open_table(SDK_ALLOCATIONS_TABLE)?
+                .insert(id_bytes(&b.deposit.id), b"not json".to_vec())?;
+            write.commit()?;
+        }
+        assert!(adapter.store.allocation(&id_bytes(&b.deposit.id)).is_err());
+
+        let ids = [a.deposit.id, b.deposit.id, c.deposit.id];
+        let error = adapter.with_batch_progress(RsSdkCurvyAdapterError::NoFunding { required: 10 }, &ids);
+        let RsSdkCurvyAdapterError::WithProgress {
+            settled, unsubmitted, ..
+        } = &error
+        else {
+            panic!("expected WithProgress, got {error:?}");
+        };
+        assert_eq!(settled, &[a.deposit.id]);
+        assert_eq!(unsubmitted, &[c.deposit.id]);
         Ok(())
     }
 

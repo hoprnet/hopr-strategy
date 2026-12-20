@@ -2753,6 +2753,57 @@ async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The journal keys its records by id, so an id more than once in a batch gets the whole failure,
+/// whether the journal lists it as settled or as unsubmitted, while the other items keep their own
+/// outcome.
+#[tokio::test]
+async fn a_repeated_id_in_a_failed_batch_keeps_the_whole_failure() -> anyhow::Result<()> {
+    let (repeated, single) = (pix_id(1), pix_id(2));
+    for repeated_settled in [true, false] {
+        let (settled, unsubmitted) = if repeated_settled {
+            (vec![repeated], vec![single])
+        } else {
+            (vec![single], vec![repeated])
+        };
+        let adapter = RecordingAdapter::consistent();
+        adapter
+            .allocate_failures
+            .lock()
+            .push_back(RsSdkCurvyAdapterError::WithProgress {
+                error: Box::new(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned())),
+                settled,
+                unsubmitted,
+            });
+        let harness = harness(adapter, Duration::from_secs(5)).await?;
+        let pool = &harness.pool;
+        let data = pool.generate_deposit_data(&repeated).await?;
+        let deposits = vec![
+            (repeated, *BjjKeypair::random().public(), ten(), data.clone()),
+            (repeated, *BjjKeypair::random().public(), ten(), data),
+            (
+                single,
+                *BjjKeypair::random().public(),
+                ten(),
+                pool.generate_deposit_data(&single).await?,
+            ),
+        ];
+
+        let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes[..2] {
+            let error = outcome.as_ref().unwrap_err();
+            assert!(!error.moved_no_funds(), "repeated settled={repeated_settled}: {error}");
+        }
+        if repeated_settled {
+            let error = outcomes[2].as_ref().unwrap_err();
+            assert!(error.moved_no_funds(), "{error}");
+        } else {
+            assert!(matches!(outcomes[2], Ok((id, ())) if id == single));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_notes_preserve_state_and_reconciliation_can_retry() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
