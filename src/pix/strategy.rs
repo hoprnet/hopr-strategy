@@ -1181,7 +1181,7 @@ where
     deposit_cancel: PixDepositCancel,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "strategy-pix-test"))]
 impl<D, N, K> PixStrategyInner<D, N, K>
 where
     D: DepositPool<K>,

@@ -15,7 +15,7 @@ debug
 **/mutants.out*/
 
 # wasm-pack
-bin/
+/bin/
 pkg/
 wasm-pack.log
 
