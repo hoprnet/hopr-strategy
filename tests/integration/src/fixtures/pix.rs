@@ -12,7 +12,7 @@ use futures::StreamExt;
 use hopr_api::{
     ChainKeypair,
     chain::{AccountSelector, ChainReadAccountOperations, ChainValues, PixDepositSecret},
-    node::{DepositDataCreated, NodeOnchainIdentity, PixAddressId, PixDepositData, PixEvent},
+    node::{DepositDataCreated, NodeOnchainIdentity, PixAddressId, PixDepositData, PixEvent, PixPoolId},
     types::{
         internal::prelude::HoprPseudonym,
         primitive::prelude::{Address, BytesRepresentable, HoprBalance, XDaiBalance},
@@ -230,10 +230,7 @@ pub fn pix_address_id(seed: u8, ssa_index: u32) -> PixAddressId {
 ///
 /// The id must match the event's own, which is why it is a parameter rather than generated here.
 pub fn pool_deposit_data(id: PixAddressId) -> PixDepositData {
-    PixDepositData {
-        id,
-        data: DEPOSIT_MARKER_PAYLOAD.into(),
-    }
+    PixDepositData::new(PixPoolId::ORIGINAL, id, DEPOSIT_MARKER_PAYLOAD)
 }
 
 /// Creates the channel the Exit hands the strategy through

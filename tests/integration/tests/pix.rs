@@ -5,7 +5,7 @@ use futures::{StreamExt, channel::mpsc};
 use hopr_api::{
     node::{
         DepositUpdated, PixAddressId, PixDepositAddressReceived, PixDepositDataRequest, PixEvent, PixNewDepositAddress,
-        PixPrivateKeyRecovered,
+        PixPoolId, PixPrivateKeyRecovered,
     },
     types::primitive::prelude::{Address, HoprBalance, XDaiBalance},
 };
@@ -83,12 +83,12 @@ async fn deposits_to_new_deposit_address(fixture: IntegrationFixture) -> Result<
     let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
 
     let id = pix_address_id(0x11, 1);
-    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress {
+    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress::new(
         id,
-        address: deposit.address.into(),
+        deposit.address.into(),
         quota,
-        deposit_data: pool_deposit_data(id),
-    }));
+        pool_deposit_data(id),
+    )));
 
     let deposited = scenario
         .await_hopr_balance(
@@ -135,12 +135,12 @@ async fn skips_deposit_exceeding_max_ssa_allocation(fixture: IntegrationFixture)
     let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
 
     let id = pix_address_id(0x22, 1);
-    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress {
+    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress::new(
         id,
-        address: deposit.address.into(),
-        quota: 10,
-        deposit_data: pool_deposit_data(id),
-    }));
+        deposit.address.into(),
+        10,
+        pool_deposit_data(id),
+    )));
 
     scenario
         .assert_hopr_balance_never(
@@ -190,13 +190,13 @@ async fn notifies_when_deposit_arrives(fixture: IntegrationFixture) -> Result<()
 
     let id = pix_address_id(0x33, 1);
     let (notifier, mut notifications) = deposit_notifier();
-    scenario.inject(PixEvent::DepositAddressReceived(PixDepositAddressReceived {
+    scenario.inject(PixEvent::DepositAddressReceived(PixDepositAddressReceived::new(
         id,
-        address: deposit.address.into(),
+        deposit.address.into(),
         quota,
-        deposit_updated: notifier,
-        deposit_data: pool_deposit_data(id),
-    }));
+        pool_deposit_data(id),
+        notifier,
+    )));
 
     let (notified_id, notified_balance) = tokio::time::timeout(timeouts.action, notifications.next())
         .await
@@ -242,10 +242,11 @@ async fn sweeps_recovered_deposit_to_safe(fixture: IntegrationFixture) -> Result
     )?;
     let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
 
-    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
-        id: pix_address_id(0x44, 1),
-        secret: deposit_secret(&deposit)?,
-    }));
+    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        PixPoolId::ORIGINAL,
+        pix_address_id(0x44, 1),
+        deposit_secret(&deposit)?,
+    )));
 
     scenario
         .await_hopr_balance(
@@ -301,12 +302,12 @@ async fn retries_a_deposit_refused_while_the_safe_was_empty(fixture: Integration
     let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
 
     let id = pix_address_id(0x11, 1);
-    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress {
+    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress::new(
         id,
-        address: deposit.address.into(),
+        deposit.address.into(),
         quota,
-        deposit_data: pool_deposit_data(id),
-    }));
+        pool_deposit_data(id),
+    )));
     scenario
         .assert_hopr_balance_never(
             deposit.address,
@@ -316,10 +317,11 @@ async fn retries_a_deposit_refused_while_the_safe_was_empty(fixture: Integration
         )
         .await?;
 
-    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
-        id: pix_address_id(0x44, 1),
-        secret: deposit_secret(&refill)?,
-    }));
+    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        PixPoolId::ORIGINAL,
+        pix_address_id(0x44, 1),
+        deposit_secret(&refill)?,
+    )));
 
     let deposited = scenario
         .await_hopr_balance(
@@ -382,10 +384,11 @@ async fn tops_up_sweep_gas_from_the_node_before_sweeping(fixture: IntegrationFix
     )?;
     let handle = StrategyTask::spawn_logged(async move { strategy.run().await });
 
-    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
-        id: pix_address_id(0x55, 1),
-        secret: deposit_secret(&deposit)?,
-    }));
+    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        PixPoolId::ORIGINAL,
+        pix_address_id(0x55, 1),
+        deposit_secret(&deposit)?,
+    )));
 
     scenario
         .await_hopr_balance(
@@ -458,21 +461,21 @@ async fn completes_deposit_notification_and_withdrawal_roundtrip(fixture: Integr
 
     // 1. Exit side starts tracking an address that is still empty.
     let (notifier, mut notifications) = deposit_notifier();
-    scenario.inject(PixEvent::DepositAddressReceived(PixDepositAddressReceived {
+    scenario.inject(PixEvent::DepositAddressReceived(PixDepositAddressReceived::new(
         id,
-        address: deposit.address.into(),
+        deposit.address.into(),
         quota,
-        deposit_updated: notifier,
-        deposit_data: pool_deposit_data(id),
-    }));
+        pool_deposit_data(id),
+        notifier,
+    )));
 
     // 2. Entry side funds the very same address.
-    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress {
+    scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress::new(
         id,
-        address: deposit.address.into(),
+        deposit.address.into(),
         quota,
-        deposit_data: pool_deposit_data(id),
-    }));
+        pool_deposit_data(id),
+    )));
 
     let deposited = scenario
         .await_hopr_balance(
@@ -495,10 +498,11 @@ async fn completes_deposit_notification_and_withdrawal_roundtrip(fixture: Integr
     assert_eq!(notified_balance, target);
 
     // 4. The Exit recovers the key and 5. sweeps the deposit into its Safe.
-    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
+    scenario.inject(PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        PixPoolId::ORIGINAL,
         id,
-        secret: deposit_secret(&deposit)?,
-    }));
+        deposit_secret(&deposit)?,
+    )));
 
     scenario
         .await_hopr_balance(
@@ -549,10 +553,11 @@ async fn generates_deposit_data_for_every_requested_allocation(fixture: Integrat
     let requested = vec![pix_address_id(0x66, 1), pix_address_id(0x66, 2)];
     let (created, mut payloads) = deposit_data_channel();
 
-    scenario.inject(PixEvent::DepositDataRequest(PixDepositDataRequest {
-        deposit_ids: requested.clone(),
-        deposit_data_created: created,
-    }));
+    scenario.inject(PixEvent::DepositDataRequest(PixDepositDataRequest::new(
+        PixPoolId::ORIGINAL,
+        requested.clone(),
+        created,
+    )));
 
     for expected in &requested {
         let payload = tokio::time::timeout(timeouts.action, payloads.next())

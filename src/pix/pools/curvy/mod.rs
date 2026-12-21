@@ -132,7 +132,7 @@ use hopr_api::{
         BatchOutcomes, ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
         SubmissionFailure,
     },
-    node::{HasChainApi, PixAddressId, PixDepositData},
+    node::{HasChainApi, PixAddressId, PixDepositData, PixPoolId},
     types::{
         chain::prelude::Erc777Payload,
         crypto::prelude::{
@@ -611,10 +611,7 @@ impl TryFrom<CurvyDepositData> for PixDepositData {
 
     fn try_from(value: CurvyDepositData) -> Result<Self, Self::Error> {
         let bytes: [u8; CURVY_SCAN_PUBLIC_KEY_SIZE] = value.scan_key.into();
-        Ok(Self {
-            id: value.id,
-            data: bytes.into(),
-        })
+        Ok(Self::new(PixPoolId::ORIGINAL, value.id, bytes))
     }
 }
 
@@ -1940,6 +1937,11 @@ where
     type Error = StrategyError;
     type PoolDepositData = CurvyDepositData;
     type Receipt = ();
+
+    // This strategy runs a single Curvy pool per node; there is no registry of several yet.
+    fn pool_id(&self) -> PixPoolId {
+        PixPoolId::ORIGINAL
+    }
 
     /// Mints the allocation's scan identity and persists its secret **before** returning the
     /// public half. Idempotent: asking twice for one allocation returns the same identity.
