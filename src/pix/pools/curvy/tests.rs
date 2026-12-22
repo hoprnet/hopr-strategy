@@ -2753,6 +2753,57 @@ async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The journal keys its records by id, so an id more than once in a batch gets the whole failure,
+/// whether the journal lists it as settled or as unsubmitted, while the other items keep their own
+/// outcome.
+#[tokio::test]
+async fn a_repeated_id_in_a_failed_batch_keeps_the_whole_failure() -> anyhow::Result<()> {
+    let (repeated, single) = (pix_id(1), pix_id(2));
+    for repeated_settled in [true, false] {
+        let (settled, unsubmitted) = if repeated_settled {
+            (vec![repeated], vec![single])
+        } else {
+            (vec![single], vec![repeated])
+        };
+        let adapter = RecordingAdapter::consistent();
+        adapter
+            .allocate_failures
+            .lock()
+            .push_back(RsSdkCurvyAdapterError::WithProgress {
+                error: Box::new(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned())),
+                settled,
+                unsubmitted,
+            });
+        let harness = harness(adapter, Duration::from_secs(5)).await?;
+        let pool = &harness.pool;
+        let data = pool.generate_deposit_data(&repeated).await?;
+        let deposits = vec![
+            (repeated, *BjjKeypair::random().public(), ten(), data.clone()),
+            (repeated, *BjjKeypair::random().public(), ten(), data),
+            (
+                single,
+                *BjjKeypair::random().public(),
+                ten(),
+                pool.generate_deposit_data(&single).await?,
+            ),
+        ];
+
+        let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes[..2] {
+            let error = outcome.as_ref().unwrap_err();
+            assert!(!error.moved_no_funds(), "repeated settled={repeated_settled}: {error}");
+        }
+        if repeated_settled {
+            let error = outcomes[2].as_ref().unwrap_err();
+            assert!(error.moved_no_funds(), "{error}");
+        } else {
+            assert!(matches!(outcomes[2], Ok((id, ())) if id == single));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_notes_preserve_state_and_reconciliation_can_retry() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
@@ -2997,6 +3048,58 @@ async fn pool_transfer_from_the_funding_allocates() -> anyhow::Result<()> {
         &[(dst_id, dst, *data.scan_key(), ten())]
     );
     assert_eq!(harness.adapter.funded.lock().len(), 1);
+    Ok(())
+}
+
+/// A transfer is a batch of one: when its allocation fails behind progress, the journal places the deposit, and any
+/// other failure comes back as it is, typed.
+#[tokio::test]
+async fn a_single_deposit_follows_the_progress_of_its_failed_allocation() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    pool.fund(HoprBalance::new_base(30)).await?;
+    let dst_id = pix_id(2);
+    let dst = *BjjKeypair::random().public();
+    let data = pool.generate_deposit_data(&dst_id).await?;
+    let transfer = || pool.pool_transfer(PoolTransferSource::Funding, &dst_id, dst, data.clone(), Some(ten()));
+    let progress = |settled: Vec<PixAddressId>, unsubmitted: Vec<PixAddressId>| RsSdkCurvyAdapterError::WithProgress {
+        error: Box::new(RsSdkCurvyAdapterError::NoFunding { required: 10 }),
+        settled,
+        unsubmitted,
+    };
+
+    // Settled by an earlier run: paid.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![dst_id], vec![]));
+    transfer().await?;
+
+    // Not carried by any aggregation: fund-free, with the failure's meaning.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![], vec![dst_id]));
+    let error = transfer().await.unwrap_err();
+    assert!(error.moved_no_funds(), "{error}");
+    assert!(super::is_out_of_funding(&error), "{error}");
+
+    // Any other failure is not rebuilt.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned()));
+    let error = transfer().await.unwrap_err();
+    assert!(
+        matches!(
+            super::adapter_error(&error),
+            Some(RsSdkCurvyAdapterError::InvalidValue(text)) if text == "typed"
+        ),
+        "{error:?}"
+    );
     Ok(())
 }
 
