@@ -4033,7 +4033,64 @@ async fn the_blokli_dns_override_reaches_both_blokli_clients() -> anyhow::Result
             index.0.config().dns_override,
             addr.map(|addr| blokli_client::BlokliDnsOverride { ip: addr.ip(), port })
         );
-        assert_eq!(pool.adapter.blokli_http.is_some(), addr.is_some());
+    }
+    Ok(())
+}
+
+/// The interface binds every client the pool builds itself: an unknown one fails each request
+/// before it leaves, and without one the same requests reach the server.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn the_interface_reaches_every_client_the_pool_builds() -> anyhow::Result<()> {
+    use super::relayer::http_tests::Server;
+
+    let server = Server::new(|_, _| Some((200, serde_json::json!({"data": {"feeCollector": null}})))).await;
+    let port = server.url.port().expect("a test server port");
+    for interface in [None, Some("pix-test-none0")] {
+        let state = tempfile::tempdir()?;
+        let cfg: CurvyDepositPoolConfig = serde_json::from_value(serde_json::json!({
+            "blokli_url": format!("http://blokli.invalid:{port}/"),
+            "blokli_dns_override": "127.0.0.1:0",
+            "interface": interface,
+            "relayer_url": server.url.as_str(),
+            "state_path": state.path().join("curvy.redb"),
+            "token": 2,
+        }))?;
+        assert_eq!(cfg.interface.as_deref(), interface);
+        let pool = CurvyDepositPool::new(test_node().await?, cfg, TEST_PASSWORD)?;
+        let bound = interface.is_some();
+
+        let blokli = pool
+            .adapter
+            .blokli_http
+            .as_ref()
+            .expect("the pool builds the chain's client");
+        let blokli_sent = blokli.get(format!("http://blokli.invalid:{port}/")).send().await;
+        assert_eq!(
+            blokli_sent.is_err(),
+            bound,
+            "SDK Blokli chain, {interface:?}: {blokli_sent:?}"
+        );
+
+        let indexer = pool
+            .adapter
+            .indexer_http
+            .as_ref()
+            .expect("the pool builds the indexer's client");
+        let indexer_sent = indexer.get(server.url.clone()).send().await;
+        assert_eq!(
+            indexer_sent.is_err(),
+            bound,
+            "Curvy indexer, {interface:?}: {indexer_sent:?}"
+        );
+
+        let relay = pool.adapter.relay.as_ref().expect("relayed submission is the default");
+        let relay_sent = relay.protocol().await;
+        assert_eq!(
+            relay_sent.is_err(),
+            bound,
+            "Curvy relayer, {interface:?}: {relay_sent:?}"
+        );
     }
     Ok(())
 }
