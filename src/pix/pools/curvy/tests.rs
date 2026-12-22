@@ -4042,9 +4042,20 @@ async fn the_blokli_dns_override_reaches_both_blokli_clients() -> anyhow::Result
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn the_interface_reaches_every_client_the_pool_builds() -> anyhow::Result<()> {
+    use blokli_client::api::BlokliQueryClient;
+
     use super::relayer::http_tests::Server;
 
-    let server = Server::new(|_, _| Some((200, serde_json::json!({"data": {"feeCollector": null}})))).await;
+    let server = Server::new(|path, _| {
+        let blokli_asked = path.ends_with("graphql");
+        let body = if blokli_asked {
+            serde_json::json!({"data": {"version": "0.19.1"}})
+        } else {
+            serde_json::json!({"data": {"feeCollector": null}})
+        };
+        Some((200, body))
+    })
+    .await;
     let port = server.url.port().expect("a test server port");
     for interface in [None, Some("pix-test-none0")] {
         let state = tempfile::tempdir()?;
@@ -4059,6 +4070,16 @@ async fn the_interface_reaches_every_client_the_pool_builds() -> anyhow::Result<
         assert_eq!(cfg.interface.as_deref(), interface);
         let pool = CurvyDepositPool::new(test_node().await?, cfg, TEST_PASSWORD)?;
         let bound = interface.is_some();
+
+        let super::NoteIndex::Blokli(index) = pool.index.as_ref() else {
+            panic!("the default note source is Blokli");
+        };
+        let pool_blokli_sent = index.0.query_version().await;
+        assert_eq!(
+            pool_blokli_sent.is_err(),
+            bound,
+            "pool Blokli client, {interface:?}: {pool_blokli_sent:?}"
+        );
 
         let blokli = pool
             .adapter

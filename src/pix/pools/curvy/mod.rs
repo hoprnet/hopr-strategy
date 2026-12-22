@@ -429,8 +429,8 @@ pub struct CurvyDepositPoolConfig {
     pub blokli_dns_override: Option<std::net::SocketAddr>,
 
     /// The network interface the HTTP clients the pool builds itself are bound to, e.g. `en0`,
-    /// for an embedder whose tunnel owns the default route: the SDK's Blokli chain and the
-    /// Curvy relayer and indexer. A client given to [`CurvyDepositPool::with_http_client`] keeps
+    /// for an embedder whose tunnel owns the default route: both Blokli clients and the Curvy
+    /// relayer and indexer. A client given to [`CurvyDepositPool::with_http_client`] keeps
     /// its own transport. Default: `None`, the routing table picks the interface.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(default)]
@@ -1403,6 +1403,8 @@ where
                     ip: addr.ip(),
                     port: Some(addr.port()).filter(|&port| port != 0),
                 }),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                interface: cfg.interface.clone(),
                 ..Default::default()
             },
         ));
