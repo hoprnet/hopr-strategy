@@ -56,8 +56,8 @@ in flight.
 ```
 
 By default both values follow the ticket economics. When the strategy starts it reads the minimum ticket price and winning probability and
-sets `allowance_amount` to 750 single-hop ticket face values (a face value is `ticket_price / win_prob`; 750 = 3 hops × 50 channels × 5 tickets), and
-`min_allowance_threshold` to a tenth of that. To use fixed values instead, set both:
+sets `allowance_amount` to 750 single-hop ticket face values (a face value is `ticket_price / win_prob`; 750 = 3 hops × 50 channels × 5
+tickets), and `min_allowance_threshold` to a tenth of that. To use fixed values instead, set both:
 
 ```yaml
 - AutoApproval:
