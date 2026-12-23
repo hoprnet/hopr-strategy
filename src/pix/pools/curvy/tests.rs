@@ -4067,7 +4067,9 @@ async fn an_exit_that_self_submits_withdrawals_needs_the_operator_key() -> anyho
         token: Some(2),
         ..Default::default()
     };
-    let error = match CurvyDepositPool::new(test_node().await?, cfg, TEST_PASSWORD) {
+    // `build` with an empty lookup, not `new`: an exported `HOPRD_CURVY_WITHDRAWAL_SUBMISSION`
+    // would otherwise flip the mode and this test would pass for the wrong reason, or fail.
+    let error = match CurvyDepositPool::build(test_node().await?, cfg, TEST_PASSWORD, None, |_| None) {
         Ok(_) => panic!("a self-submitted withdrawal without the operator key must be refused"),
         Err(error) => error,
     };

@@ -189,6 +189,28 @@ fn validate_min_1sec(duration: &Duration) -> std::result::Result<(), validator::
     Ok(())
 }
 
+/// The longest a deferral duration may be: a year.
+///
+/// The upper bound is not cosmetic. Every deadline is an instant plus one of these durations, and
+/// an instant has no room for `Duration::from_secs(u64::MAX)`; the addition panics, and it is done
+/// on the event loop the first time a key is held.
+const MAX_DEFERRAL_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Bounds one [`SweepGasDeferral`] duration: at least a second, at most a year.
+fn validate_deferral_duration(duration: &Duration) -> std::result::Result<(), validator::ValidationError> {
+    validate_min_1sec(duration)?;
+    if *duration > MAX_DEFERRAL_DURATION {
+        return Err(
+            validator::ValidationError::new("must be at most 365 days").with_message(
+                "must be at most 365 days: a longer deferral holds a sweep indefinitely, and one near the clock's \
+                 limit overflows the deadline arithmetic"
+                    .into(),
+            ),
+        );
+    }
+    Ok(())
+}
+
 fn default_deposit_buffer_period() -> Duration {
     Duration::from_millis(500)
 }
@@ -445,9 +467,9 @@ pub struct PixStrategyConfig {
     /// Needs [`Self::pix_recovery_db_path`]: a held-back key lives only in memory, so a restart
     /// while the buffer waits would lose the only means of moving those funds.
     ///
-    /// Startup replay is the exception: [`replay_pending_recoveries`] sweeps every persisted key
-    /// immediately, whatever gas costs, so a restart never adds a wait to keys that have already
-    /// waited — including the ones an earlier run failed to sweep.
+    /// Startup replay is the exception: the replay of the recovery store at startup sweeps every
+    /// persisted key immediately, whatever gas costs, so a restart never adds a wait to keys that
+    /// have already waited — including the ones an earlier run failed to sweep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub sweep_gas_deferral: Option<SweepGasDeferral>,
@@ -466,7 +488,7 @@ pub struct PixStrategyConfig {
 /// rather than at the next recheck. A read that does not answer within one recheck counts as
 /// unknown, so a hung endpoint flushes rather than holding funds.
 ///
-/// Shutdown always flushes everything. So does [`replay_pending_recoveries`] at startup: persisted
+/// Shutdown always flushes everything. So does the startup replay of the recovery store: persisted
 /// keys, including the ones an earlier run failed to sweep, go out at once whatever the price. The
 /// deferral is for sweeps that arrive while the node runs, not for a restart's backlog.
 ///
@@ -488,9 +510,9 @@ pub struct SweepGasDeferral {
     #[validate(range(min = 1))]
     pub max_gas_price_gwei: u64,
     /// How long the oldest buffered key may wait before its sweep goes out whatever gas costs.
-    /// Default: 30 min.
+    /// Default: 30 min; at most 365 days.
     #[serde(with = "humantime_serde", default = "default_max_deferral")]
-    #[validate(custom(function = "validate_min_1sec"))]
+    #[validate(custom(function = "validate_deferral_duration"))]
     pub max_deferral: Duration,
     /// How many keys may be held back at once. Default: 10.
     ///
@@ -500,9 +522,9 @@ pub struct SweepGasDeferral {
     #[serde(default = "default_max_batch")]
     #[validate(range(min = 1, max = 1000))]
     pub max_batch: usize,
-    /// How often the gas price is re-read while a sweep waits. Default: 60 s.
+    /// How often the gas price is re-read while a sweep waits. Default: 60 s; at most 365 days.
     #[serde(with = "humantime_serde", default = "default_deferral_recheck_period")]
-    #[validate(custom(function = "validate_min_1sec"))]
+    #[validate(custom(function = "validate_deferral_duration"))]
     pub recheck_period: Duration,
 }
 
@@ -4558,6 +4580,18 @@ mod tests {
             (
                 r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_batch":1001}}"#,
                 "the batch limit is bounded",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"366d"}}"#,
+                "a deferral longer than a year is refused",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"18446744073709551615s"}}"#,
+                "the largest duration a `u64` can name is refused: its deadline would overflow the clock",
+            ),
+            (
+                r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral":"366d","recheck_period":"366d"}}"#,
+                "a recheck longer than a year is refused",
             ),
             (
                 r#"{"sweep_gas_deferral":{"max_gas_price_gwei":30,"max_deferral_seconds":10}}"#,
