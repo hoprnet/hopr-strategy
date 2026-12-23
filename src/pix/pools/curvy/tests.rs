@@ -1706,20 +1706,23 @@ fn a_store_without_replay_floors_replays_from_genesis() -> anyhow::Result<()> {
 fn deposit_data_round_trips_through_the_wire_form() -> anyhow::Result<()> {
     let id = pix_id(1);
     let secret = scan_secret("07", "08")?;
-    let data = CurvyDepositData::new(id, secret.public());
+    let pool = PixPoolId::new(7);
+    let data = CurvyDepositData::new(pool, id, secret.public());
 
     let wire: PixDepositData = data.clone().try_into()?;
+    assert_eq!(wire.pool, pool, "the payload names the pool that generated it");
     assert_eq!(wire.id, id);
     assert_eq!(wire.data.len(), 65);
 
     let back = CurvyDepositData::try_from(wire)?;
     assert_eq!(back, data);
+    assert_eq!(back.pool(), pool);
     assert_eq!(back.scan_key(), &secret.public());
 
     // Not a scan identity: refused at the boundary, before any pool logic runs.
     let garbage = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![7u8; 65]);
     assert!(CurvyDepositData::try_from(garbage).is_err());
-    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Box::<[u8]>::default());
+    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Vec::new());
     assert!(CurvyDepositData::try_from(empty).is_err());
     Ok(())
 }
@@ -2675,6 +2678,94 @@ async fn mismatched_deposit_data_is_refused_before_anything_moves() -> anyhow::R
     assert!(result.is_err());
     assert!(harness.adapter.funded.lock().is_empty());
     assert!(harness.adapter.allocations.lock().is_empty());
+    Ok(())
+}
+
+/// A payload another pool generated is refused before anything moves, alone or in a batch, and
+/// gives its spend budget back.
+#[tokio::test]
+async fn deposit_data_of_another_pool_is_refused_before_anything_moves() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let id = pix_id(1);
+    let own = pool.generate_deposit_data(&id).await?;
+    assert_eq!(own.pool(), pool.pool_id(), "a pool's payload names its own id");
+    let foreign = CurvyDepositData::new(PixPoolId::new(7), id, *own.scan_key());
+
+    let error = pool
+        .deposit_funds_to(&id, BjjKeypair::random().public(), ten(), foreign.clone())
+        .await
+        .expect_err("a single deposit with another pool's payload must be refused");
+    assert!(error.moved_no_funds(), "{error}");
+
+    let outcomes = pool
+        .deposit_funds_to_multiple(&[(id, *BjjKeypair::random().public(), ten(), foreign)])
+        .await?;
+    let error = outcomes[0].as_ref().expect_err("the batch item must be refused");
+    assert!(error.moved_no_funds(), "{error}");
+
+    assert!(harness.adapter.funded.lock().is_empty());
+    assert!(harness.adapter.allocations.lock().is_empty());
+    Ok(())
+}
+
+/// Two Curvy pools of one node must not share a state file, and the original pool keeps its name.
+#[test]
+fn the_default_state_file_is_per_pool() {
+    let node = Address::from([0x11u8; 20]);
+    assert_eq!(
+        super::default_state_path(&node, PixPoolId::ORIGINAL),
+        std::path::PathBuf::from(format!("curvy-pix-{node}.redb"))
+    );
+    assert_eq!(
+        super::default_state_path(&node, PixPoolId::new(7)),
+        std::path::PathBuf::from(format!("curvy-pix-{node}-pool-7.redb"))
+    );
+}
+
+/// A pool reads the override named for it first, and the shared one only when it has none.
+#[test]
+fn a_pools_own_override_wins_over_the_shared_one() -> anyhow::Result<()> {
+    let env = |name: &str| {
+        match name {
+            "HOPRD_CURVY_SUBMISSION" => Some("operator"),
+            "HOPRD_CURVY_RELAYER_URL" => Some("https://shared.example/"),
+            "HOPRD_CURVY_RELAYER_URL_POOL_7" => Some("https://seventh.example/"),
+            "HOPRD_CURVY_TOKEN_POOL_7" => Some("5"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let mut original = CurvyDepositPoolConfig::default();
+    super::apply_env_overrides(&mut original, env)?;
+    let mut seventh = CurvyDepositPoolConfig {
+        pool_id: PixPoolId::new(7),
+        ..Default::default()
+    };
+    super::apply_env_overrides(&mut seventh, env)?;
+
+    assert_eq!(original.submission, super::CurvySubmission::Operator);
+    assert_eq!(
+        seventh.submission,
+        super::CurvySubmission::Operator,
+        "no variable of its own"
+    );
+    assert_eq!(
+        original.relayer_url.as_ref().map(|url| url.as_str()),
+        Some("https://shared.example/")
+    );
+    assert_eq!(
+        seventh.relayer_url.as_ref().map(|url| url.as_str()),
+        Some("https://seventh.example/")
+    );
+    assert_eq!(original.token, None, "another pool's variable is not read");
+    assert_eq!(seventh.token, Some(5));
+
+    let error = super::apply_env_overrides(&mut seventh, |name| {
+        (name == "HOPRD_CURVY_TOKEN_POOL_7").then(|| "not a number".to_owned())
+    })
+    .expect_err("an unreadable override must be refused");
+    assert!(error.to_string().contains("HOPRD_CURVY_TOKEN_POOL_7"), "{error}");
     Ok(())
 }
 

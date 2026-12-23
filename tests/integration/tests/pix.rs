@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use futures::{StreamExt, channel::mpsc};
 use hopr_api::{
     node::{
-        DepositUpdated, PixAddressId, PixDepositAddressReceived, PixDepositDataRequest, PixEvent, PixNewDepositAddress,
-        PixPoolId, PixPrivateKeyRecovered,
+        DepositUpdated, PixAddressId, PixDepositAddressReceived, PixDepositData, PixDepositDataRequest, PixEvent,
+        PixNewDepositAddress, PixPoolId, PixPrivateKeyRecovered,
     },
     types::primitive::prelude::{Address, HoprBalance, XDaiBalance},
 };
@@ -574,5 +574,90 @@ async fn generates_deposit_data_for_every_requested_allocation(fixture: Integrat
 
     assert!(!handle.is_finished(), "pix strategy exited unexpectedly");
     handle.stop().await;
+    Ok(())
+}
+
+/// A node that serves two pools runs one strategy per pool, and every strategy sees every event.
+/// Only the strategy of the pool an event names may act on it, which here shows as each deposit
+/// being paid once, at its own pool's price.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn each_pool_is_served_by_its_own_strategy(fixture: IntegrationFixture) -> Result<()> {
+    let timeouts = fixture.timeouts();
+    let [node, in_original, in_second] = fixture.claim_accounts::<3>();
+
+    let scenario = fixture
+        .open_pix_scenario(&node, PixScenarioOpts::new(&[in_original.address, in_second.address])?)
+        .await?;
+
+    let second = PixPoolId::new(7);
+    let quota = 10u64;
+    let price_in = |pool: PixPoolId| HoprBalance::new_base(if pool == second { 3u32 } else { 1u32 });
+
+    let mut handles = Vec::new();
+    for pool in [PixPoolId::ORIGINAL, second] {
+        let mut strategy = PixStrategy::new(pix_config(price_in(pool), HoprBalance::new_base(100u32)))
+            .build_non_anonymous_with_client::<_, Address, _>(
+                scenario.node.clone(),
+                scenario.node_key.clone(),
+                NonAnonymousDepositPoolConfig {
+                    pool_id: pool,
+                    ..pool_config(Duration::from_secs(60))
+                },
+                scenario.connector.client(),
+            )?;
+        handles.push(StrategyTask::spawn_logged(async move { strategy.run().await }));
+    }
+    // An event injected before a strategy listens would not reach it.
+    tokio::time::timeout(timeouts.action, async {
+        while scenario.node.subscriber_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("both strategies must subscribe to the node's events")?;
+
+    let safe_before = scenario.hopr_balance(scenario.safe_addr).await?;
+    let deposits = [(PixPoolId::ORIGINAL, &in_original, 0x61), (second, &in_second, 0x62)];
+    for (pool, deposit, seed) in deposits {
+        let id = pix_address_id(seed, 1);
+        scenario.inject(PixEvent::NewDepositAddress(PixNewDepositAddress::new(
+            id,
+            deposit.address.into(),
+            quota,
+            PixDepositData::new(pool, id, DEPOSIT_MARKER_PAYLOAD),
+        )));
+
+        let target = price_in(pool) * quota;
+        let deposited = scenario
+            .await_hopr_balance(
+                deposit.address,
+                timeouts.action,
+                "deposit address funded by the strategy of its pool",
+                |balance| !balance.is_zero(),
+            )
+            .await
+            .with_context(|| format!("no strategy funded the deposit of pool {pool}"))?;
+        assert_eq!(
+            deposited, target,
+            "a deposit in pool {pool} is paid at that pool's price"
+        );
+        scenario
+            .assert_hopr_balance_never(
+                deposit.address,
+                timeouts.stable,
+                "a deposit paid a second time by the other pool's strategy",
+                move |balance| *balance != target,
+            )
+            .await?;
+    }
+
+    let paid = price_in(PixPoolId::ORIGINAL) * quota + price_in(second) * quota;
+    assert_eq!(scenario.hopr_balance(scenario.safe_addr).await?, safe_before - paid);
+
+    for handle in handles {
+        assert!(!handle.is_finished(), "pix strategy exited unexpectedly");
+        handle.stop().await;
+    }
     Ok(())
 }

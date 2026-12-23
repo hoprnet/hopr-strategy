@@ -20,6 +20,10 @@
 //! `DepositDataRequest` is *not* debounced: the Exit is blocked on the event's channel before it
 //! can send its PIX request at all, so it is answered as it arrives.
 //!
+//! Every event names the deposit pool of its Session, and a strategy acts only on the events of
+//! its own pool ([`DepositPool::pool_id`](hopr_api::chain::DepositPool::pool_id)). A node that
+//! serves several pools runs one strategy per pool, each with its own configuration.
+//!
 //! ## Where the boundary sits
 //!
 //! The strategy never retries a pool call. `DepositPool` makes reliability the implementation's
@@ -93,6 +97,7 @@
 
 pub mod pools;
 pub mod recovery_store;
+pub mod registry;
 mod store;
 pub mod strategy;
 
@@ -100,8 +105,8 @@ use hopr_api::node::{PixAddressId, PixDepositData, PixPoolId};
 
 use crate::errors::StrategyError;
 
-/// An example [`PoolDepositData`](hopr_api::chain::DepositPool::PoolDepositData): the allocation id
-/// plus an uninterpreted byte string.
+/// An example [`PoolDepositData`](hopr_api::chain::DepositPool::PoolDepositData): the pool and
+/// allocation ids plus an uninterpreted byte string.
 ///
 /// **Not a production type.** It is the payload of `pools::plain::NonAnonymousDepositPool` — itself a
 /// development-and-testing pool — and it exists mainly to show what the associated type has to look
@@ -112,12 +117,11 @@ use crate::errors::StrategyError;
 ///
 /// The one case where reaching for it is reasonable in a pool of your own is the *empty* one, via
 /// [`for_id`](Self::for_id) — a pool with no side-channel payload at all still cannot use `()`. The
-/// associated type must round-trip through [`PixDepositData`] in both directions. `PixDepositData`
-/// carries a pool id, an allocation id and the bytes, but every pool here is `PixPoolId::ORIGINAL`
-/// by construction, so only the allocation id needs keeping to produce one back; the conversion is
-/// on the payload type rather than on the pool, so that id has to be kept somewhere. `PixDepositData`
-/// is not optional on the events either, so "nothing to carry" is spelled as empty bytes rather than
-/// as an absent payload.
+/// associated type must round-trip through [`PixDepositData`] in both directions, and
+/// `PixDepositData` names the pool and the allocation next to the bytes. Producing one back
+/// therefore needs both ids, and the conversion is on the payload type rather than on the pool, so
+/// they have to be kept somewhere. `PixDepositData` is not optional on the events either, so "nothing to
+/// carry" is spelled as empty bytes rather than as an absent payload.
 ///
 /// What any bytes *mean* is the receiving pool's business, so no meaning is imposed here: a pool
 /// that requires a particular payload checks for it itself, where the payload reaches it — see
@@ -136,7 +140,7 @@ use crate::errors::StrategyError;
 /// use std::num::NonZeroU32;
 ///
 /// use hopr_api::{
-///     node::{PixAddressId, PixDepositData},
+///     node::{PixAddressId, PixDepositData, PixPoolId},
 ///     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
 /// };
 /// use hopr_strategy::pix::ByteDepositData;
@@ -147,7 +151,8 @@ use crate::errors::StrategyError;
 ///     NonZeroU32::new(1).expect("non-zero"),
 /// );
 ///
-/// let wire: PixDepositData = ByteDepositData::for_id(id).try_into()?;
+/// let wire: PixDepositData = ByteDepositData::for_id(PixPoolId::ORIGINAL, id).try_into()?;
+/// assert_eq!(wire.pool, PixPoolId::ORIGINAL);
 /// assert_eq!(wire.id, id);
 /// assert!(wire.is_empty());
 /// # Ok(()) }
@@ -170,22 +175,25 @@ use crate::errors::StrategyError;
 ///     &HoprPseudonym::from([0xbb; HoprPseudonym::SIZE]),
 ///     NonZeroU32::new(1).expect("non-zero"),
 /// );
+/// let pool = PixPoolId::new(7);
 ///
-/// let received = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![0xde, 0xad]);
+/// let received = PixDepositData::new(pool, id, vec![0xde, 0xad]);
 ///
 /// let payload = ByteDepositData::try_from(received)?;
+/// assert_eq!(payload.pool(), pool);
 /// assert_eq!(payload.id(), &id);
 /// assert_eq!(payload.payload(), &[0xde, 0xad]);
 ///
 /// let wire: PixDepositData = payload.try_into()?;
+/// assert_eq!(wire.pool, pool);
 /// assert_eq!(&*wire.data, &[0xde, 0xad]);
 /// # Ok(()) }
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ByteDepositData(PixAddressId, Box<[u8]>);
+pub struct ByteDepositData(PixPoolId, PixAddressId, Box<[u8]>);
 
 impl ByteDepositData {
-    /// The empty payload for the allocation named by `id` — nothing to carry.
+    /// The empty payload for the allocation named by `id` in `pool` — nothing to carry.
     ///
     /// This is the one constructor a pool outside this crate has reason to reach for: a pool with
     /// no side-channel payload can use `ByteDepositData` this way instead of defining a type of its
@@ -196,7 +204,7 @@ impl ByteDepositData {
     /// ```
     /// # use std::num::NonZeroU32;
     /// # use hopr_api::{
-    /// #     node::PixAddressId,
+    /// #     node::{PixAddressId, PixPoolId},
     /// #     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
     /// # };
     /// use hopr_strategy::pix::ByteDepositData;
@@ -206,14 +214,15 @@ impl ByteDepositData {
     /// #     NonZeroU32::new(1).expect("non-zero"),
     /// # );
     /// // `id` names some allocation the pool was asked about.
-    /// assert_eq!(ByteDepositData::for_id(id), id.into());
-    /// assert!(ByteDepositData::for_id(id).payload().is_empty());
+    /// let data = ByteDepositData::for_id(PixPoolId::ORIGINAL, id);
+    /// assert_eq!(data.pool(), PixPoolId::ORIGINAL);
+    /// assert!(data.payload().is_empty());
     /// ```
-    pub fn for_id(id: PixAddressId) -> Self {
-        Self(id, Box::default())
+    pub fn for_id(pool: PixPoolId, id: PixAddressId) -> Self {
+        Self(pool, id, Box::default())
     }
 
-    /// The payload carrying `data`, for the allocation named by `id`.
+    /// The payload carrying `data`, for the allocation named by `id` in `pool`.
     ///
     /// Used by `pools::plain::NonAnonymousDepositPool` to carry its marker. A pool with a real payload
     /// is better served by a type that names it than by an uninterpreted byte string — see the type
@@ -224,7 +233,7 @@ impl ByteDepositData {
     /// ```
     /// # use std::num::NonZeroU32;
     /// # use hopr_api::{
-    /// #     node::PixAddressId,
+    /// #     node::{PixAddressId, PixPoolId},
     /// #     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
     /// # };
     /// use hopr_strategy::pix::ByteDepositData;
@@ -233,14 +242,20 @@ impl ByteDepositData {
     /// #     &HoprPseudonym::from([0xcc; HoprPseudonym::SIZE]),
     /// #     NonZeroU32::new(1).expect("non-zero"),
     /// # );
-    /// let data = ByteDepositData::new(id, [0xde, 0xad]);
+    /// # let pool = PixPoolId::ORIGINAL;
+    /// let data = ByteDepositData::new(pool, id, [0xde, 0xad]);
     /// assert_eq!(data.payload(), &[0xde, 0xad]);
     ///
     /// // An empty `data` is the same thing as `for_id`.
-    /// assert_eq!(ByteDepositData::new(id, []), ByteDepositData::for_id(id));
+    /// assert_eq!(ByteDepositData::new(pool, id, []), ByteDepositData::for_id(pool, id));
     /// ```
-    pub fn new(id: PixAddressId, data: impl Into<Box<[u8]>>) -> Self {
-        Self(id, data.into())
+    pub fn new(pool: PixPoolId, id: PixAddressId, data: impl Into<Box<[u8]>>) -> Self {
+        Self(pool, id, data.into())
+    }
+
+    /// The deposit pool this payload belongs to.
+    pub fn pool(&self) -> PixPoolId {
+        self.0
     }
 
     /// The allocation this payload belongs to.
@@ -250,7 +265,7 @@ impl ByteDepositData {
     /// ```
     /// # use std::num::NonZeroU32;
     /// # use hopr_api::{
-    /// #     node::PixAddressId,
+    /// #     node::{PixAddressId, PixPoolId},
     /// #     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
     /// # };
     /// use hopr_strategy::pix::ByteDepositData;
@@ -259,23 +274,17 @@ impl ByteDepositData {
     /// #     &HoprPseudonym::from([0xdd; HoprPseudonym::SIZE]),
     /// #     NonZeroU32::new(1).expect("non-zero"),
     /// # );
-    /// assert_eq!(ByteDepositData::for_id(id).id(), &id);
+    /// assert_eq!(ByteDepositData::for_id(PixPoolId::ORIGINAL, id).id(), &id);
     /// ```
     pub fn id(&self) -> &PixAddressId {
-        &self.0
+        &self.1
     }
 
     /// The bytes travelling alongside the deposit, empty when there are none.
     ///
     /// What they mean is the receiving pool's business — see the type documentation.
     pub fn payload(&self) -> &[u8] {
-        &self.1
-    }
-}
-
-impl From<PixAddressId> for ByteDepositData {
-    fn from(id: PixAddressId) -> Self {
-        Self::for_id(id)
+        &self.2
     }
 }
 
@@ -291,7 +300,7 @@ impl TryFrom<PixDepositData> for ByteDepositData {
         // receiving it, and this conversion is shared by every pool. A pool that only reads one
         // shape of payload rejects the others where it is handed them — see
         // `pools::plain::check_deposit_payload`.
-        Ok(Self(data.id, data.data))
+        Ok(Self(data.pool, data.id, data.data))
     }
 }
 
@@ -303,7 +312,7 @@ impl TryFrom<ByteDepositData> for PixDepositData {
     type Error = StrategyError;
 
     fn try_from(value: ByteDepositData) -> Result<Self, Self::Error> {
-        Ok(Self::new(PixPoolId::ORIGINAL, value.0, value.1))
+        Ok(Self::new(value.0, value.1, value.2))
     }
 }
 
