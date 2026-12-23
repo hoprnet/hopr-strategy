@@ -61,7 +61,7 @@ use curvy_sdk::{
 use curvy_types::OnchainNote;
 use futures::{StreamExt, future::BoxFuture};
 use hopr_api::{
-    node::PixAddressId,
+    node::{PixAddressId, PixPoolId},
     types::{
         chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjPublicKey, CurvyScanPublicKey},
@@ -516,6 +516,9 @@ pub trait CurvySdkAdapter: Send + Sync + 'static {
 
 /// Runtime configuration for the rs-sdk allocation and withdrawal bridge.
 pub struct RsSdkCurvyAdapterConfig {
+    /// The registry id of the pool this adapter settles for; its deployment is checked against the
+    /// [registry](crate::pix::registry) when it is discovered. Default: the original pool.
+    pub pool: PixPoolId,
     /// Curvy operator EVM key: role-gated portal deployment and pending-note commitment, and the
     /// submitter of allocation and withdrawal calls.
     ///
@@ -558,6 +561,7 @@ impl RsSdkCurvyAdapterConfig {
     /// This is what the localcluster runs, and what every caller got before the modes existed.
     pub fn new(operator_private_key: String, token: impl Into<VaultToken>) -> Self {
         Self {
+            pool: PixPoolId::ORIGINAL,
             operator_private_key,
             token: token.into(),
             route: Route::Blokli,
@@ -570,6 +574,12 @@ impl RsSdkCurvyAdapterConfig {
             curvy_indexer_url: None,
             direct_shield_settle_grace: DEFAULT_SHIELD_SETTLE_GRACE,
         }
+    }
+
+    /// Sets the registry id of the pool this adapter settles for.
+    pub fn with_pool(mut self, pool: PixPoolId) -> Self {
+        self.pool = pool;
+        self
     }
 
     /// Sets how long a direct shield of unknown outcome is waited for before it is sent again.
@@ -1432,10 +1442,12 @@ pub struct CurvyChainEndpoints {
     pub shield_router: Option<String>,
     pub token_address: String,
     pub chain_id: u64,
+    /// The HOPR network's name, which the pool [registry](crate::pix::registry) keys deployments by.
+    pub network: String,
 }
 
 impl CurvyChainEndpoints {
-    /// Reads the Curvy contract addresses and chain id from Blokli.
+    /// Reads the Curvy contract addresses, the chain id and the network's name from Blokli.
     pub async fn discover<C: BlokliQueryClient + Send + Sync>(client: &C) -> Result<Self, RsSdkCurvyAdapterError> {
         let chain_info = client
             .query_chain_info()
@@ -1462,6 +1474,7 @@ impl CurvyChainEndpoints {
             token_address: contract("token")?,
             chain_id: u64::try_from(chain_info.chain_id)
                 .map_err(|_| RsSdkCurvyAdapterError::Discovery("negative chain id".to_owned()))?,
+            network: chain_info.network.clone(),
         })
     }
 }
@@ -1654,7 +1667,21 @@ where
         self.client
             .get_or_try_init(|| async {
                 let endpoints = CurvyChainEndpoints::discover(self.blokli.as_ref()).await?;
+                // Before anything is built on the deployment: a pool must not run under an id
+                // that the registry binds to another deployment on this network.
+                crate::pix::registry::verify_deployment(
+                    self.config.pool,
+                    &endpoints.network,
+                    endpoints.chain_id,
+                    &endpoints.aggregator,
+                )
+                .map_err(|error| {
+                    tracing::error!(%error, pool = %self.config.pool, "the Curvy deployment is not the one registered for this pool id");
+                    RsSdkCurvyAdapterError::Discovery(error.to_string())
+                })?;
                 tracing::info!(
+                    pool = %self.config.pool,
+                    network = %endpoints.network,
                     aggregator = %endpoints.aggregator,
                     portal_factory = endpoints.portal_factory.as_deref().unwrap_or("<none: direct-shield only>"),
                     shield_router = endpoints.shield_router.as_deref().unwrap_or("<none: no direct shielding>"),
@@ -4145,10 +4172,12 @@ where
                 }
             }
         }
+        // Discovered even for an empty journal: this check is what a fresh pool passes before it hands
+        // out deposit data, and it must not pass on a deployment the registry refuses for the pool id.
+        let (client, _) = self.client().await?;
         if funding.is_empty() && pending.is_empty() {
             return Ok(true);
         }
-        let (client, _) = self.client().await?;
         Self::all_notes_have_status(client, funding.iter().chain(pending.iter()), |status| status != 0).await
     }
 
@@ -4454,6 +4483,7 @@ mod tests {
             shield_router: Some(format!("0x{}", "05".repeat(20))),
             token_address: format!("0x{}", "03".repeat(20)),
             chain_id: 100,
+            network: "test".to_owned(),
         };
         let chain = Arc::new(curvy_chain_blokli::BlokliChain::new(url.as_str().trim_end_matches('/')));
         let client = blokli_curvy_client(chain.clone(), &endpoints, chain);
@@ -4981,6 +5011,72 @@ mod tests {
             reads.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "the tree never reached the pinned server"
         );
+        Ok(())
+    }
+
+    /// What a fresh pool with the id `pool` answers to its first consistency check, the one it has to pass
+    /// before it hands out deposit data, when Blokli reports `network` and `aggregator`.
+    async fn discover_as(
+        pool: PixPoolId,
+        network: &'static str,
+        aggregator: &'static str,
+    ) -> anyhow::Result<Result<(), RsSdkCurvyAdapterError>> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let discovery = relayer::http_tests::Server::concurrent(move |_| async move {
+            Some((
+                200,
+                serde_json::json!({"data":{"chainInfo":{
+                    "__typename":"ChainInfo","channelClosureGracePeriod":"100","channelDst":null,
+                    "blockNumber":1,"chainId":100,"gasPrice":"1","ledgerDst":null,"maxFeePerGas":null,
+                    "maxPriorityFeePerGas":null,"minTicketWinningProbability":0.5,
+                    "keyBindingFee":"0.01 wxHOPR","safeRegistryDst":null,"ticketPrice":"0.01 wxHOPR",
+                    "network":network,"expectedBlockTime":"5","finality":"2",
+                    "contractAddresses":serde_json::json!({
+                        "curvy_aggregator":aggregator,
+                        "curvy_vault":format!("0x{}", "02".repeat(20)),
+                        "token":format!("0x{}", "03".repeat(20)),
+                    }).to_string()
+                }}}),
+            ))
+        })
+        .await;
+        let mut adapter = test_adapter(&state, discovery.url.clone())?;
+        adapter.client = tokio::sync::OnceCell::new();
+        adapter.config.pool = pool;
+        Ok(adapter.chain_state_is_consistent().await.map(|consistent| {
+            assert!(
+                consistent,
+                "an empty journal is consistent with any deployment it may use"
+            );
+        }))
+    }
+
+    /// The registry binds a pool id to one deployment per public network. An adapter refuses any
+    /// other deployment it discovers there, and one a local network serves is not checked.
+    #[tokio::test]
+    async fn a_deployment_the_registry_does_not_list_for_the_pool_id_is_refused() -> anyhow::Result<()> {
+        const REGISTERED: &str = "0x3f2b578c6844b8d65b67dba4107db61d51b9020c";
+        const OTHER: &str = "0x0101010101010101010101010101010101010101";
+
+        discover_as(PixPoolId::ORIGINAL, "piz-palu-prod", REGISTERED)
+            .await?
+            .map_err(|error| anyhow::anyhow!("the registered deployment of the original pool: {error}"))?;
+
+        let wrong_contract = discover_as(PixPoolId::ORIGINAL, "piz-palu-prod", OTHER).await?;
+        assert!(
+            matches!(&wrong_contract, Err(RsSdkCurvyAdapterError::Discovery(why)) if why.contains("must not use this id")),
+            "{wrong_contract:?}"
+        );
+
+        let unassigned = discover_as(PixPoolId::new(7), "piz-palu-prod", REGISTERED).await?;
+        assert!(
+            matches!(&unassigned, Err(RsSdkCurvyAdapterError::Discovery(why)) if why.contains("not assigned")),
+            "{unassigned:?}"
+        );
+
+        discover_as(PixPoolId::new(7), "anvil-localhost", OTHER)
+            .await?
+            .map_err(|error| anyhow::anyhow!("a network the registry does not list is not pinned: {error}"))?;
         Ok(())
     }
 
@@ -7571,6 +7667,7 @@ mod tests {
             shield_router: None,
             token_address: "0x03".to_owned(),
             chain_id: 100,
+            network: "test".to_owned(),
         };
         let error = endpoints
             .require_portal_factory()
@@ -7590,6 +7687,7 @@ mod tests {
             shield_router: None,
             token_address: "0x03".to_owned(),
             chain_id: 100,
+            network: "test".to_owned(),
         };
         assert_eq!(endpoints.require_portal_factory()?, "0xfac");
         Ok(())
@@ -7604,6 +7702,7 @@ mod tests {
             shield_router: None,
             token_address: "0x03".to_owned(),
             chain_id: 100,
+            network: "test".to_owned(),
         };
         let message = endpoints
             .require_shield_router()

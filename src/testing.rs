@@ -992,25 +992,37 @@ where
 pub struct PixNode<C> {
     chain: C,
     identity: NodeOnchainIdentity,
-    /// Sender for events injected via [`PixNode::inject_pix`].
-    injected_tx: futures::channel::mpsc::UnboundedSender<ActionableEvent>,
-    /// Receiver, taken on the first `subscribe_to_actionable_events` call and
-    /// merged into the actionable-event stream.
-    injected_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<ActionableEvent>>>,
+    /// Events injected via [`PixNode::inject_pix`] and who receives them.
+    injected: Mutex<InjectedPixEvents>,
     /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
     chain_status: ChainStatusControl,
 }
 
+#[derive(Default)]
+struct InjectedPixEvents {
+    /// Injected before anything subscribed; the first subscriber gets them.
+    backlog: Vec<ActionableEvent>,
+    /// Every subscriber gets a copy of each later event, as a real node's subscribers do.
+    subscribers: Vec<futures::channel::mpsc::UnboundedSender<ActionableEvent>>,
+}
+
 impl<C> PixNode<C> {
     pub fn new(chain: C, identity: NodeOnchainIdentity) -> Self {
-        let (injected_tx, injected_rx) = futures::channel::mpsc::unbounded();
         Self {
             chain,
             identity,
-            injected_tx,
-            injected_rx: Mutex::new(Some(injected_rx)),
+            injected: Mutex::default(),
             chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// How many strategies have subscribed to this node's events so far.
+    pub fn subscriber_count(&self) -> usize {
+        self.injected
+            .lock()
+            .expect("injected event lock poisoned")
+            .subscribers
+            .len()
     }
 
     /// The control that overrides the chain status this node reports.
@@ -1018,11 +1030,19 @@ impl<C> PixNode<C> {
         self.chain_status.clone()
     }
 
-    /// Emits a PIX actionable event, mirroring what the real node's event source
-    /// produces. The unbounded channel buffers it, so injecting before the
-    /// strategy has subscribed is safe.
+    /// Emits a PIX actionable event to every subscriber, mirroring what the real node's event
+    /// source produces. One injected before anything has subscribed is kept for the first
+    /// subscriber, so injecting before the strategy runs is safe.
     pub fn inject_pix(&self, event: PixEvent) {
-        let _ = self.injected_tx.unbounded_send(ActionableEvent::Pix(event));
+        let event = ActionableEvent::Pix(event);
+        let mut injected = self.injected.lock().expect("injected event lock poisoned");
+        if injected.subscribers.is_empty() {
+            injected.backlog.push(event);
+        } else {
+            injected
+                .subscribers
+                .retain(|subscriber| subscriber.unbounded_send(event.clone()).is_ok());
+        }
     }
 }
 
@@ -1071,13 +1091,15 @@ where
             .subscribe()
             .map_err(|error| error.to_string())?
             .map(ActionableEvent::Chain);
-        // Merge in injected PIX events on the first subscription. Chain events stay
-        // in the stream deliberately: the real event source is unfiltered too, and
-        // the strategy discards non-PIX variants itself.
-        match self.injected_rx.lock().expect("injected event lock poisoned").take() {
-            Some(injected) => Ok(futures::stream::select(chain, injected).boxed()),
-            None => Ok(chain.boxed()),
+        // Merge in injected PIX events. Chain events stay in the stream deliberately: the real
+        // event source is unfiltered too, and the strategy discards non-PIX variants itself.
+        let (subscriber, events) = futures::channel::mpsc::unbounded();
+        let mut injected = self.injected.lock().expect("injected event lock poisoned");
+        for event in injected.backlog.drain(..) {
+            let _ = subscriber.unbounded_send(event);
         }
+        injected.subscribers.push(subscriber);
+        Ok(futures::stream::select(chain, events).boxed())
     }
 }
 

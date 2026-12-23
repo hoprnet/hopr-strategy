@@ -357,6 +357,76 @@ fn default_safe_multisend_address() -> Address {
     Address::from(SAFE_MULTI_SEND_ADDRESS)
 }
 
+/// The name of the override `name` that applies to `pool` alone, e.g. `HOPRD_CURVY_SUBMISSION_POOL_7`.
+///
+/// A pool reads its own variable first and the plain `name` otherwise, so the plain variables
+/// configure every Curvy pool of the process that has none of its own. The operator key is not an
+/// override: it is read from the variable [`CurvyDepositPoolConfig::operator_key_env`] names.
+///
+/// ```
+/// use hopr_api::node::PixPoolId;
+/// use hopr_strategy::pix::pools::curvy::{RELAYER_URL_ENV, pool_env_name};
+///
+/// assert_eq!(
+///     pool_env_name(RELAYER_URL_ENV, PixPoolId::new(7)),
+///     "HOPRD_CURVY_RELAYER_URL_POOL_7"
+/// );
+/// ```
+pub fn pool_env_name(name: &str, pool: PixPoolId) -> String {
+    format!("{name}_POOL_{pool}")
+}
+
+/// Applies the `HOPRD_CURVY_*` overrides to `cfg`, reading the environment through `lookup`.
+fn apply_env_overrides(
+    cfg: &mut CurvyDepositPoolConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), StrategyError> {
+    let pool = cfg.pool_id;
+    // The variable of this pool, or else the one shared by all pools, and the name it was read from.
+    let read = |name: &str| {
+        let own = pool_env_name(name, pool);
+        lookup(&own)
+            .map(|raw| (raw, own))
+            .or_else(|| lookup(name).map(|raw| (raw, name.to_owned())))
+    };
+    if let Some((raw, _)) = read(SHIELDING_ENV) {
+        cfg.shielding = raw.parse()?;
+    }
+    if let Some((raw, _)) = read(SUBMISSION_ENV) {
+        cfg.submission = raw.parse()?;
+    }
+    if let Some((raw, name)) = read(RELAYER_URL_ENV) {
+        cfg.relayer_url = Some(
+            Url::parse(&raw)
+                .map_err(|error| StrategyError::InvalidConfiguration(format!("{name} must be a URL: {error}")))?,
+        );
+    }
+    if let Some((raw, _)) = read(NOTE_SOURCE_ENV) {
+        cfg.note_source = raw.parse()?;
+    }
+    if let Some((raw, name)) = read(INDEXER_URL_ENV) {
+        cfg.curvy_indexer_url = Some(
+            Url::parse(&raw)
+                .map_err(|error| StrategyError::InvalidConfiguration(format!("{name} must be a URL: {error}")))?,
+        );
+    }
+    if let Some((raw, name)) = read(TOKEN_ENV) {
+        cfg.token = Some(raw.trim().parse().map_err(|error| {
+            StrategyError::InvalidConfiguration(format!("{name} must be a vault token id: {error}"))
+        })?);
+    }
+    Ok(())
+}
+
+/// The state file of `pool` on the node at `node_address`, when the configuration names none.
+fn default_state_path(node_address: &Address, pool: PixPoolId) -> PathBuf {
+    if pool == PixPoolId::ORIGINAL {
+        PathBuf::from(format!("curvy-pix-{node_address}.redb"))
+    } else {
+        PathBuf::from(format!("curvy-pix-{node_address}-pool-{pool}.redb"))
+    }
+}
+
 /// Cross-field validation: relayed submission needs somewhere to submit to.
 ///
 /// Deliberately **not** a `#[validate(schema(...))]` on the config struct, and this is load-
@@ -402,6 +472,13 @@ fn validate_min_1sec(duration: &Duration) -> Result<(), validator::ValidationErr
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, smart_default::SmartDefault, Validate)]
 pub struct CurvyDepositPoolConfig {
+    /// The id this pool runs under in the network's pool registry. Default: the original pool, 0.
+    ///
+    /// On a network the [registry](crate::pix::registry) lists, the pool refuses to work unless
+    /// its deployment is the one registered under this id.
+    #[serde(default)]
+    pub pool_id: PixPoolId,
+
     /// Blokli endpoint the pool discovers the Curvy deployment through, reads the note index
     /// from and submits its transactions to. Default: `http://localhost:8080/`, a placeholder an
     /// operator must replace.
@@ -491,7 +568,9 @@ pub struct CurvyDepositPoolConfig {
     pub token: Option<u64>,
 
     /// Where the pool's durable state lives. Default: `curvy-pix-<node address>.redb` in the
-    /// working directory — the address keeps two nodes started from one directory apart.
+    /// working directory — the address keeps two nodes started from one directory apart. A pool
+    /// other than the original one adds its id, `curvy-pix-<node address>-pool-<id>.redb`, so that
+    /// two pools of one node do not share a file.
     ///
     /// Must be the same path on every start; see the module docs for what is lost otherwise.
     #[serde(default)]
@@ -570,13 +649,19 @@ pub struct CurvyDepositPoolConfig {
 /// points compressed — which is what lets a full batch of nine fit the request's payload budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurvyDepositData {
+    pool: PixPoolId,
     id: PixAddressId,
     scan_key: CurvyScanPublicKey,
 }
 
 impl CurvyDepositData {
-    pub fn new(id: PixAddressId, scan_key: CurvyScanPublicKey) -> Self {
-        Self { id, scan_key }
+    pub fn new(pool: PixPoolId, id: PixAddressId, scan_key: CurvyScanPublicKey) -> Self {
+        Self { pool, id, scan_key }
+    }
+
+    /// The deposit pool this payload belongs to.
+    pub fn pool(&self) -> PixPoolId {
+        self.pool
     }
 
     /// The allocation this payload belongs to.
@@ -602,7 +687,11 @@ impl TryFrom<PixDepositData> for CurvyDepositData {
                 data.id
             ))
         })?;
-        Ok(Self { id: data.id, scan_key })
+        Ok(Self {
+            pool: data.pool,
+            id: data.id,
+            scan_key,
+        })
     }
 }
 
@@ -611,7 +700,7 @@ impl TryFrom<CurvyDepositData> for PixDepositData {
 
     fn try_from(value: CurvyDepositData) -> Result<Self, Self::Error> {
         let bytes: [u8; CURVY_SCAN_PUBLIC_KEY_SIZE] = value.scan_key.into();
-        Ok(Self::new(PixPoolId::ORIGINAL, value.id, bytes))
+        Ok(Self::new(value.pool, value.id, bytes))
     }
 }
 
@@ -678,6 +767,8 @@ pub enum CurvyDepositPoolError {
         expected: PixAddressId,
         actual: PixAddressId,
     },
+    #[error("PIX deposit data is of deposit pool {actual}, but this pool is {expected}")]
+    ForeignPoolDepositData { expected: PixPoolId, actual: PixPoolId },
     #[error("Curvy deposit watcher stopped before the deposit was committed")]
     WatcherStopped,
     #[error(
@@ -727,9 +818,10 @@ impl CurvyDepositPoolError {
             },
             // A batch item rejected for naming another allocation never joined `allocate`, and a
             // funding transfer with no amount is refused before the adapter is touched.
-            Self::MismatchedDepositData { .. } | Self::FundingTransferNeedsAmount | Self::SafeBalanceTooLow { .. } => {
-                true
-            }
+            Self::MismatchedDepositData { .. }
+            | Self::ForeignPoolDepositData { .. }
+            | Self::FundingTransferNeedsAmount
+            | Self::SafeBalanceTooLow { .. } => true,
             // Everything else is ambiguous: `Adapter` usually wraps a submitted aggregation whose
             // outcome was lost, and the rest leave the allocation in a state a later retry can
             // still spend.
@@ -901,6 +993,12 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
     match error {
         CurvyDepositPoolError::MismatchedDepositData { expected, actual } => {
             CurvyDepositPoolError::MismatchedDepositData {
+                expected: *expected,
+                actual: *actual,
+            }
+        }
+        CurvyDepositPoolError::ForeignPoolDepositData { expected, actual } => {
+            CurvyDepositPoolError::ForeignPoolDepositData {
                 expected: *expected,
                 actual: *actual,
             }
@@ -1323,30 +1421,7 @@ where
         }
         // Environment overrides are applied before validation, so an override that contradicts
         // the file is caught here rather than at the first deposit.
-        if let Ok(raw) = std::env::var(SHIELDING_ENV) {
-            cfg.shielding = raw.parse()?;
-        }
-        if let Ok(raw) = std::env::var(SUBMISSION_ENV) {
-            cfg.submission = raw.parse()?;
-        }
-        if let Ok(raw) = std::env::var(RELAYER_URL_ENV) {
-            cfg.relayer_url = Some(Url::parse(&raw).map_err(|error| {
-                StrategyError::InvalidConfiguration(format!("{RELAYER_URL_ENV} must be a URL: {error}"))
-            })?);
-        }
-        if let Ok(raw) = std::env::var(NOTE_SOURCE_ENV) {
-            cfg.note_source = raw.parse()?;
-        }
-        if let Ok(raw) = std::env::var(INDEXER_URL_ENV) {
-            cfg.curvy_indexer_url = Some(Url::parse(&raw).map_err(|error| {
-                StrategyError::InvalidConfiguration(format!("{INDEXER_URL_ENV} must be a URL: {error}"))
-            })?);
-        }
-        if let Ok(raw) = std::env::var(TOKEN_ENV) {
-            cfg.token = Some(raw.trim().parse().map_err(|error| {
-                StrategyError::InvalidConfiguration(format!("{TOKEN_ENV} must be a vault token id: {error}"))
-            })?);
-        }
+        apply_env_overrides(&mut cfg, |name| std::env::var(name).ok())?;
         StrategyError::validate_config(&cfg)?;
         // After the overrides, so an env-selected mode is judged rather than the file's default.
         validate_mode_requirements(&cfg)?;
@@ -1366,7 +1441,7 @@ where
         let state_path = cfg
             .state_path
             .clone()
-            .unwrap_or_else(|| PathBuf::from(format!("curvy-pix-{}.redb", node.identity().node_address)));
+            .unwrap_or_else(|| default_state_path(&node.identity().node_address, cfg.pool_id));
         let state = RedbCurvyDepositState::open(&state_path, state_password)
             .map_err(|error| StrategyError::other(anyhow::anyhow!("{}: {error}", state_path.display())))?;
         let blokli = Arc::new(BlokliClient::new(
@@ -1389,6 +1464,7 @@ where
             Arc::clone(&blokli),
             cfg.blokli_url.to_string(),
             RsSdkCurvyAdapterConfig::new(operator_key, token.clone())
+                .with_pool(cfg.pool_id)
                 .with_modes(cfg.shielding, cfg.submission, cfg.relayer_url.clone())
                 .with_note_source(cfg.note_source, cfg.curvy_indexer_url.clone())
                 .with_direct_shield_settle_grace(cfg.direct_shield_settle_grace),
@@ -1422,6 +1498,7 @@ where
             adapter = adapter.with_blokli_http_client(blokli_http);
         }
         tracing::info!(
+            pool = %cfg.pool_id,
             state = %state_path.display(),
             blokli = %cfg.blokli_url,
             blokli_dns_override = ?cfg.blokli_dns_override,
@@ -1961,9 +2038,8 @@ where
     type PoolDepositData = CurvyDepositData;
     type Receipt = ();
 
-    // This strategy runs a single Curvy pool per node; there is no registry of several yet.
     fn pool_id(&self) -> PixPoolId {
-        PixPoolId::ORIGINAL
+        self.cfg.pool_id
     }
 
     /// Mints the allocation's scan identity and persists its secret **before** returning the
@@ -2001,7 +2077,7 @@ where
                 }
             }
         };
-        Ok(CurvyDepositData::new(*id, secret.public()))
+        Ok(CurvyDepositData::new(self.cfg.pool_id, *id, secret.public()))
     }
 
     /// Shields `amount` from the node's Safe into the pool, adding a funding note.
@@ -2065,7 +2141,13 @@ where
         let mut outcomes: Vec<Option<Result<(PixAddressId, ()), StrategyError>>> =
             deposits.iter().map(|_| None).collect();
         for (index, (id, dst, amount, data)) in deposits.iter().enumerate() {
-            if data.id() != id {
+            if data.pool() != self.cfg.pool_id {
+                outcomes[index] = Some(Err(CurvyDepositPoolError::ForeignPoolDepositData {
+                    expected: self.cfg.pool_id,
+                    actual: data.pool(),
+                }
+                .into()));
+            } else if data.id() != id {
                 outcomes[index] = Some(Err(CurvyDepositPoolError::MismatchedDepositData {
                     expected: *id,
                     actual: *data.id(),
@@ -2220,6 +2302,7 @@ where
         }
         #[cfg(all(feature = "telemetry", not(test)))]
         crate::pix::strategy::METRIC_PIX_LAST_SWEEP.set(
+            &[&crate::pix::strategy::pool_label(self.cfg.pool_id)],
             // Whole wxHOPR, as the gauge's name says; `amount()` is wei.
             u128::try_from(outcome.withdrawn.amount())
                 .map(|wei| wei as f64 / 1e18)
@@ -2261,6 +2344,13 @@ where
     ) -> Result<Self::Receipt, Self::Error> {
         if matches!(src, PoolTransferSource::Deposit { .. }) {
             return Err(CurvyDepositPoolError::UnsupportedPoolTransfer.into());
+        }
+        if additional_dst_data.pool() != self.cfg.pool_id {
+            return Err(CurvyDepositPoolError::ForeignPoolDepositData {
+                expected: self.cfg.pool_id,
+                actual: additional_dst_data.pool(),
+            }
+            .into());
         }
         if additional_dst_data.id() != dst_id {
             return Err(CurvyDepositPoolError::MismatchedDepositData {
