@@ -11,9 +11,9 @@
 //! through the Safe module. This **sets** the allowance to `allowance_amount`, it does not add to it.
 //!
 //! By default both values follow the ticket economics: when the strategy starts it reads the
-//! minimum ticket price and winning probability and sets `allowance_amount` to 750 single-hop
-//! ticket face values (`ticket_price / win_prob`; 3 hops × 50 channels × 5 tickets) and
-//! `min_allowance_threshold` to a tenth of that.
+//! minimum ticket price and winning probability and sets `allowance_amount` to
+//! 3 hops × `max(50, target_open_channels)` channels × 5 tickets single-hop ticket face values
+//! (`ticket_price / win_prob`), at least 750, and `min_allowance_threshold` to a tenth of that.
 //!
 //! ### Triggers
 //! - every [`ChainEvent::SafeAllowanceChanged`] of the node's Safe that is below the threshold (the allowance also goes
@@ -44,7 +44,10 @@ use hopr_api::{
         ChainWriteSafeAllowanceOperations, SafeSelector,
     },
     node::{ActionableEvent, ActionableEventDiscriminant, ActionableEventSource, HasChainApi},
-    types::primitive::prelude::{Address, HoprBalance, U256, UnitaryFloatOps},
+    types::{
+        internal::routing::RoutingOptions,
+        primitive::prelude::{Address, HoprBalance, U256, UnitaryFloatOps},
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
@@ -64,14 +67,21 @@ lazy_static::lazy_static! {
         hopr_api::types::telemetry::SimpleCounter::new("hopr_strategy_auto_approval_failure_count", "Count of failed automatic Safe approval attempts").unwrap();
 }
 
-/// Default allowance in single-hop ticket face values: 3 hops × 50 channels × 5 tickets.
-const DEFAULT_ALLOWANCE_FACE_VALUES: u32 = 750;
+/// The default allowance covers paths of this many hops,
+const HOPS: u64 = RoutingOptions::MAX_INTERMEDIATE_HOPS as u64;
+/// over at least this many channels (more if `target_open_channels` is larger),
+const MIN_CHANNELS: u64 = 50;
+/// with this many tickets each.
+const TICKETS_PER_CHANNEL: u64 = 5;
 /// The default threshold is this fraction of the allowance.
 const DEFAULT_THRESHOLD_DIVISOR: u32 = 10;
 
 fn validate_allowances(cfg: &AutoApprovalStrategyConfig) -> Result<(), ValidationError> {
     match (cfg.min_allowance_threshold, cfg.allowance_amount) {
         (None, None) => Ok(()),
+        (Some(_), Some(_)) if cfg.target_open_channels.is_some() => Err(ValidationError::new(
+            "target_open_channels only applies to the default allowance; remove it or the fixed values",
+        )),
         (Some(threshold), Some(amount)) => check_limits(Limits { threshold, amount }),
         _ => Err(ValidationError::new(
             "set both min_allowance_threshold and allowance_amount, or neither",
@@ -102,12 +112,10 @@ struct Limits {
 
 impl Limits {
     /// The default limits for a single-hop ticket face value (`ticket_price / win_prob`).
-    fn from_face_value(face_value: HoprBalance) -> Self {
-        let amount = HoprBalance::from(
-            face_value
-                .amount()
-                .saturating_mul(U256::from(DEFAULT_ALLOWANCE_FACE_VALUES)),
-        );
+    fn from_face_value(face_value: HoprBalance, target_open_channels: Option<usize>) -> Self {
+        let channels = target_open_channels.map_or(0, |n| n as u64).max(MIN_CHANNELS);
+        let face_values = HOPS * TICKETS_PER_CHANNEL * channels;
+        let amount = HoprBalance::from(face_value.amount().saturating_mul(U256::from(face_values)));
         let threshold = HoprBalance::from(amount.amount() / U256::from(DEFAULT_THRESHOLD_DIVISOR));
         Self { threshold, amount }
     }
@@ -146,10 +154,15 @@ pub struct AutoApprovalStrategyConfig {
     /// The allowance is set to this value (not increased by it).
     /// Must be greater than `min_allowance_threshold`.
     ///
-    /// Default (`None`): 750 single-hop ticket face values (`ticket_price / win_prob`), read from
-    /// the chain when the strategy starts.
+    /// Default (`None`): 3 hops × `max(50, target_open_channels)` channels × 5 tickets single-hop
+    /// ticket face values (`ticket_price / win_prob`), read from the chain when the strategy starts.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub allowance_amount: Option<HoprBalance>,
+
+    /// The number of channels the node keeps open (the channel lifecycle's
+    /// `target_open_channels`). Raises the default allowance when it is above 50 channels.
+    /// Only allowed without fixed values.
+    pub target_open_channels: Option<usize>,
 }
 
 /// Builder for [`AutoApprovalStrategy`].
@@ -247,12 +260,12 @@ where
             .map_err(StrategyError::other)?
             .as_f64();
         let face_value = price.div_f64(win_prob).map_err(StrategyError::other)?;
-        let limits = Limits::from_face_value(face_value);
+        let limits = Limits::from_face_value(face_value, self.cfg.target_open_channels);
         check_limits(limits)
             .map_err(|e| StrategyError::Other(anyhow::anyhow!("default allowance from {price} / {win_prob}: {e}")))?;
 
         info!(
-            %price, win_prob, threshold = %limits.threshold, amount = %limits.amount,
+            %price, win_prob, target_open_channels = ?self.cfg.target_open_channels, threshold = %limits.threshold, amount = %limits.amount,
             "computed the default safe allowance from the ticket face value"
         );
         Ok(*self.limits.get_or_init(|| limits))
@@ -493,6 +506,7 @@ mod tests {
         AutoApprovalStrategyConfig {
             min_allowance_threshold: Some(HoprBalance::new_base(10)),
             allowance_amount: Some(HoprBalance::new_base(100)),
+            target_open_channels: None,
         }
     }
 
@@ -778,9 +792,15 @@ mod tests {
     #[test]
     fn default_limits_are_750_face_values_and_a_tenth_of_that() -> anyhow::Result<()> {
         // piz-palu-prod in December 2026: 0.00000216 wxHOPR / 8.64e-7 = 2.5 wxHOPR per hop.
-        let limits = Limits::from_face_value("2.5 wxHOPR".parse()?);
+        let limits = Limits::from_face_value("2.5 wxHOPR".parse()?, None);
         assert_eq!(limits.amount, "1875 wxHOPR".parse()?);
         assert_eq!(limits.threshold, "187.5 wxHOPR".parse()?);
+        // 50 channels is the floor; more channels raise the allowance.
+        assert_eq!(Limits::from_face_value("2.5 wxHOPR".parse()?, Some(8)), limits);
+        assert_eq!(
+            Limits::from_face_value("2.5 wxHOPR".parse()?, Some(100)).amount,
+            "3750 wxHOPR".parse()?
+        );
         Ok(())
     }
 
@@ -789,10 +809,13 @@ mod tests {
         let (connector, safe, _) = setup(HoprBalance::zero()).await?;
         let price = connector.minimum_ticket_price().await?;
         let win_prob = connector.minimum_incoming_ticket_win_prob().await?.as_f64();
-        let expected = Limits::from_face_value(price.div_f64(win_prob)?).amount;
+        let expected = Limits::from_face_value(price.div_f64(win_prob)?, Some(60)).amount;
 
-        let mut strategy = AutoApprovalStrategy::new(AutoApprovalStrategyConfig::default(), INTERVAL)
-            .build(Arc::new(ChainNode(connector.clone())))?;
+        let cfg = AutoApprovalStrategyConfig {
+            target_open_channels: Some(60),
+            ..Default::default()
+        };
+        let mut strategy = AutoApprovalStrategy::new(cfg, INTERVAL).build(Arc::new(ChainNode(connector.clone())))?;
         let handle = tokio::spawn(async move {
             let _ = strategy.run().await;
         });
@@ -817,6 +840,7 @@ mod tests {
             let cfg = AutoApprovalStrategyConfig {
                 min_allowance_threshold: threshold.map(HoprBalance::new_base),
                 allowance_amount: amount.map(HoprBalance::new_base),
+                target_open_channels: None,
             };
             assert!(
                 matches!(
@@ -826,6 +850,15 @@ mod tests {
                 "threshold {threshold:?} and amount {amount:?} must be rejected"
             );
         }
+
+        let fixed_and_target = AutoApprovalStrategyConfig {
+            target_open_channels: Some(8),
+            ..config()
+        };
+        assert!(matches!(
+            AutoApprovalStrategy::new(fixed_and_target, INTERVAL).build(node.clone()),
+            Err(StrategyError::InvalidConfiguration(_))
+        ));
 
         assert!(matches!(
             AutoApprovalStrategy::new(config(), Duration::ZERO).build(node.clone()),
