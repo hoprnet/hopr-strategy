@@ -136,10 +136,11 @@ sweep_gas_deferral:
 ```
 
 The price is read from Blokli every `recheck_period` by a task of its own, so the event loop never waits on it, and a reading at or below
-the threshold ends the wait immediately. An unreadable price sweeps: an endpoint outage must not hold funds. `max_batch` caps how many keys
-are held back — a sweep sends one transaction per key, so the key that reaches the limit is swept at whatever gas costs — and `max_deferral`
-bounds how long a quiet Exit waits. Only a newly recovered key re-arms the debounce, so a busy event stream cannot postpone either limit.
-Shutdown always sweeps everything.
+the threshold ends the wait immediately. An unreadable price sweeps, and so does one that does not answer within a recheck: an endpoint
+outage or a hung read must not hold funds. `max_batch` caps how many keys are held back — a sweep sends one transaction per key, so the key
+that reaches the limit is swept at whatever gas costs — and `max_deferral` bounds how long a quiet Exit waits. Only a newly recovered key
+re-arms the debounce, so a busy event stream cannot postpone either limit. Shutdown always sweeps everything, and so does startup replay,
+which also retries sweeps an earlier run failed: a restart never adds a wait to keys that have already waited.
 
 The stanza needs `pix_recovery_db_path`: a held-back key lives in memory until gas falls, and only the recovery store brings it back after a
 restart. It is refused without one, and refused by a builder that has no client to read the price from — `build_curvy` and

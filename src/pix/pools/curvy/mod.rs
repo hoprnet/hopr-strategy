@@ -1944,6 +1944,17 @@ fn is_retryable_lag(message: &str) -> bool {
     is_tree_lag(message) || is_transient_chain_read(message)
 }
 
+/// Whether a withdrawal error may have submitted its transaction: the SDK reports the outcome as
+/// unknown. Its message can read like a transient failure, but waiting it out would prove and send
+/// the withdrawal again while the first transaction can still land, spending the same notes twice.
+/// The aggregation path makes the same distinction before journalling another attempt.
+fn is_ambiguous_withdrawal(error: &(dyn std::error::Error + 'static)) -> bool {
+    match error.downcast_ref::<RsSdkCurvyAdapterError>() {
+        Some(RsSdkCurvyAdapterError::Sdk(inner)) => curvy_sdk::ambiguous_submission(inner).is_some(),
+        _ => false,
+    }
+}
+
 /// Whether a funding error is a shield settling, or confirmed and not yet indexed: the chain or
 /// the aggregator catching up, matched by type rather than text. Carries when the shield's grace
 /// ends, which is `None` for a clock that could not say.
@@ -2299,6 +2310,18 @@ where
                         );
                     }
                     break outcome;
+                }
+                // Before the lag retry below: an ambiguous submission's message can look transient,
+                // and proving it again could spend the same notes twice. The SDK has already
+                // checked the nullifiers, so nothing is known to have landed, but a second
+                // submission could still race the first.
+                Err(error) if is_ambiguous_withdrawal(&error) => {
+                    tracing::warn!(
+                        allocation = ?id,
+                        %error,
+                        "a Curvy withdrawal's submission outcome is unknown; not retrying it"
+                    );
+                    return Err(CurvyDepositPoolError::Adapter(error.into()).into());
                 }
                 Err(error) if is_retryable_lag(&error.to_string()) && tokio::time::Instant::now() + poll < deadline => {
                     waited += 1;
