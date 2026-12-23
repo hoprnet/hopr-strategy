@@ -2133,7 +2133,7 @@ dependencies = [
 [[package]]
 name = "blokli-client"
 version = "0.38.3"
-source = "git+https://github.com/hoprnet/blokli-client?rev=ee9bf4f20fade79f7e4e9af1514495f8a7095e3c#ee9bf4f20fade79f7e4e9af1514495f8a7095e3c"
+source = "git+https://github.com/hoprnet/blokli-client?rev=f0c01ecd16b9178b67a628b5b293a0bc6101ab6a#f0c01ecd16b9178b67a628b5b293a0bc6101ab6a"
 dependencies = [
  "anyhow",
  "async-broadcast",

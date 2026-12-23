@@ -222,9 +222,9 @@ tracing              = "0.1.44"
 validator            = "0.21.0"
 zeroize              = "1.9.1"
 
-# Unreleased BlokliClientConfig::interface (CORE-1581).
+# Unreleased BlokliClient::with_interface (CORE-1581).
 [patch.crates-io]
-blokli-client = { git = "https://github.com/hoprnet/blokli-client", rev = "ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" }
+blokli-client = { git = "https://github.com/hoprnet/blokli-client", rev = "f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" }
 
 [package.metadata.cargo-machete]
 ignored = ["humantime-serde"]

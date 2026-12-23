@@ -1396,18 +1396,22 @@ where
         };
         let state = RedbCurvyDepositState::open(&state_path, state_password)
             .map_err(|error| StrategyError::other(anyhow::anyhow!("{}: {error}", state_path.display())))?;
-        let blokli = Arc::new(BlokliClient::new(
+        let blokli = BlokliClient::new(
             cfg.blokli_url.clone(),
             BlokliClientConfig {
                 dns_override: cfg.blokli_dns_override.map(|addr| blokli_client::BlokliDnsOverride {
                     ip: addr.ip(),
                     port: Some(addr.port()).filter(|&port| port != 0),
                 }),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                interface: cfg.interface.clone(),
                 ..Default::default()
             },
-        ));
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let blokli = match &cfg.interface {
+            Some(interface) => blokli.with_interface(interface),
+            None => blokli,
+        };
+        let blokli = Arc::new(blokli);
         // One handle, shared by the bridge that stamps the id on notes and the tracker whose
         // detector filters on it, so an unstated id is looked up once and both use the same answer.
         let token = match cfg.token {
