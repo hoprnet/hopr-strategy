@@ -522,8 +522,9 @@ pub struct RsSdkCurvyAdapterConfig {
     /// Curvy operator EVM key: role-gated portal deployment and pending-note commitment, and the
     /// submitter of allocation and withdrawal calls.
     ///
-    /// Required for operator submission or portal shielding. Empty only when direct shielding
-    /// is paired with relayed proof submission.
+    /// Required for operator submission, operator withdrawal submission, or portal shielding.
+    /// Empty only when direct shielding is paired with relayed proof submission and relayed
+    /// withdrawals.
     pub operator_private_key: String,
     /// Token identifier used by all pool notes: stated, or resolved through Blokli on first use.
     pub token: VaultToken,
@@ -532,14 +533,26 @@ pub struct RsSdkCurvyAdapterConfig {
     /// Orthogonal to [`Self::submission`]: this picks *how* a self-submitted transaction reaches
     /// the chain, while `submission` decides whether this node submits at all.
     pub route: Route,
-    /// The protocol fee collector, required when the aggregator charges a non-zero fee. Unset,
-    /// the collector the gateway publishes at `/protocol` is used under relayed submission.
+    /// The protocol fee collector, required when the aggregator charges a non-zero fee.
+    ///
+    /// Unset, a relayed submission uses the collector the gateway publishes at `/protocol`, and a
+    /// self-submitted one uses none: asking the gateway would tell the relayer when an allocation
+    /// runs, and would make the allocation depend on a service it otherwise does not use.
     pub fee_recipient: Option<Identity>,
     /// How the float is moved into the vault. See [`CurvyShielding`].
     pub shielding: CurvyShielding,
     /// Who puts proofs on chain, and therefore who commits pending notes. See
     /// [`CurvySubmission`].
+    ///
+    /// Governs allocations and commitments. Withdrawals follow it only when
+    /// [`Self::withdrawal_submission`] is unset.
     pub submission: CurvySubmission,
+    /// Who submits withdrawals alone, when that differs from [`Self::submission`].
+    ///
+    /// Set to [`CurvySubmission::Operator`] on an Exit: its withdrawals are public and gain
+    /// nothing from relaying, while a self-submitted allocation would link this node to the
+    /// shielded pool. `None` inherits [`Self::submission`].
+    pub withdrawal_submission: Option<CurvySubmission>,
     /// Base URL of the Curvy relayer, required under [`CurvySubmission::Relayer`].
     pub relayer_url: Option<Url>,
     /// How long to wait for a relayed submission to reach the chain. Three completed waits
@@ -568,6 +581,7 @@ impl RsSdkCurvyAdapterConfig {
             fee_recipient: None,
             shielding: CurvyShielding::Portal,
             submission: CurvySubmission::Operator,
+            withdrawal_submission: None,
             relayer_url: None,
             relay_timeout: std::time::Duration::from_secs(120),
             note_source: CurvyNoteSource::Blokli,
@@ -624,11 +638,47 @@ impl RsSdkCurvyAdapterConfig {
         self
     }
 
+    /// Sets the mode that submits withdrawals alone; `None` inherits [`Self::submission`].
+    ///
+    /// ```
+    /// use hopr_strategy::pix::pools::curvy::{CurvyShielding, CurvySubmission, RsSdkCurvyAdapterConfig};
+    ///
+    /// // An Exit: allocations relayed, withdrawals signed here.
+    /// let exit = RsSdkCurvyAdapterConfig::new(format!("0x{}", "11".repeat(32)), 2)
+    ///     .with_modes(CurvyShielding::Direct, CurvySubmission::Relayer, None)
+    ///     .with_withdrawal_submission(Some(CurvySubmission::Operator));
+    /// assert_eq!(exit.submission, CurvySubmission::Relayer);
+    /// assert_eq!(exit.effective_withdrawal_submission(), CurvySubmission::Operator);
+    ///
+    /// // Unset, both follow `submission`.
+    /// let inherited = RsSdkCurvyAdapterConfig::new(format!("0x{}", "11".repeat(32)), 2).with_modes(
+    ///     CurvyShielding::Direct,
+    ///     CurvySubmission::Relayer,
+    ///     None,
+    /// );
+    /// assert_eq!(inherited.effective_withdrawal_submission(), CurvySubmission::Relayer);
+    /// ```
+    pub fn with_withdrawal_submission(mut self, mode: Option<CurvySubmission>) -> Self {
+        self.withdrawal_submission = mode;
+        self
+    }
+
+    /// The mode that submits withdrawals: [`Self::withdrawal_submission`] when set, else
+    /// [`Self::submission`]. The one place the withdrawal path asks.
+    pub fn effective_withdrawal_submission(&self) -> CurvySubmission {
+        self.withdrawal_submission.unwrap_or(self.submission)
+    }
+
     fn validate_signer(&self) -> Result<(), RsSdkCurvyAdapterError> {
-        if self.submission == CurvySubmission::Operator || self.shielding == CurvyShielding::Portal {
+        if self.submission == CurvySubmission::Operator
+            || self.effective_withdrawal_submission() == CurvySubmission::Operator
+            || self.shielding == CurvyShielding::Portal
+        {
             curvy_abi::address_of(&self.operator_private_key).map_err(|_| {
                 RsSdkCurvyAdapterError::InvalidValue(
-                    "a valid EVM signing key is required for operator submission or portal shielding".to_owned(),
+                    "a valid EVM signing key is required for operator submission, operator withdrawal submission, or \
+                     portal shielding"
+                        .to_owned(),
                 )
             })?;
         }
@@ -638,7 +688,9 @@ impl RsSdkCurvyAdapterConfig {
     /// Whether this node commits its own pending notes.
     ///
     /// Only when it submits its own proofs. Under [`CurvySubmission::Relayer`] the deployment's
-    /// shared batch-prover commits, and the relayer refuses `commitPendingNotes` anyway.
+    /// shared batch-prover commits, and the relayer refuses `commitPendingNotes` anyway. A
+    /// withdrawal-only override does not change it: commitments are part of the allocation
+    /// pipeline, not the withdrawal one.
     pub fn commits_locally(&self) -> bool {
         self.submission == CurvySubmission::Operator
     }
@@ -1561,12 +1613,13 @@ pub fn blokli_curvy_client(
 pub struct RsSdkCurvyAdapter<C> {
     blokli: Arc<C>,
     blokli_url: String,
-    config: RsSdkCurvyAdapterConfig,
+    /// `pub(super)` so the pool's wiring tests can read the modes back out of a built adapter.
+    pub(super) config: RsSdkCurvyAdapterConfig,
     funder: PortalFunder,
     /// Present only for [`CurvyShielding::Direct`]; the portal path never uses it.
     shielder: Option<DirectShielder>,
-    /// Present only for [`CurvySubmission::Relayer`].
-    relay: Option<Arc<RelayClient>>,
+    /// Present whenever either effective mode is [`CurvySubmission::Relayer`].
+    pub(super) relay: Option<Arc<RelayClient>>,
     store: RedbCurvySdkStore,
     state: Arc<parking_lot::Mutex<SdkState>>,
     spender: Account,
@@ -1587,6 +1640,15 @@ impl<C> RsSdkCurvyAdapter<C>
 where
     C: BlokliQueryClient + Send + Sync + 'static,
 {
+    /// This adapter's Blokli client as a
+    /// [`SweepGasPriceSource`](crate::pix::strategy::SweepGasPriceSource).
+    ///
+    /// The same `Arc` the rest of the adapter reads through, so a gas-aware sweep deferral sees the
+    /// price over the pool's own endpoint and DNS override rather than a second connection.
+    pub(super) fn sweep_gas_price_source(&self) -> Arc<dyn crate::pix::strategy::SweepGasPriceSource> {
+        Arc::new(crate::pix::strategy::BlokliSweepGasPrice::new(Arc::clone(&self.blokli)))
+    }
+
     /// Creates the bridge, loading — or generating and persisting — the node's Curvy identity.
     pub fn new(
         blokli: Arc<C>,
@@ -2562,6 +2624,14 @@ where
     async fn fee_recipient(&self) -> Result<Option<Identity>, RsSdkCurvyAdapterError> {
         if let Some(identity) = &self.config.fee_recipient {
             return Ok(Some(identity.clone()));
+        }
+        // Only a relayed submission asks the gateway. A self-submitted allocation must not tell
+        // the relayer when it runs — that timing is a correlation the shielded pool exists to
+        // prevent — nor fail when the relayer is unreachable, so it uses the configured collector
+        // or none at all. With a non-zero protocol fee and none configured, the proof is refused
+        // for want of a fee note's recipient, which is the honest failure.
+        if self.config.submission != CurvySubmission::Relayer {
+            return Ok(None);
         }
         let Some(relay) = self.relay.as_ref() else {
             return Ok(None);
@@ -3981,6 +4051,19 @@ where
     ) -> Result<CurvyWithdrawalOutcome, RsSdkCurvyAdapterError> {
         let _chain = self.chain.lock().await;
         let (client, endpoints) = self.client().await?;
+        // Resolved once, before the first proof, and by the withdrawal mode rather than the
+        // allocation one: an Exit keeps its allocations relayed and submits its own withdrawals.
+        // Checked up front because a relayed withdrawal with no client can never be submitted, and
+        // learning that after paying for a proof is a waste of one.
+        let relay = match (self.config.effective_withdrawal_submission(), self.relay.as_ref()) {
+            (CurvySubmission::Relayer, Some(relay)) => Some(relay),
+            (CurvySubmission::Relayer, None) => {
+                return Err(RsSdkCurvyAdapterError::InvalidValue(
+                    "relayed submission was selected but the pool was built without a relayer".to_owned(),
+                ));
+            }
+            (CurvySubmission::Operator, _) => None,
+        };
         let mut spent_note_ids = Vec::new();
         let mut withdrawn = 0_u128;
         for chunk in notes.chunks(MAX_WITHDRAWAL_INPUTS) {
@@ -3988,8 +4071,8 @@ where
             let request = off_runtime_workers(client.build_pix_withdrawal(&spends, &destination.to_string())).await?;
             // No fee note here, unlike an aggregation: the vault reimburses the submitter's gas
             // on chain, which is why the relayer does not price withdrawals at all.
-            let amount = match (self.config.submission, self.relay.as_ref()) {
-                (CurvySubmission::Relayer, Some(relay)) => {
+            let amount = match relay {
+                Some(relay) => {
                     self.relay_submit(
                         relay,
                         endpoints.chain_id,
@@ -4009,12 +4092,15 @@ where
                     );
                     request.delivered
                 }
-                (CurvySubmission::Relayer, None) => {
-                    return Err(RsSdkCurvyAdapterError::InvalidValue(
-                        "relayed submission was selected but the pool was built without a relayer".to_owned(),
-                    ));
-                }
-                (CurvySubmission::Operator, _) => {
+                None => {
+                    // `submit_pix_withdrawal` signs a *legacy* (type-0) transaction whose gas price
+                    // is twice the `chainInfo.gasPrice` Blokli reports, and submits it through
+                    // Blokli's `sendTransactionSync`. There is no replacement and no bump: one
+                    // attempt, and an ambiguous outcome is resolved by asking whether the
+                    // withdrawal's nullifiers were spent, never by resending at a higher price. The
+                    // doubling is the only headroom it has against a rise between that read and
+                    // inclusion, so a sustained spike can leave the transaction unmined until the
+                    // endpoint gives up.
                     let (amount, ledger) = client
                         .submit_pix_withdrawal(&request, &self.config.operator_private_key, self.config.route)
                         .await?;
@@ -4437,6 +4523,30 @@ mod tests {
         shielder: Option<DirectShielder>,
         submission: CurvySubmission,
     ) -> anyhow::Result<Adapter> {
+        // As the pool builds it: a client only when a relayed submission needs one.
+        adapter_with_modes(
+            state,
+            url,
+            shielder,
+            submission,
+            None,
+            submission == CurvySubmission::Relayer,
+        )
+    }
+
+    /// The same, with a withdrawal-only mode and, optionally, no relayer client.
+    ///
+    /// The pool builds a relayer client whenever either mode relays, so a missing one is a state
+    /// only a hand-built adapter reaches — and the one that shows which mode the withdrawal path
+    /// asks, because a relayed withdrawal without a client fails before it proves anything.
+    fn adapter_with_modes(
+        state: &RedbCurvyDepositState,
+        url: Url,
+        shielder: Option<DirectShielder>,
+        submission: CurvySubmission,
+        withdrawal: Option<CurvySubmission>,
+        with_relay: bool,
+    ) -> anyhow::Result<Adapter> {
         // Stable full-width keys keep recovery tests independent of random SDK key
         // encodings that can omit leading zero bytes on a subsequent reload.
         let store = RedbCurvySdkStore::new(state)?;
@@ -4452,27 +4562,28 @@ mod tests {
             store.save(&persisted)?;
         }
         let blokli = Arc::new(blokli_client::BlokliClient::new(url.clone(), Default::default()));
-        let operator_key = match submission {
-            CurvySubmission::Relayer => String::new(),
-            CurvySubmission::Operator => format!("0x{}", "11".repeat(32)),
+        // The key is needed by either operator mode, not just by the allocation one.
+        let operator_key = if submission == CurvySubmission::Operator || withdrawal == Some(CurvySubmission::Operator) {
+            format!("0x{}", "11".repeat(32))
+        } else {
+            String::new()
         };
-        let config = RsSdkCurvyAdapterConfig::new(operator_key, 4).with_modes(
-            CurvyShielding::Direct,
-            submission,
-            Some(url.clone()),
-        );
+        let config = RsSdkCurvyAdapterConfig::new(operator_key, 4)
+            .with_modes(CurvyShielding::Direct, submission, Some(url.clone()))
+            .with_withdrawal_submission(withdrawal);
         let adapter = Adapter::new(
             blokli,
             url.to_string(),
             config,
             Arc::new(|_, _| Box::pin(async { panic!("unexpected funding call") })),
             shielder,
-            match submission {
-                CurvySubmission::Relayer => Some(Arc::new(RelayClient::new(
+            if with_relay {
+                Some(Arc::new(RelayClient::new(
                     url.clone(),
                     std::time::Duration::from_secs(2),
-                )?)),
-                CurvySubmission::Operator => None,
+                )?))
+            } else {
+                None
             },
             state,
         )?;
@@ -7531,23 +7642,153 @@ mod tests {
         Ok(())
     }
 
+    /// A self-submitted allocation must not ask the relayer anything.
+    ///
+    /// The pool builds a relayer client whenever either mode relays, so an Exit's allocation path
+    /// has one available. Reading the gateway's fee collector from it would tell the relayer when
+    /// an allocation runs — the correlation the shielded pool exists to prevent — and make the
+    /// allocation depend on a service it does not use.
+    #[tokio::test]
+    async fn a_self_submitted_allocation_never_asks_the_relayer() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let protocol_calls = Arc::new(AtomicUsize::new(0));
+        let server = relayer::http_tests::Server::new({
+            let protocol_calls = protocol_calls.clone();
+            move |path, body| {
+                if path != "/graphql" || !body["query"].as_str().unwrap_or_default().contains("curvyVaultFees") {
+                    if path.ends_with("/protocol") {
+                        protocol_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Some((
+                        500,
+                        serde_json::json!({ "error": format!("unexpected request to {path}") }),
+                    ));
+                }
+                Some((
+                    200,
+                    serde_json::json!({ "data": {
+                        "curvyVaultFees": { "__typename": "CurvyVaultFees", "depositFee": "0", "withdrawalFee": "0" },
+                        "curvyAggregatorFees": {
+                            "__typename": "CurvyAggregatorFees",
+                            "protocolFeePerThousand": "0",
+                            "commitmentFeeRoot": "0x01",
+                            "feeNotePublicKey": ["1", "2"],
+                        },
+                        "curvyVaultTokenCount": { "__typename": "CurvyVaultTokenCount", "count": "0" },
+                    }}),
+                ))
+            }
+        })
+        .await;
+        let state = RedbCurvyDepositState::in_memory()?;
+        // Allocations self-submitted, withdrawals relayed: the client exists and must stay unused.
+        let adapter = adapter_with_modes(
+            &state,
+            server.url.clone(),
+            None,
+            CurvySubmission::Operator,
+            Some(CurvySubmission::Relayer),
+            true,
+        )?;
+        let key = scan_key("07", "0b")?;
+        let note = fixture(7);
+
+        // An empty funding store is what this ends in; asking the relayer would have failed first.
+        let error = adapter
+            .allocate_all(&[(note.deposit.id, note.deposit.address, key, note.deposit.amount)])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RsSdkCurvyAdapterError::NoFunding { .. }), "{error}");
+        assert_eq!(
+            protocol_calls.load(Ordering::SeqCst),
+            0,
+            "the allocation asked the relayer for its fee collector"
+        );
+        Ok(())
+    }
+
     #[test]
     fn portal_signer_is_required_independently_of_submission_mode() {
         for shielding in [CurvyShielding::Direct, CurvyShielding::Portal] {
             for submission in [CurvySubmission::Operator, CurvySubmission::Relayer] {
-                let needs_key = shielding == CurvyShielding::Portal || submission == CurvySubmission::Operator;
-                for key in [
-                    "",
-                    "invalid",
-                    "0000000000000000000000000000000000000000000000000000000000000000",
-                ] {
-                    let cfg = RsSdkCurvyAdapterConfig::new(key.to_owned(), 3).with_modes(shielding, submission, None);
-                    assert_eq!(cfg.validate_signer().is_err(), needs_key);
+                // The withdrawal-only mode asks for the same key: an Exit whose allocations are
+                // relayed still signs its own withdrawals.
+                for withdrawal in [None, Some(CurvySubmission::Operator), Some(CurvySubmission::Relayer)] {
+                    let needs_key = shielding == CurvyShielding::Portal
+                        || submission == CurvySubmission::Operator
+                        || withdrawal == Some(CurvySubmission::Operator);
+                    for key in [
+                        "",
+                        "invalid",
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    ] {
+                        let cfg = RsSdkCurvyAdapterConfig::new(key.to_owned(), 3)
+                            .with_modes(shielding, submission, None)
+                            .with_withdrawal_submission(withdrawal);
+                        assert_eq!(
+                            cfg.validate_signer().is_err(),
+                            needs_key,
+                            "{shielding:?} {submission:?} {withdrawal:?}"
+                        );
+                    }
+                    let cfg = RsSdkCurvyAdapterConfig::new("01".repeat(32), 3)
+                        .with_modes(shielding, submission, None)
+                        .with_withdrawal_submission(withdrawal);
+                    assert!(cfg.validate_signer().is_ok());
                 }
-                let cfg = RsSdkCurvyAdapterConfig::new("01".repeat(32), 3).with_modes(shielding, submission, None);
-                assert!(cfg.validate_signer().is_ok());
             }
         }
+    }
+
+    /// A withdrawal is submitted by the withdrawal mode, not the allocation one.
+    ///
+    /// Driven without a proof, which is the only way here: the withdrawal path builds a Groth16
+    /// proof before it submits anything, and the proving artifacts are not on a test machine. So
+    /// the adapter is built without a relayer client — a state the pool never produces — and the
+    /// routing shows in whether the withdrawal asks for that client at all.
+    #[tokio::test]
+    async fn a_withdrawal_is_submitted_by_the_withdrawal_mode() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let url: Url = "http://127.0.0.1:1/".parse()?;
+        // Little-endian, so the value is seven: anything near the top of the range is not a scalar.
+        let mut scalar = [0_u8; 32];
+        scalar[0] = 7;
+        let secret = ScalarSigningKey::from_le_bytes(scalar)?;
+        let destination = Address::from([0x5a; 20]);
+        let no_notes = Vec::new();
+
+        // The Exit: allocations relayed, withdrawals self-submitted. The absent relayer client is
+        // never asked for, because the withdrawal path resolves the withdrawal mode.
+        let exit = adapter_with_modes(
+            &state,
+            url.clone(),
+            None,
+            CurvySubmission::Relayer,
+            Some(CurvySubmission::Operator),
+            false,
+        )?;
+        assert_eq!(exit.config.effective_withdrawal_submission(), CurvySubmission::Operator);
+        let outcome = exit.withdraw(&secret, no_notes.clone(), destination, None).await?;
+        assert!(outcome.spent_note_ids.is_empty(), "no notes were given to sweep");
+
+        // The mirror image: allocations self-submitted, withdrawals relayed. Now the missing
+        // client is what the withdrawal asks for, and it is refused before any proof is made.
+        let entry = adapter_with_modes(
+            &state,
+            url,
+            None,
+            CurvySubmission::Operator,
+            Some(CurvySubmission::Relayer),
+            false,
+        )?;
+        let error = entry
+            .withdraw(&secret, no_notes, destination, None)
+            .await
+            .err()
+            .expect("a relayed withdrawal without a relayer client is refused");
+        assert!(error.to_string().contains("without a relayer"), "{error}");
+        Ok(())
     }
 
     #[test]

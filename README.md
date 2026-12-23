@@ -80,18 +80,26 @@ to the builder makes a mismatched pairing a compile error instead of a per-event
 `strategy-pix-curvy` settles anonymously through the [Curvy](https://curvy.box) shielded pool: deposits are allocations inside the pool,
 discoverable only by a per-SSA scan identity the Exit mints, and recovered deposits are withdrawn from it to the Safe.
 
-It offers two independent choices, because the Curvy relayer never handles deposits — a shield is a self-signed transaction either way:
+It offers three independent choices, because the Curvy relayer never handles deposits — a shield is a self-signed transaction either way:
 
-| setting      | default                                                                     | alternative                                                             |
-| ------------ | --------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `shielding`  | `direct` — the node's Safe shields through the router, with no entry portal | `portal` — fund a deterministic entry portal, then deploy and shield it |
-| `submission` | `relayer` — hand proofs to Curvy's off-chain relayer                        | `operator` — sign and submit them from this node                        |
+| setting                 | default                                                                     | alternative                                                              |
+| ----------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `shielding`             | `direct` — the node's Safe shields through the router, with no entry portal | `portal` — fund a deterministic entry portal, then deploy and shield it  |
+| `submission`            | `relayer` — hand proofs to Curvy's off-chain relayer                        | `operator` — sign and submit them from this node                         |
+| `withdrawal_submission` | unset — a withdrawal follows `submission`                                   | `operator` (or `relayer`) — withdrawals only, apart from the allocations |
 
-Both defaults describe a production deployment; a cluster without Curvy's off-chain services runs `submission: operator`. A **direct shield
-moves the float from the Safe straight into the vault**: through its permission module, the Safe ERC-777-`send`s it to Curvy's shield
-router, whose hook calls `directShield` in the same transaction, all or nothing. The Safe only ever calls wxHOPR, so this needs no change to
-the Safe or its module. The `send` is submitted by the node's own chain API, like any other Safe transaction the node makes, so the strategy
-holds no chain key for it; it needs a Blokli that publishes the router (`curvy_shield_router`).
+Both defaults describe a production deployment; a cluster without Curvy's off-chain services runs `submission: operator`. **An Exit should
+run `withdrawal_submission: operator`**: a withdrawal gains no privacy from the relayer (the Exit asks for it and its destination is the
+Exit's own Safe), and the vault pays a flat, admin-set gas fee for one, so a gas spike makes every relayed withdrawal a loss for the relayer
+— which then stops relaying them. A self-submitted withdrawal pays the chain's price out of the operator account's xDAI instead, so **keep
+that account funded**. Allocations and commitments keep following `submission`, so an Exit with `withdrawal_submission: operator` still has
+its allocations relayed, and an Entry stays fully relayed. The operator path signs a legacy transaction at twice the gas price Blokli
+reports and does not bump it: one attempt, and an ambiguous outcome is resolved by checking whether the withdrawal's nullifiers were spent.
+
+A **direct shield moves the float from the Safe straight into the vault**: through its permission module, the Safe ERC-777-`send`s it to
+Curvy's shield router, whose hook calls `directShield` in the same transaction, all or nothing. The Safe only ever calls wxHOPR, so this
+needs no change to the Safe or its module. The `send` is submitted by the node's own chain API, like any other Safe transaction the node
+makes, so the strategy holds no chain key for it; it needs a Blokli that publishes the router (`curvy_shield_router`).
 
 At runtime it needs a Blokli endpoint that exposes the Curvy deployment, the Curvy Groth16 proving artifacts (`CURVY_ZK_KEYS_DIR`: the five
 zkeys and five witness graphs published with each [`rs-sdk` release](https://github.com/0xCurvy/rs-sdk/releases), digest-checked on load), a
@@ -114,6 +122,31 @@ so the first deposit does not wait for a shield and a commitment round. The plai
 threshold when `min_available ≤ top_up − fee`; keep it at or below half of `top_up` for that to hold for any fee under half of `top_up` (a
 recommendation — above it a cycle can take a second top-up, and no more than two).
 
+### Deferring sweeps while gas is expensive
+
+A recovered deposit is swept to the Exit's Safe whenever its buffer period ends. That is not urgent, and on Gnosis a gas spike can make a
+sweep cost more than it is worth, so an Exit may hold it back until gas falls:
+
+```yaml
+sweep_gas_deferral:
+  max_gas_price_gwei: 30 # defer while gas is strictly above this; required
+  max_deferral: 30m # the longest the oldest held-back key waits (default 30m)
+  max_batch: 10 # hold back at most this many keys (default 10)
+  recheck_period: 60s # how often the price is re-read (default 60s, never above max_deferral)
+```
+
+The price is read from Blokli every `recheck_period` by a task of its own, so the event loop never waits on it, and a reading at or below
+the threshold ends the wait immediately. An unreadable price sweeps, and so does one that does not answer within a recheck: an endpoint
+outage or a hung read must not hold funds. `max_batch` caps how many keys are held back — a sweep sends one transaction per key, so the key
+that reaches the limit is swept at whatever gas costs — and `max_deferral` bounds how long a quiet Exit waits. Only a newly recovered key
+re-arms the debounce, so a busy event stream cannot postpone either limit. Shutdown always sweeps everything, and so does startup replay,
+which also retries sweeps an earlier run failed: a restart never adds a wait to keys that have already waited.
+
+The stanza needs `pix_recovery_db_path`: a held-back key lives in memory until gas falls, and only the recovery store brings it back after a
+restart. It is refused without one, and refused by a builder that has no client to read the price from — `build_curvy` and
+`build_non_anonymous_with_client` supply one from their own client, and a pool passed to `build_with_pool` needs
+`with_sweep_gas_price_source`.
+
 Enabling `strategy-pix` alone gives the engine without a pool, for a consumer supplying its own.
 
 #### Several pools on one node
@@ -128,10 +161,10 @@ Two Curvy pools on one node are kept apart as follows:
 - **State.** A pool other than the original one keeps its state in `curvy-pix-<node address>-pool-<id>.redb` by default. Give each strategy
   its own `pix_recovery_db_path` as well.
 - **Environment overrides.** The settings that an environment variable overrides are `HOPRD_CURVY_SHIELDING`, `HOPRD_CURVY_SUBMISSION`,
-  `HOPRD_CURVY_RELAYER_URL`, `HOPRD_CURVY_NOTE_SOURCE`, `HOPRD_CURVY_INDEXER_URL` and `HOPRD_CURVY_TOKEN`. For each of them a pool reads
-  `<variable>_POOL_<id>` first and the plain variable only when its own is not set, so the plain variables apply to every Curvy pool that
-  has none of its own. The operator key is not one of them: a pool reads it from the variable that its `operator_key_env` names, so a pool
-  with a key of its own needs a variable name of its own there.
+  `HOPRD_CURVY_WITHDRAWAL_SUBMISSION`, `HOPRD_CURVY_RELAYER_URL`, `HOPRD_CURVY_NOTE_SOURCE`, `HOPRD_CURVY_INDEXER_URL` and
+  `HOPRD_CURVY_TOKEN`. For each of them a pool reads `<variable>_POOL_<id>` first and the plain variable only when its own is not set, so
+  the plain variables apply to every Curvy pool that has none of its own. The operator key is not one of them: a pool reads it from the
+  variable that its `operator_key_env` names, so a pool with a key of its own needs a variable name of its own there.
 - **Metrics.** Every `hopr_strategy_pix_*` metric has a `pool` label.
 
 On a network the registry lists, the Curvy pool checks the deployment it discovers through Blokli (chain id and aggregator) against the one
