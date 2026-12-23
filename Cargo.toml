@@ -177,7 +177,7 @@ anyhow               = "1.0.104"
 async-trait          = "0.1.92"
 babyjubjub-ec        = { version = "0.4.0", features = ["arithmetic"] }
 backon               = { version = "1.6.0", default-features = false }
-blokli-client        = "0.38.2"
+blokli-client        = "0.38.3"
 bytesize             = { version = "2.7.0", features = ["serde"] }
 chacha20poly1305     = "0.11.0"
 chrono               = { version = "0.4.45", default-features = false }
