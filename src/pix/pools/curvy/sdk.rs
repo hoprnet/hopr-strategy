@@ -1513,15 +1513,22 @@ impl CurvyChainEndpoints {
     }
 }
 
-/// The HTTP client for the SDK's [`curvy_chain_blokli::BlokliChain`] under a DNS override:
-/// `BlokliChain::new`'s 30 s timeout, with the URL's host pinned to `addr`.
-pub(super) fn blokli_http_client(url: &Url, addr: std::net::SocketAddr) -> anyhow::Result<reqwest::Client> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("the Blokli DNS override needs a host in the Blokli URL"))?;
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .resolve(host, addr)
+/// The HTTP client for the SDK's [`curvy_chain_blokli::BlokliChain`]:
+/// `BlokliChain::new`'s 30 s timeout on `builder`, with the URL's host pinned to `dns_override`
+/// when set.
+pub(super) fn blokli_http_client(
+    builder: reqwest::ClientBuilder,
+    url: &Url,
+    dns_override: Option<std::net::SocketAddr>,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = builder.timeout(std::time::Duration::from_secs(30));
+    if let Some(addr) = dns_override {
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("the Blokli DNS override needs a host in the Blokli URL"))?;
+        builder = builder.resolve(host, addr);
+    }
+    builder
         .build()
         .map_err(|error| anyhow::anyhow!("could not build the Curvy pool's Blokli HTTP client: {error}"))
 }
@@ -1566,7 +1573,7 @@ pub struct RsSdkCurvyAdapter<C> {
     /// Present only for [`CurvyShielding::Direct`]; the portal path never uses it.
     shielder: Option<DirectShielder>,
     /// Present only for [`CurvySubmission::Relayer`].
-    relay: Option<Arc<RelayClient>>,
+    pub(super) relay: Option<Arc<RelayClient>>,
     store: RedbCurvySdkStore,
     state: Arc<parking_lot::Mutex<SdkState>>,
     spender: Account,
@@ -1576,7 +1583,7 @@ pub struct RsSdkCurvyAdapter<C> {
     /// Prevent repeated funding calls from downloading the notes tree in a tight loop.
     next_relay_finality_check: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// A caller-built client for the Curvy indexer; `None` builds the default one.
-    indexer_http: Option<reqwest::Client>,
+    pub(super) indexer_http: Option<reqwest::Client>,
     /// A client for the SDK's Blokli chain; `None` lets `BlokliChain::new` build its own.
     pub(super) blokli_http: Option<reqwest::Client>,
     /// Set once by the embedder; unset, every allocation runs to its end.
@@ -1636,12 +1643,12 @@ where
     }
 
     /// Routes the Curvy indexer's requests through `http` instead of a default client.
-    pub(super) fn with_indexer_http_client(mut self, http: Option<reqwest::Client>) -> Self {
-        self.indexer_http = http;
+    pub(super) fn with_indexer_http_client(mut self, http: reqwest::Client) -> Self {
+        self.indexer_http = Some(http);
         self
     }
 
-    /// Routes the SDK's Blokli chain through `http`, for the Blokli DNS override.
+    /// Routes the SDK's Blokli chain through `http`, for the Blokli DNS override and interface.
     pub(super) fn with_blokli_http_client(mut self, http: reqwest::Client) -> Self {
         self.blokli_http = Some(http);
         self
@@ -4996,8 +5003,11 @@ mod tests {
         let url: Url = "http://blokli.invalid".parse()?;
         let addr = std::net::SocketAddr::new("127.0.0.1".parse()?, tree.url.port().expect("a test server port"));
         // Same adapter as the other tests, but with discovery left to run for real.
-        let mut adapter =
-            test_adapter(&state, discovery.url.clone())?.with_blokli_http_client(blokli_http_client(&url, addr)?);
+        let mut adapter = test_adapter(&state, discovery.url.clone())?.with_blokli_http_client(blokli_http_client(
+            reqwest::Client::builder(),
+            &url,
+            Some(addr),
+        )?);
         adapter.client = tokio::sync::OnceCell::new();
         adapter.blokli_url = url.as_str().trim_end_matches('/').to_owned();
         let (client, _) = adapter.client().await?;

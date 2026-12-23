@@ -456,6 +456,16 @@ fn validate_mode_requirements(cfg: &CurvyDepositPoolConfig) -> Result<(), Strate
     Ok(())
 }
 
+/// The builder every HTTP client the pool makes itself starts from.
+fn pool_http_builder(cfg: &CurvyDepositPoolConfig) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(interface) = &cfg.interface {
+        return builder.interface(interface);
+    }
+    builder
+}
+
 fn validate_min_1sec(duration: &Duration) -> Result<(), validator::ValidationError> {
     if duration.as_secs() < 1 {
         return Err(validator::ValidationError::new("must be at least 1 second"));
@@ -494,6 +504,14 @@ pub struct CurvyDepositPoolConfig {
     /// override). Default: `None`.
     #[serde(default)]
     pub blokli_dns_override: Option<std::net::SocketAddr>,
+
+    /// The network interface the HTTP clients the pool builds itself are bound to, e.g. `en0`,
+    /// for an embedder whose tunnel owns the default route: both Blokli clients and the Curvy
+    /// relayer and indexer. A client given to [`CurvyDepositPool::with_http_client`] keeps
+    /// its own transport. Default: `None`, the routing table picks the interface.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(default)]
+    pub interface: Option<String>,
 
     /// How long [`DepositPool::notify_deposit`]'s future waits for the allocation to be committed
     /// and final before resolving to an error. Default: 60 seconds.
@@ -1365,7 +1383,8 @@ where
 
     /// [`Self::new`], but the requests to the Curvy relayer and the Curvy indexer go through
     /// `http`, for example to send them from a given local address or through a proxy, outside a
-    /// tunnel. Blokli traffic does not use it; see [`CurvyDepositPoolConfig::blokli_dns_override`].
+    /// tunnel. Blokli traffic does not use it; see [`CurvyDepositPoolConfig::blokli_dns_override`]
+    /// and [`CurvyDepositPoolConfig::interface`].
     /// Timeouts are the same as under [`Self::new`].
     ///
     /// ```no_run
@@ -1442,9 +1461,17 @@ where
             .state_path
             .clone()
             .unwrap_or_else(|| default_state_path(&node.identity().node_address, cfg.pool_id));
+        let custom_http_client = http.is_some();
+        // Every request sets its own timeout, so one client serves both the relayer and the indexer.
+        let http = match http {
+            Some(http) => http,
+            None => pool_http_builder(&cfg).build().map_err(|error| {
+                StrategyError::other(anyhow::anyhow!("could not build the Curvy pool's HTTP client: {error}"))
+            })?,
+        };
         let state = RedbCurvyDepositState::open(&state_path, state_password)
             .map_err(|error| StrategyError::other(anyhow::anyhow!("{}: {error}", state_path.display())))?;
-        let blokli = Arc::new(BlokliClient::new(
+        let blokli = BlokliClient::new(
             cfg.blokli_url.clone(),
             BlokliClientConfig {
                 dns_override: cfg.blokli_dns_override.map(|addr| blokli_client::BlokliDnsOverride {
@@ -1453,14 +1480,20 @@ where
                 }),
                 ..Default::default()
             },
-        ));
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let blokli = match &cfg.interface {
+            Some(interface) => blokli.with_interface(interface),
+            None => blokli,
+        };
+        let blokli = Arc::new(blokli);
         // One handle, shared by the bridge that stamps the id on notes and the tracker whose
         // detector filters on it, so an unstated id is looked up once and both use the same answer.
         let token = match cfg.token {
             Some(id) => VaultToken::configured(id),
             None => VaultToken::from_blokli(Arc::clone(&blokli)),
         };
-        let mut adapter = RsSdkCurvyAdapter::new(
+        let adapter = RsSdkCurvyAdapter::new(
             Arc::clone(&blokli),
             cfg.blokli_url.to_string(),
             RsSdkCurvyAdapterConfig::new(operator_key, token.clone())
@@ -1479,24 +1512,22 @@ where
                         .relayer_url
                         .clone()
                         .expect("validated: `relayer_url` is required for relayed submission");
-                    Some(Arc::new(match &http {
-                        Some(http) => {
-                            relayer::RelayClient::with_http_client(url, http.clone(), RELAYER_REQUEST_TIMEOUT)
-                        }
-                        None => relayer::RelayClient::new(url, RELAYER_REQUEST_TIMEOUT)?,
-                    }))
+                    Some(Arc::new(relayer::RelayClient::with_http_client(
+                        url,
+                        http.clone(),
+                        RELAYER_REQUEST_TIMEOUT,
+                    )))
                 }
                 CurvySubmission::Operator => None,
             },
             &state,
         )
         .map_err(StrategyError::other)?
-        .with_indexer_http_client(http.clone());
-        // The SDK's chain needs the override on its own HTTP client.
-        if let Some(addr) = cfg.blokli_dns_override {
-            let blokli_http = sdk::blokli_http_client(&cfg.blokli_url, addr).map_err(StrategyError::other)?;
-            adapter = adapter.with_blokli_http_client(blokli_http);
-        }
+        .with_indexer_http_client(http.clone())
+        .with_blokli_http_client(
+            sdk::blokli_http_client(pool_http_builder(&cfg), &cfg.blokli_url, cfg.blokli_dns_override)
+                .map_err(StrategyError::other)?,
+        );
         tracing::info!(
             pool = %cfg.pool_id,
             state = %state_path.display(),
@@ -1508,7 +1539,7 @@ where
             relayer = cfg.relayer_url.as_ref().map(|url| url.to_string()),
             note_source = ?cfg.note_source,
             curvy_indexer = cfg.curvy_indexer_url.as_ref().map(|url| url.to_string()),
-            custom_http_client = http.is_some(),
+            custom_http_client,
             "Curvy PIX deposit pool ready"
         );
         let index = match cfg.note_source {
@@ -1518,11 +1549,7 @@ where
                     .curvy_indexer_url
                     .clone()
                     .expect("validated: `curvy_indexer_url` is required for the Curvy indexer");
-                let api = match &http {
-                    Some(http) => indexer::HttpSyncApi::with_http_client(url, http.clone(), INDEXER_REQUEST_TIMEOUT),
-                    None => indexer::HttpSyncApi::new(url, INDEXER_REQUEST_TIMEOUT)
-                        .map_err(|error| StrategyError::other(anyhow::anyhow!(error)))?,
-                };
+                let api = indexer::HttpSyncApi::with_http_client(url, http.clone(), INDEXER_REQUEST_TIMEOUT);
                 // The chain id comes from the same Blokli the pool discovers the deployment through.
                 let chain = Arc::new(indexer::BlokliChainId::new(Arc::clone(&blokli)));
                 NoteIndex::CurvyIndexer(indexer::CurvyIndexerSource(indexer::CurvyIndexerClient::new(
