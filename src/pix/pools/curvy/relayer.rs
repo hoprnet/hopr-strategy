@@ -20,8 +20,10 @@
 //!
 //! * a **duplicate `requestKey`** returns the original submission, so a resubmission after a lost response is
 //!   idempotent rather than a double spend;
-//! * a **`409` on `spendKey`** means an equivalent submission is already in flight. The notes are being spent exactly
-//!   once, which is what we wanted, so this resolves to the in-flight submission instead of an error.
+//! * a **`409`** that names a submission (`{requestId, status}`) means an equivalent one is already in flight. The
+//!   notes are being spent exactly once, which is what we wanted, so this resolves to that submission instead of an
+//!   error. A `409` with the plain error envelope (one active proof per spend key) names no submission: it is
+//!   [`RelayError::Conflict`], and the holder has to be found by the caller.
 //!
 //! ### Fees
 //!
@@ -40,6 +42,9 @@ use crate::errors::StrategyError;
 
 /// How often to ask whether a queued submission has landed.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How much of a `409` body goes into [`RelayError::Conflict`], so a runaway body cannot flood the logs.
+const MAX_CONFLICT_BODY_CHARS: usize = 512;
 
 /// What a submission is doing, as the relayer reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,8 +522,18 @@ impl ProtocolEnvelope {
     }
 }
 
+/// The start of a relayer body for an error text: bounded, and with control characters as spaces, so
+/// a body cannot split a log line.
+fn quote_body(body: &str) -> String {
+    body.chars()
+        .take(MAX_CONFLICT_BODY_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Errors the relayer reports that a caller must distinguish.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RelayError {
     /// A previously assigned request id is no longer tracked; its proof may still land.
     #[error("the Curvy relayer no longer knows request {0}")]
@@ -534,6 +549,10 @@ pub enum RelayError {
     /// The relayer could not be reached, or answered in a way we could not read. Worth retrying.
     #[error("the Curvy relayer is unreachable: {0}")]
     Transport(String),
+    /// The relayer holds another submission over the same notes (`409` without a submission in the body).
+    /// The refused proof was not queued, but the holder may still land, so the inputs stay claimed.
+    #[error("the Curvy relayer holds another submission over the same notes: {0}")]
+    Conflict(String),
     /// The submission landed but the transaction failed on chain.
     #[error("the Curvy relayer reported a failed submission: {0}")]
     Failed(String),
@@ -567,7 +586,7 @@ impl RelayError {
             Self::AccessDenied(_) | Self::Rejected(_) => 0,
             Self::RateLimited(_) => 1,
             Self::MissingRequest(_) => 2,
-            Self::Failed(_) => 3,
+            Self::Failed(_) | Self::Conflict(_) => 3,
             Self::Transport(_) => 4,
             Self::Timeout { .. } => 5,
         }
@@ -642,6 +661,11 @@ impl RelayClient {
             http,
             request_timeout,
         }
+    }
+
+    /// The bound on one request, for a caller that shares it across several lookups.
+    pub(super) fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, RelayError> {
@@ -860,14 +884,14 @@ impl RelayClient {
     /// Queues a proof for submission.
     ///
     /// Resolves to the submission's current state, which is normally `queued` — use
-    /// [`await_inclusion`](Self::await_inclusion) to wait for it to land. A `409` on the spend key
-    /// resolves to the in-flight submission rather than an error: the notes are being spent
-    /// exactly once, which is the outcome we wanted.
+    /// [`await_inclusion`](Self::await_inclusion) to wait for it to land. A `409` that names a
+    /// submission resolves to it rather than an error: the notes are being spent exactly once,
+    /// which is the outcome we wanted. A `409` without one is [`RelayError::Conflict`].
     ///
     /// ```no_run
     /// # use hopr_strategy::pix::pools::curvy::relayer::{RelayClient, RelayError};
     /// # async fn relay(client: &RelayClient, request: &curvy_sdk::PixWithdrawalRequest) -> Result<(), RelayError> {
-    /// let submission = client
+    /// let submission = match client
     ///     .submit(
     ///         curvy_abi::RelayAction::Withdrawal,
     ///         100, // EVM chain id: Gnosis
@@ -879,7 +903,13 @@ impl RelayClient {
     ///         &request.spend_key,
     ///         "6f1c2a7e-0b9d-4e53-9a41-2d8c5b7f3e10", // the journalled intent id
     ///     )
-    ///     .await?;
+    ///     .await
+    /// {
+    ///     Ok(submission) => submission,
+    ///     // Another submission holds the notes: the spend stays pending, and the proof is posted again later.
+    ///     Err(RelayError::Conflict(_)) => return Ok(()),
+    ///     Err(error) => return Err(error),
+    /// };
     /// # let _ = submission;
     /// # Ok(())
     /// # }
@@ -920,10 +950,14 @@ impl RelayClient {
             .await
             .map_err(|error| RelayError::Transport(with_causes(&error)))?;
         if response.status() == reqwest::StatusCode::CONFLICT {
-            // The relayer answers a conflict with the submission already holding the spend.
-            return response.json::<RelaySubmission>().await.map_err(|error| {
-                RelayError::Transport(format!("invalid relayer conflict response: {}", with_causes(&error)))
-            });
+            // The relayer answers a second proof over the same spend with its plain error envelope. A
+            // body that does name the submission holding the spend is still taken up.
+            let status = response.status();
+            let body = response.text().await.map_err(|error| {
+                RelayError::Transport(format!("reading the relayer's response: {}", with_causes(&error)))
+            })?;
+            return serde_json::from_str::<RelaySubmission>(&body)
+                .map_err(|_| RelayError::Conflict(format!("HTTP {status}: {}", quote_body(&body))));
         }
         Self::decode(response).await
     }
@@ -2224,11 +2258,89 @@ pub(super) mod http_tests {
                 .await
                 .unwrap_err();
             if code == 409 {
-                assert!(matches!(error, RelayError::Transport(_)));
+                assert!(matches!(error, RelayError::Conflict(_)), "{error:?}");
             } else {
                 assert!(matches!(error, RelayError::Rejected(_)));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_conflict_envelope_is_a_conflict_that_keeps_the_message_and_does_not_permit_replacement()
+    -> anyhow::Result<()> {
+        let server = Server::new(|_, _| {
+            Some((
+                409,
+                serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
+            ))
+        })
+        .await;
+        let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
+        let error = client
+            .submit(
+                curvy_abi::RelayAction::Aggregation,
+                100,
+                2,
+                PIX_1,
+                &proof(),
+                &[],
+                "request",
+                "spend",
+                "intent",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RelayError::Conflict(_)), "{error:?}");
+        assert!(!error.permits_replacement());
+        let text = error.to_string();
+        assert!(text.contains("another proof generation is active"), "{text}");
+        assert!(text.contains("HTTP 409"), "{text}");
+        Ok(())
+    }
+
+    /// The stub server sends JSON, which escapes control characters, so the quoting is tested directly.
+    #[test]
+    fn a_conflict_body_is_quoted_without_control_characters() {
+        let quoted = quote_body("busy\nretry\r\n\tlater\u{1b}[31m now\u{85}!");
+        assert!(!quoted.chars().any(char::is_control), "{quoted:?}");
+        for word in ["busy", "retry", "later", "now"] {
+            assert!(quoted.contains(word), "{quoted:?}");
+        }
+        assert_eq!(
+            quote_body(&"é\n".repeat(MAX_CONFLICT_BODY_CHARS)).chars().count(),
+            MAX_CONFLICT_BODY_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_multi_byte_conflict_body_is_bounded_by_characters() -> anyhow::Result<()> {
+        let message = "é".repeat(5_000);
+        let server = Server::new(move |_, _| Some((409, serde_json::json!({"message": message})))).await;
+        let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
+        let error = client
+            .submit(
+                curvy_abi::RelayAction::Aggregation,
+                100,
+                2,
+                PIX_1,
+                &proof(),
+                &[],
+                "request",
+                "spend",
+                "intent",
+            )
+            .await
+            .unwrap_err();
+        let RelayError::Conflict(text) = error else {
+            anyhow::bail!("not a conflict: {error:?}");
+        };
+        assert!(text.contains('é'));
+        assert!(
+            text.chars().count() < MAX_CONFLICT_BODY_CHARS + 64,
+            "{}",
+            text.chars().count()
+        );
         Ok(())
     }
 }

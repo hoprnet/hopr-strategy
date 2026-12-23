@@ -118,6 +118,52 @@ pub struct LifecycleNode<C, G = EmptyGraph, V = EmptyNetworkView> {
     /// fails instead of delegating to the chain, so a test can drive the
     /// strategy's run-before-first-tick failure path.
     fail_subscription: bool,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
+}
+
+/// Overrides the chain status a [`LifecycleNode`] reports, from outside the node.
+///
+/// Stands in for a chain connector that has detected its own trouble, such as writes that keep timing
+/// out, so a test of the strategy can assume the chain reports it and check what the strategy does about
+/// it. Clones share the same setting.
+#[derive(Clone, Debug, Default)]
+pub struct ChainStatusControl(std::sync::Arc<ChainStatusState>);
+
+#[derive(Debug, Default)]
+struct ChainStatusState {
+    status: std::sync::Mutex<Option<ComponentStatus>>,
+    /// How many times [`HasChainApi::status`] has read through this override — lets a test prove a
+    /// strategy is still actively ticking (and so still reading live status) throughout a wait,
+    /// rather than inferring liveness from its last-known output not having changed, which a
+    /// strategy that silently stopped ticking partway through would show just the same.
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ChainStatusControl {
+    /// Makes the node report `status` until [`ChainStatusControl::reset`].
+    pub fn set(&self, status: ComponentStatus) {
+        *self.0.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
+    }
+
+    /// Makes the node report the chain's own status again.
+    pub fn reset(&self) {
+        *self.0.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// How many times the status has been read since this handle (or a clone of it) was created.
+    pub fn reads(&self) -> usize {
+        self.0.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn get(&self) -> Option<ComponentStatus> {
+        self.0.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl<C> LifecycleNode<C> {
@@ -128,6 +174,7 @@ impl<C> LifecycleNode<C> {
             graph: EmptyGraph,
             network: EmptyNetworkView,
             fail_subscription: false,
+            chain_status: ChainStatusControl::default(),
         }
     }
 }
@@ -143,7 +190,13 @@ impl<C, G, V> LifecycleNode<C, G, V> {
             graph,
             network,
             fail_subscription: false,
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Makes event-subscription fail, so the strategy's `run` returns before its
@@ -171,7 +224,7 @@ where
     }
 
     fn status(&self) -> ComponentStatus {
-        self.chain.component_status()
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
     }
 
     fn wait_for_on_chain_event<F>(
@@ -821,6 +874,8 @@ pub struct TicketNode<C> {
     /// Receiver, taken on the first `subscribe_to_actionable_events` call and
     /// merged into the actionable-event stream.
     injected_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<ActionableEvent>>>,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
 }
 
 impl<C> TicketNode<C> {
@@ -831,7 +886,13 @@ impl<C> TicketNode<C> {
             tickets,
             injected_tx,
             injected_rx: Mutex::new(Some(injected_rx)),
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Emits a `WinningTicket` actionable event for the first queued ticket,
@@ -847,7 +908,38 @@ impl<C> TicketNode<C> {
     }
 }
 
-impl_has_chain_api!(TicketNode, |node| &node.chain);
+impl<C> HasChainApi for TicketNode<C>
+where
+    C: HoprChainApi + ComponentStatusReporter + Clone + Send + Sync + 'static,
+{
+    type ChainApi = C;
+    type ChainError = <C as HoprChainApi>::ChainError;
+
+    fn identity(&self) -> &NodeOnchainIdentity {
+        static IDENTITY: std::sync::OnceLock<NodeOnchainIdentity> = std::sync::OnceLock::new();
+        IDENTITY.get_or_init(NodeOnchainIdentity::default)
+    }
+
+    fn chain_api(&self) -> &C {
+        &self.chain
+    }
+
+    fn status(&self) -> ComponentStatus {
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
+    }
+
+    fn wait_for_on_chain_event<F>(
+        &self,
+        _predicate: F,
+        _context: String,
+        _timeout: Duration,
+    ) -> EventWaitResult<Self::ChainError, Self::ChainError>
+    where
+        F: Fn(&ChainEvent) -> bool + Send + Sync + 'static,
+    {
+        unimplemented!("tests do not call wait_for_on_chain_event")
+    }
+}
 
 impl<C> HasTicketManagement for TicketNode<C>
 where
@@ -905,6 +997,8 @@ pub struct PixNode<C> {
     /// Receiver, taken on the first `subscribe_to_actionable_events` call and
     /// merged into the actionable-event stream.
     injected_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<ActionableEvent>>>,
+    /// What [`HasChainApi::status`] reports instead of the chain's own status, while set.
+    chain_status: ChainStatusControl,
 }
 
 impl<C> PixNode<C> {
@@ -915,7 +1009,13 @@ impl<C> PixNode<C> {
             identity,
             injected_tx,
             injected_rx: Mutex::new(Some(injected_rx)),
+            chain_status: ChainStatusControl::default(),
         }
+    }
+
+    /// The control that overrides the chain status this node reports.
+    pub fn chain_status(&self) -> ChainStatusControl {
+        self.chain_status.clone()
     }
 
     /// Emits a PIX actionable event, mirroring what the real node's event source
@@ -942,7 +1042,7 @@ where
     }
 
     fn status(&self) -> ComponentStatus {
-        self.chain.component_status()
+        self.chain_status.get().unwrap_or_else(|| self.chain.component_status())
     }
 
     fn wait_for_on_chain_event<F>(

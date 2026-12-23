@@ -42,6 +42,14 @@ pub mod auto_approval;
 pub mod auto_funding;
 #[cfg(feature = "strategy-auto-redeeming")]
 pub mod auto_redeeming;
+#[cfg(any(
+    feature = "strategy-auto-funding",
+    feature = "strategy-auto-redeeming",
+    feature = "strategy-closure-finalizer",
+    feature = "strategy-pix-test",
+    feature = "strategy-pix-curvy"
+))]
+mod chain_aware;
 #[cfg(feature = "strategy-closure-finalizer")]
 pub mod channel_finalizer;
 #[cfg(feature = "strategy-channel-lifecycle")]

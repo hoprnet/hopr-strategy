@@ -96,7 +96,7 @@ pub mod recovery_store;
 mod store;
 pub mod strategy;
 
-use hopr_api::node::{PixAddressId, PixDepositData};
+use hopr_api::node::{PixAddressId, PixDepositData, PixPoolId};
 
 use crate::errors::StrategyError;
 
@@ -112,11 +112,12 @@ use crate::errors::StrategyError;
 ///
 /// The one case where reaching for it is reasonable in a pool of your own is the *empty* one, via
 /// [`for_id`](Self::for_id) — a pool with no side-channel payload at all still cannot use `()`. The
-/// associated type must round-trip through [`PixDepositData`] in both directions, and
-/// `PixDepositData` is a *pair*: an allocation id plus the bytes. Producing one back therefore
-/// needs the id, and the conversion is on the payload type rather than on the pool, so the id has
-/// to be kept somewhere. `PixDepositData` is not optional on the events either, so "nothing to
-/// carry" is spelled as empty bytes rather than as an absent payload.
+/// associated type must round-trip through [`PixDepositData`] in both directions. `PixDepositData`
+/// carries a pool id, an allocation id and the bytes, but every pool here is `PixPoolId::ORIGINAL`
+/// by construction, so only the allocation id needs keeping to produce one back; the conversion is
+/// on the payload type rather than on the pool, so that id has to be kept somewhere. `PixDepositData`
+/// is not optional on the events either, so "nothing to carry" is spelled as empty bytes rather than
+/// as an absent payload.
 ///
 /// What any bytes *mean* is the receiving pool's business, so no meaning is imposed here: a pool
 /// that requires a particular payload checks for it itself, where the payload reaches it — see
@@ -159,7 +160,7 @@ use crate::errors::StrategyError;
 /// use std::num::NonZeroU32;
 ///
 /// use hopr_api::{
-///     node::{PixAddressId, PixDepositData},
+///     node::{PixAddressId, PixDepositData, PixPoolId},
 ///     types::{internal::prelude::HoprPseudonym, primitive::prelude::BytesRepresentable},
 /// };
 /// use hopr_strategy::pix::ByteDepositData;
@@ -170,10 +171,7 @@ use crate::errors::StrategyError;
 ///     NonZeroU32::new(1).expect("non-zero"),
 /// );
 ///
-/// let received = PixDepositData {
-///     id,
-///     data: vec![0xde, 0xad].into(),
-/// };
+/// let received = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![0xde, 0xad]);
 ///
 /// let payload = ByteDepositData::try_from(received)?;
 /// assert_eq!(payload.id(), &id);
@@ -305,10 +303,7 @@ impl TryFrom<ByteDepositData> for PixDepositData {
     type Error = StrategyError;
 
     fn try_from(value: ByteDepositData) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: value.0,
-            data: value.1,
-        })
+        Ok(Self::new(PixPoolId::ORIGINAL, value.0, value.1))
     }
 }
 

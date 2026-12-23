@@ -29,7 +29,7 @@ use curvy_core::{
 use hopr_api::{
     ChainKeypair,
     chain::{DepositPool, PoolTransferSource},
-    node::{HasChainApi, PixAddressId, PixDepositData},
+    node::{HasChainApi, PixAddressId, PixDepositData, PixPoolId},
     types::{
         chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
         crypto::prelude::{BjjKeypair, BjjPublicKey, Bn254Keypair, CurvyScanPublicKey, CurvyScanSecret, Keypair},
@@ -1717,15 +1717,9 @@ fn deposit_data_round_trips_through_the_wire_form() -> anyhow::Result<()> {
     assert_eq!(back.scan_key(), &secret.public());
 
     // Not a scan identity: refused at the boundary, before any pool logic runs.
-    let garbage = PixDepositData {
-        id,
-        data: vec![7u8; 65].into(),
-    };
+    let garbage = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![7u8; 65]);
     assert!(CurvyDepositData::try_from(garbage).is_err());
-    let empty = PixDepositData {
-        id,
-        data: Box::default(),
-    };
+    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Box::<[u8]>::default());
     assert!(CurvyDepositData::try_from(empty).is_err());
     Ok(())
 }
@@ -2759,6 +2753,57 @@ async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The journal keys its records by id, so an id more than once in a batch gets the whole failure,
+/// whether the journal lists it as settled or as unsubmitted, while the other items keep their own
+/// outcome.
+#[tokio::test]
+async fn a_repeated_id_in_a_failed_batch_keeps_the_whole_failure() -> anyhow::Result<()> {
+    let (repeated, single) = (pix_id(1), pix_id(2));
+    for repeated_settled in [true, false] {
+        let (settled, unsubmitted) = if repeated_settled {
+            (vec![repeated], vec![single])
+        } else {
+            (vec![single], vec![repeated])
+        };
+        let adapter = RecordingAdapter::consistent();
+        adapter
+            .allocate_failures
+            .lock()
+            .push_back(RsSdkCurvyAdapterError::WithProgress {
+                error: Box::new(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned())),
+                settled,
+                unsubmitted,
+            });
+        let harness = harness(adapter, Duration::from_secs(5)).await?;
+        let pool = &harness.pool;
+        let data = pool.generate_deposit_data(&repeated).await?;
+        let deposits = vec![
+            (repeated, *BjjKeypair::random().public(), ten(), data.clone()),
+            (repeated, *BjjKeypair::random().public(), ten(), data),
+            (
+                single,
+                *BjjKeypair::random().public(),
+                ten(),
+                pool.generate_deposit_data(&single).await?,
+            ),
+        ];
+
+        let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes[..2] {
+            let error = outcome.as_ref().unwrap_err();
+            assert!(!error.moved_no_funds(), "repeated settled={repeated_settled}: {error}");
+        }
+        if repeated_settled {
+            let error = outcomes[2].as_ref().unwrap_err();
+            assert!(error.moved_no_funds(), "{error}");
+        } else {
+            assert!(matches!(outcomes[2], Ok((id, ())) if id == single));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_notes_preserve_state_and_reconciliation_can_retry() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
@@ -3003,6 +3048,58 @@ async fn pool_transfer_from_the_funding_allocates() -> anyhow::Result<()> {
         &[(dst_id, dst, *data.scan_key(), ten())]
     );
     assert_eq!(harness.adapter.funded.lock().len(), 1);
+    Ok(())
+}
+
+/// A transfer is a batch of one: when its allocation fails behind progress, the journal places the deposit, and any
+/// other failure comes back as it is, typed.
+#[tokio::test]
+async fn a_single_deposit_follows_the_progress_of_its_failed_allocation() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    pool.fund(HoprBalance::new_base(30)).await?;
+    let dst_id = pix_id(2);
+    let dst = *BjjKeypair::random().public();
+    let data = pool.generate_deposit_data(&dst_id).await?;
+    let transfer = || pool.pool_transfer(PoolTransferSource::Funding, &dst_id, dst, data.clone(), Some(ten()));
+    let progress = |settled: Vec<PixAddressId>, unsubmitted: Vec<PixAddressId>| RsSdkCurvyAdapterError::WithProgress {
+        error: Box::new(RsSdkCurvyAdapterError::NoFunding { required: 10 }),
+        settled,
+        unsubmitted,
+    };
+
+    // Settled by an earlier run: paid.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![dst_id], vec![]));
+    transfer().await?;
+
+    // Not carried by any aggregation: fund-free, with the failure's meaning.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![], vec![dst_id]));
+    let error = transfer().await.unwrap_err();
+    assert!(error.moved_no_funds(), "{error}");
+    assert!(super::is_out_of_funding(&error), "{error}");
+
+    // Any other failure is not rebuilt.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned()));
+    let error = transfer().await.unwrap_err();
+    assert!(
+        matches!(
+            super::adapter_error(&error),
+            Some(RsSdkCurvyAdapterError::InvalidValue(text)) if text == "typed"
+        ),
+        "{error:?}"
+    );
     Ok(())
 }
 
@@ -3335,6 +3432,50 @@ async fn a_tree_that_never_catches_up_fails_within_the_tracking_budget() -> anyh
     Ok(())
 }
 
+/// A `409` for a spend an older submission holds is waited out like any relayer lag, and a
+/// batch item keeps its class.
+#[tokio::test]
+async fn a_relayer_spend_conflict_is_waited_out_and_pending() -> anyhow::Result<()> {
+    use super::{
+        relayer::{RelayClient, http_tests::Server},
+        sdk::RsSdkCurvyAdapterError,
+    };
+
+    let server = Server::new(|_, _| {
+        Some((
+            409,
+            serde_json::json!({"error":"ConflictError","message":"another proof generation is active"}),
+        ))
+    })
+    .await;
+    let client = RelayClient::new(server.url.clone(), Duration::from_secs(2))?;
+    let error = client
+        .submit(
+            curvy_abi::RelayAction::Aggregation,
+            100,
+            2,
+            super::relayer::http_tests::PIX_1,
+            &super::relayer::http_tests::proof(),
+            &[],
+            "request",
+            "spend",
+            "intent",
+        )
+        .await
+        .unwrap_err();
+    let error = RsSdkCurvyAdapterError::from(error);
+    assert!(super::is_retryable_lag(&error.to_string()), "{error}");
+    let pool_error = super::CurvyDepositPoolError::Adapter(error.into());
+    assert!(!pool_error.moved_no_funds(), "{pool_error}");
+    let error: StrategyError = pool_error.into();
+    assert!(error.is_reconciliation_pending(), "{error}");
+    assert!(!error.moved_no_funds(), "{error}");
+    let cloned = super::clone_error(&error);
+    assert!(cloned.is_reconciliation_pending(), "{cloned}");
+    assert!(!cloned.moved_no_funds(), "{cloned}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_relayer_gateway_error_is_waited_out() -> anyhow::Result<()> {
     use super::{
@@ -3367,6 +3508,9 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
         super::CurvyDepositPoolError::ReconciliationPending,
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::AmbiguousAllocation.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayAttemptLimit.into()),
+        super::CurvyDepositPoolError::Adapter(
+            RsSdkCurvyAdapterError::Relay(super::relayer::RelayError::Conflict("HTTP 409 Conflict".into())).into(),
+        ),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityPending.into()),
         super::CurvyDepositPoolError::Adapter(RsSdkCurvyAdapterError::RelayFinalityUnavailable("rpc".into()).into()),
     ] {
@@ -3393,8 +3537,6 @@ fn only_a_reconciliation_block_is_a_pending_deposit() {
             RsSdkCurvyAdapterError::AfterSubmission {
                 source: anyhow::anyhow!("boom"),
                 out_of_funding: false,
-                settled: Vec::new(),
-                unsubmitted: Vec::new(),
             }
             .into(),
         ),
@@ -3485,8 +3627,6 @@ fn only_fund_free_failures_release_the_spend_budget() {
         RsSdkCurvyAdapterError::AfterSubmission {
             source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
             out_of_funding: true,
-            settled: Vec::new(),
-            unsubmitted: Vec::new(),
         }
         .into(),
     )
@@ -3543,9 +3683,11 @@ fn a_partly_settled_batch_is_told_apart_per_item() {
 
     let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
     let error: StrategyError = super::CurvyDepositPoolError::Adapter(
-        RsSdkCurvyAdapterError::AfterSubmission {
-            source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
-            out_of_funding: true,
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(RsSdkCurvyAdapterError::AfterSubmission {
+                source: anyhow::anyhow!("the private pool has no committed note large enough to fund 10 wei"),
+                out_of_funding: true,
+            }),
             settled: vec![landed],
             unsubmitted: vec![unpaid],
         }
@@ -3556,7 +3698,36 @@ fn a_partly_settled_batch_is_told_apart_per_item() {
     assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
     let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
     assert!(unpaid.moved_no_funds(), "{unpaid}");
+    assert!(super::is_out_of_funding(&unpaid), "{unpaid}");
     let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(!in_flight.moved_no_funds(), "{in_flight}");
+}
+
+/// A later chunk's failure that is not tagged, such as a pending finality, still reports the
+/// batch progress, and the items the journal does not place keep the failure's class.
+#[test]
+fn an_untagged_later_chunk_failure_is_told_apart_per_item() {
+    use super::sdk::RsSdkCurvyAdapterError;
+
+    let (landed, unpaid, in_flight) = (pix_id(1), pix_id(2), pix_id(3));
+    let error: StrategyError = super::CurvyDepositPoolError::Adapter(
+        RsSdkCurvyAdapterError::WithProgress {
+            error: Box::new(RsSdkCurvyAdapterError::RelayFinalityPending),
+            settled: vec![landed],
+            unsubmitted: vec![unpaid],
+        }
+        .into(),
+    )
+    .into();
+    assert!(error.is_reconciliation_pending(), "{error}");
+    assert!(!error.moved_no_funds(), "{error}");
+
+    assert!(matches!(super::batch_item_outcome(&error, landed), Ok((id, ())) if id == landed));
+    let unpaid = super::batch_item_outcome(&error, unpaid).unwrap_err();
+    assert!(unpaid.moved_no_funds(), "{unpaid}");
+    assert!(!super::is_out_of_funding(&unpaid), "{unpaid}");
+    let in_flight = super::batch_item_outcome(&error, in_flight).unwrap_err();
+    assert!(in_flight.is_reconciliation_pending(), "{in_flight}");
     assert!(!in_flight.moved_no_funds(), "{in_flight}");
 }
 

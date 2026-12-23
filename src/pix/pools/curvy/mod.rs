@@ -145,7 +145,7 @@ use hopr_api::{
         BatchOutcomes, ChainValues, ChainWriteAccountOperations, DepositNotification, DepositPool, PoolTransferSource,
         SubmissionFailure,
     },
-    node::{HasChainApi, PixAddressId, PixDepositData},
+    node::{HasChainApi, PixAddressId, PixDepositData, PixPoolId},
     types::{
         chain::prelude::Erc777Payload,
         crypto::prelude::{
@@ -697,10 +697,7 @@ impl TryFrom<CurvyDepositData> for PixDepositData {
 
     fn try_from(value: CurvyDepositData) -> Result<Self, Self::Error> {
         let bytes: [u8; CURVY_SCAN_PUBLIC_KEY_SIZE] = value.scan_key.into();
-        Ok(Self {
-            id: value.id,
-            data: bytes.into(),
-        })
+        Ok(Self::new(PixPoolId::ORIGINAL, value.id, bytes))
     }
 }
 
@@ -805,7 +802,7 @@ impl CurvyDepositPoolError {
             // Both are refusals made before this item's aggregation could be submitted. A
             // failure raised after an earlier chunk was submitted arrives as
             // `AfterSubmission`, so it is not mistaken for one of these.
-            Self::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+            Self::Adapter(error) => match adapter_error_class(error) {
                 Some(
                     sdk::RsSdkCurvyAdapterError::NoFunding { .. }
                     | sdk::RsSdkCurvyAdapterError::AllocationCancelled
@@ -851,12 +848,14 @@ impl CurvyDepositPoolError {
             // The recovery state is not confirmed by the endpoint yet.
             Self::ReconciliationPending => true,
             Self::Adapter(error) => matches!(
-                error.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
+                adapter_error_class(error),
                 Some(
                     sdk::RsSdkCurvyAdapterError::AmbiguousAllocation
                         | sdk::RsSdkCurvyAdapterError::RelayAttemptLimit
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityPending
                         | sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(_)
+                        // The relayer holds an earlier submission over the same notes; it settles first.
+                        | sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(_))
                 )
             ),
             _ => false,
@@ -881,7 +880,7 @@ impl CurvyDepositPoolError {
         let Self::Adapter(error) = self else {
             return false;
         };
-        match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+        match adapter_error_class(error) {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { .. }) => true,
             // A drain that followed an earlier chunk keeps its meaning through the tag, so it is
             // still recognisable as exhaustion even though it is no longer refundable.
@@ -918,6 +917,13 @@ pub fn is_out_of_funding(error: &StrategyError) -> bool {
     }
 }
 
+/// The adapter error behind `error`, seen through the batch progress a later chunk's failure carries.
+fn adapter_error_class(error: &anyhow::Error) -> Option<&sdk::RsSdkCurvyAdapterError> {
+    error
+        .downcast_ref::<sdk::RsSdkCurvyAdapterError>()
+        .map(sdk::RsSdkCurvyAdapterError::class)
+}
+
 /// Reproduces a pool-level error for one batch item, keeping the class a refund keys on.
 ///
 /// `StrategyError` is not `Clone`. `allocate` returns `Other(CurvyDepositPoolError)`, which is
@@ -934,23 +940,29 @@ fn clone_error(error: &StrategyError) -> StrategyError {
     }
 }
 
-/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
-/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
-/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
-fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
-    let adapter = match error {
+/// The SDK adapter's own error inside a pool error, when that is what it holds.
+fn adapter_error(error: &StrategyError) -> Option<&sdk::RsSdkCurvyAdapterError> {
+    match error {
         StrategyError::Other(error) => match error.downcast_ref::<CurvyDepositPoolError>() {
             Some(CurvyDepositPoolError::Adapter(adapter)) => adapter.downcast_ref::<sdk::RsSdkCurvyAdapterError>(),
             _ => None,
         },
         _ => None,
-    };
-    if let Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
-        source,
-        out_of_funding,
+    }
+}
+
+/// One batch item's share of a failed allocation. After a partial settlement, an item an earlier
+/// chunk completed succeeded and one no aggregation carried moved nothing, so a later top-up can
+/// still pay it. Every other item gets [`clone_error`], which keeps the failure's class.
+///
+/// The journal keys its records by id. A caller must not use this for an id that occurs more than
+/// once in the batch: the journal cannot tell which entry its record belongs to.
+fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAddressId, ()), StrategyError> {
+    if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
+        error: failure,
         settled,
         unsubmitted,
-    }) = adapter
+    }) = adapter_error(error)
     {
         if settled.contains(&id) {
             return Ok((id, ()));
@@ -958,8 +970,8 @@ fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAdd
         if unsubmitted.contains(&id) {
             return Err(CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::BeforeSubmission {
-                    source: anyhow::anyhow!("{source}"),
-                    out_of_funding: *out_of_funding,
+                    source: anyhow::anyhow!("{failure}"),
+                    out_of_funding: is_out_of_funding(error),
                 }
                 .into(),
             )
@@ -982,24 +994,19 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
         // Rebuilt from its own type, not its Display string: `moved_no_funds` and
         // `is_reconciliation_pending` downcast, so a string would erase the classification and a
         // fund-free batch would never refund, nor a pending one be counted as pending.
-        CurvyDepositPoolError::Adapter(error) => match error.downcast_ref::<sdk::RsSdkCurvyAdapterError>() {
+        CurvyDepositPoolError::Adapter(error) => match adapter_error_class(error) {
             Some(sdk::RsSdkCurvyAdapterError::NoFunding { required }) => {
                 CurvyDepositPoolError::Adapter(sdk::RsSdkCurvyAdapterError::NoFunding { required: *required }.into())
             }
-            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission {
-                source,
-                out_of_funding,
-                settled,
-                unsubmitted,
-            }) => CurvyDepositPoolError::Adapter(
-                sdk::RsSdkCurvyAdapterError::AfterSubmission {
-                    source: anyhow::anyhow!("{source}"),
-                    out_of_funding: *out_of_funding,
-                    settled: settled.clone(),
-                    unsubmitted: unsubmitted.clone(),
-                }
-                .into(),
-            ),
+            Some(sdk::RsSdkCurvyAdapterError::AfterSubmission { source, out_of_funding }) => {
+                CurvyDepositPoolError::Adapter(
+                    sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                        source: anyhow::anyhow!("{source}"),
+                        out_of_funding: *out_of_funding,
+                    }
+                    .into(),
+                )
+            }
             Some(sdk::RsSdkCurvyAdapterError::BeforeSubmission { source, out_of_funding }) => {
                 CurvyDepositPoolError::Adapter(
                     sdk::RsSdkCurvyAdapterError::BeforeSubmission {
@@ -1029,6 +1036,11 @@ fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
             Some(sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason)) => CurvyDepositPoolError::Adapter(
                 sdk::RsSdkCurvyAdapterError::RelayFinalityUnavailable(reason.clone()).into(),
             ),
+            Some(sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(reason))) => {
+                CurvyDepositPoolError::Adapter(
+                    sdk::RsSdkCurvyAdapterError::Relay(relayer::RelayError::Conflict(reason.clone())).into(),
+                )
+            }
             _ => CurvyDepositPoolError::Adapter(anyhow::anyhow!("{error}")),
         },
         CurvyDepositPoolError::ReconciliationPending => CurvyDepositPoolError::ReconciliationPending,
@@ -1832,7 +1844,23 @@ where
             // Kept typed rather than collapsed to `CriteriaNotSatisfied`, so
             // `is_out_of_funding` can tell exhaustion from any other fund-free failure
             // and the strategy can refund it.
-            StrategyError::other(error)
+            let error = StrategyError::other(error);
+            // The settled deposits turn into `Ok`, except an id repeated in a batch.
+            // If all of them settled, nothing else would show the failure.
+            if let Some(sdk::RsSdkCurvyAdapterError::WithProgress {
+                error: failure,
+                settled,
+                ..
+            }) = adapter_error(&error)
+                && !settled.is_empty()
+            {
+                tracing::warn!(
+                    error = %failure,
+                    settled = settled.len(),
+                    "a Curvy allocation failed after some of its deposits had settled"
+                );
+            }
+            error
         })
     }
 
@@ -1901,6 +1929,8 @@ fn is_transient_chain_read(message: &str) -> bool {
         // answer. A relayed submission is journalled before it is sent, so waiting one out and
         // retrying reconciles the earlier attempt instead of duplicating it.
         || message.contains("the Curvy relayer is unreachable:")
+        // `RelayError::Conflict`: an earlier submission holds the spend and settles on its own.
+        || message.contains("the Curvy relayer holds another submission over the same notes:")
         // The gate re-priced gas between the quote and the proof; the next attempt re-quotes.
         || message.contains("operator note does not cover the gas cost")
         // A truncated or reset response from the gateway or the indexer, on the way to a read.
@@ -2041,6 +2071,11 @@ where
     type PoolDepositData = CurvyDepositData;
     type Receipt = ();
 
+    // This strategy runs a single Curvy pool per node; there is no registry of several yet.
+    fn pool_id(&self) -> PixPoolId {
+        PixPoolId::ORIGINAL
+    }
+
     /// Mints the allocation's scan identity and persists its secret **before** returning the
     /// public half. Idempotent: asking twice for one allocation returns the same identity.
     async fn generate_deposit_data(&self, id: &PixAddressId) -> Result<Self::PoolDepositData, Self::Error> {
@@ -2156,11 +2191,18 @@ where
         } else {
             self.allocate(batch).await
         };
+        let mut occurrences = std::collections::HashMap::<PixAddressId, usize>::new();
+        for (_, (id, ..)) in &valid {
+            *occurrences.entry(*id).or_default() += 1;
+        }
         for (index, (id, ..)) in valid {
             outcomes[index] = Some(match &result {
                 Ok(()) => Ok((id, ())),
                 // One allocation call fails for the whole chunk, so every item carries the same
-                // failure, except where the journal tells an item's own outcome apart.
+                // failure, except where the journal tells an item's own outcome apart. An id that
+                // occurs more than once keeps the whole failure: the journal keys its record by id
+                // and cannot tell the entries apart.
+                Err(error) if occurrences[&id] > 1 => Err(clone_error(error)),
                 Err(error) => batch_item_outcome(error, id),
             });
         }
@@ -2338,7 +2380,21 @@ where
             .into());
         }
         let amount = amount.ok_or(CurvyDepositPoolError::FundingTransferNeedsAmount)?;
-        self.allocate(vec![(*dst_id, dst, *additional_dst_data.scan_key(), amount)])
-            .await
+        let result = self
+            .allocate(vec![(*dst_id, dst, *additional_dst_data.scan_key(), amount)])
+            .await;
+        match result {
+            // The journal may place the deposit: paid although the call failed, or carried by no aggregation.
+            // Only this error is rebuilt, any other keeps its typed source.
+            Err(error)
+                if matches!(
+                    adapter_error(&error),
+                    Some(sdk::RsSdkCurvyAdapterError::WithProgress { .. })
+                ) =>
+            {
+                batch_item_outcome(&error, *dst_id).map(|_| ())
+            }
+            other => other,
+        }
     }
 }

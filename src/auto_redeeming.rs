@@ -30,6 +30,7 @@ use serde_with::{DisplayFromStr, serde_as};
 use validator::Validate;
 
 use crate::{
+    chain_aware::ChainAware,
     errors::{StrategyError, StrategyError::CriteriaNotSatisfied},
     strategy::Strategy as StrategyTrait,
 };
@@ -134,12 +135,22 @@ impl AutoRedeemingStrategy {
     {
         StrategyError::validate_config(&self.cfg)?;
 
-        Ok(Box::new(AutoRedeemingStrategyInner {
-            cfg: self.cfg,
-            interval: self.interval,
-            node,
-            running_redemptions: new_redemption_cache(),
-        }))
+        // Only reports the chain's state. A redemption pays the node, it does not spend from the Safe, and the
+        // strategy lives on events that the lossy channel drops while nothing reads them: a winning ticket
+        // (`redeem_on_winning`) or a closure notice (`redeem_all_on_close`) missed during a pause may never be
+        // redeemed, because the periodic scan cannot find it.
+        Ok(Box::new(
+            ChainAware::new(
+                AutoRedeemingStrategyInner {
+                    cfg: self.cfg,
+                    interval: self.interval,
+                    node: node.clone(),
+                    running_redemptions: new_redemption_cache(),
+                },
+                node,
+            )
+            .reporting_only(),
+        ))
     }
 }
 

@@ -73,6 +73,18 @@ pub struct EligibilityConfig {
     #[default = 0.5]
     pub min_peer_quality_score: f64,
 
+    /// Latency factor `[0.0, 1.0]` applied to a channel-less peer's direct probe rate when
+    /// the graph's starvation verdict zeroes its combined score. Mirrors
+    /// `hopr_network_graph`'s own factor for a link with confirmed delivery but no latency
+    /// reading, which this fallback is in the same position as — it has no latency data
+    /// either, since `average_latency()` is withheld by the same starvation check as
+    /// `score()`. Keeps the fallback comparable to a normal score in open-candidate ranking
+    /// rather than letting an undiscounted probe rate outrank a genuinely faster peer.
+    /// Default: 0.5.
+    #[default = 0.5]
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub starvation_fallback_latency_score: f64,
+
     /// Weight applied to the graph edge score in the composite peer score.
     /// Default: 0.6.
     #[default = 0.6]
@@ -1843,6 +1855,39 @@ mod config_tests {
         use validator::Validate as _;
 
         assert!(ConcurrencyConfig::default().validate().is_ok());
+    }
+
+    #[rstest]
+    #[case::below_min(-0.1)]
+    #[case::above_max(1.1)]
+    fn eligibility_config_should_reject_an_out_of_range_starvation_fallback_latency_score(#[case] score: f64) {
+        use validator::Validate as _;
+
+        let eligibility = EligibilityConfig {
+            starvation_fallback_latency_score: score,
+            ..Default::default()
+        };
+
+        assert!(
+            eligibility.validate().is_err(),
+            "a score outside [0.0, 1.0] must be rejected"
+        );
+        assert!(
+            ChannelLifecycleConfig {
+                eligibility,
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "and must be rejected through the top-level config too"
+        );
+    }
+
+    #[test]
+    fn eligibility_config_should_accept_its_defaults() {
+        use validator::Validate as _;
+
+        assert!(EligibilityConfig::default().validate().is_ok());
     }
 
     /// Both bounds are exclusive, so each window covers `[start, bound)` and the
