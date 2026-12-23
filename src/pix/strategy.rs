@@ -2063,6 +2063,20 @@ async fn fund_below_floor<D, K>(
 /// The pool answers [`StrategyError::is_reconciliation_pending`] when it refused to start another
 /// aggregation until an earlier operation's outcome is known; nothing about this deposit failed.
 fn report_deposit_flush_failure(pool: PixPoolId, error: &StrategyError, id: Option<&PixAddressId>, count: u64) {
+    log_deposit_flush_failure(pool, error, id, count);
+    #[cfg(all(feature = "telemetry", not(test)))]
+    {
+        let label = pool_label(pool);
+        if error.is_reconciliation_pending() {
+            METRIC_PIX_DEPOSITS_PENDING.increment_by(&[&label], count);
+        } else {
+            METRIC_PIX_DEPOSITS_FAILED.increment_by(&[&label], count);
+        }
+    }
+}
+
+/// The log line of [`report_deposit_flush_failure`], for a caller that counts the outcome itself.
+fn log_deposit_flush_failure(pool: PixPoolId, error: &StrategyError, id: Option<&PixAddressId>, count: u64) {
     if error.is_reconciliation_pending() {
         tracing::warn!(
             %error,
@@ -2071,12 +2085,8 @@ fn report_deposit_flush_failure(pool: PixPoolId, error: &StrategyError, id: Opti
             count,
             "deposit flush deferred until an earlier Curvy operation is reconciled"
         );
-        #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_PIX_DEPOSITS_PENDING.increment_by(&[&pool_label(pool)], count);
     } else {
         tracing::error!(%error, %pool, ?id, count, "deposit flush failed");
-        #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_PIX_DEPOSITS_FAILED.increment_by(&[&pool_label(pool)], count);
     }
 }
 
@@ -2214,7 +2224,8 @@ where
                             everything_refused_for_good &= is_permanent_refusal(&error);
                             everything_unpaid_for_sure &= retry_cannot_pay_twice(&error);
                             pending += usize::from(error.is_reconciliation_pending());
-                            report_deposit_flush_failure(pool.pool_id(), &error, None, 1);
+                            // Logged only: the totals below count every item of the batch once.
+                            log_deposit_flush_failure(pool.pool_id(), &error, None, 1);
                         }
                     }
                 }
