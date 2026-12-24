@@ -148,7 +148,10 @@ pub use sdk::{
     RsSdkCurvyAdapterConfig, RsSdkCurvyAdapterError, ShieldFailure, ShieldResend,
 };
 use serde_with::{DisplayFromStr, serde_as};
-pub use state::{CurvyDepositState, CurvyEventKind, CurvyStateError, RedbCurvyDepositState};
+pub use state::{
+    CurvyDepositState, CurvyEventKind, CurvyStateError, DEPOSIT_COMPLETION_WINDOW, ExpectedAmount,
+    RedbCurvyDepositState,
+};
 pub use token::VaultToken;
 use validator::Validate;
 use zeroize::Zeroizing;
@@ -747,6 +750,14 @@ pub struct CurvyWithdrawalOutcome {
     pub withdrawn: HoprBalance,
 }
 
+/// Result of a multi-owner SDK withdrawal.
+pub struct CurvyOwnersWithdrawalOutcome {
+    /// Per allocation, the note identifiers that must be removed from its spendable set.
+    pub spent_note_ids: Vec<(PixAddressId, Vec<String>)>,
+    /// What the proof moved to the destination, for all owners together.
+    pub withdrawn: HoprBalance,
+}
+
 // ---------------------------------------------------------------------------
 // The pool
 // ---------------------------------------------------------------------------
@@ -807,15 +818,7 @@ impl CurvyDepositPoolError {
             // Both are refusals made before this item's aggregation could be submitted. A
             // failure raised after an earlier chunk was submitted arrives as
             // `AfterSubmission`, so it is not mistaken for one of these.
-            Self::Adapter(error) => match adapter_error_class(error) {
-                Some(
-                    sdk::RsSdkCurvyAdapterError::NoFunding { .. }
-                    | sdk::RsSdkCurvyAdapterError::AllocationCancelled
-                    | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. },
-                ) => true,
-                Some(sdk::RsSdkCurvyAdapterError::Sdk(error)) => is_pre_submission_refusal(&error.to_string()),
-                _ => false,
-            },
+            Self::Adapter(error) => adapter_error_class(error).is_some_and(class_moved_no_funds),
             // A batch item rejected for naming another allocation never joined `allocate`, and a
             // funding transfer with no amount is refused before the adapter is touched.
             Self::MismatchedDepositData { .. }
@@ -923,6 +926,26 @@ pub fn is_out_of_funding(error: &StrategyError) -> bool {
     }
 }
 
+/// Whether an adapter error of class `class` proves its call moved no funds: a refusal raised
+/// before anything of the call was submitted.
+fn class_moved_no_funds(class: &sdk::RsSdkCurvyAdapterError) -> bool {
+    match class {
+        sdk::RsSdkCurvyAdapterError::NoFunding { .. }
+        | sdk::RsSdkCurvyAdapterError::AllocationCancelled
+        | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. } => true,
+        sdk::RsSdkCurvyAdapterError::Sdk(error) => is_pre_submission_refusal(&error.to_string()),
+        _ => false,
+    }
+}
+
+/// Whether `error`, as an adapter returned it, proves its call moved no funds.
+fn adapter_error_moved_no_funds(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<sdk::RsSdkCurvyAdapterError>()
+        .map(sdk::RsSdkCurvyAdapterError::class)
+        .is_some_and(class_moved_no_funds)
+}
+
 /// The adapter error behind `error`, seen through the batch progress a later chunk's failure carries.
 fn adapter_error_class(error: &anyhow::Error) -> Option<&sdk::RsSdkCurvyAdapterError> {
     error
@@ -985,6 +1008,25 @@ fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAdd
         }
     }
     Err(clone_error(error))
+}
+
+/// The share of a failed allocation of an id that occurs more than once in the batch. If the
+/// failure carries progress, the id may have been paid once: its share never counts as fund-free
+/// then, whatever the class of the failure and whichever list names the id.
+fn repeated_item_error(error: &StrategyError) -> StrategyError {
+    match adapter_error(error) {
+        Some(sdk::RsSdkCurvyAdapterError::WithProgress { error: failure, .. }) if class_moved_no_funds(failure) => {
+            CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                    source: anyhow::anyhow!("{failure}"),
+                    out_of_funding: is_out_of_funding(error),
+                }
+                .into(),
+            )
+            .into()
+        }
+        _ => clone_error(error),
+    }
 }
 
 /// Rebuilds a [`CurvyDepositPoolError`]. Only the variants that can reach a batch outcome are
@@ -1702,68 +1744,441 @@ where
         detect::bjj_secret(key).map_err(CurvyDepositPoolError::InvalidReconstructedSecret)
     }
 
-    /// Drops notes whose nullifiers the chain has already seen — a sweep that was submitted but
-    /// whose outcome was lost — and returns the rest.
-    async fn reconcile_spent_notes(
-        &self,
-        id: &PixAddressId,
-        notes: Vec<CommittedCurvyNote>,
-    ) -> Result<Vec<CommittedCurvyNote>, CurvyDepositPoolError> {
-        let mut spent_ids = Vec::new();
-        let mut unspent = Vec::with_capacity(notes.len());
-        for note in notes {
+    /// The committed notes the store has for the allocation `id`, told apart by whether the chain
+    /// has seen their nullifiers. The store is left as it is.
+    ///
+    /// Notes marked by [`CurvyDepositState::mark_spent`] count as spent without asking: an index
+    /// that serves finalized checkpoints reports a nullifier only some time after its withdrawal
+    /// was included.
+    async fn stored_notes(&self, id: &PixAddressId, key: &BjjKeypair) -> Result<StoredNotes, CurvyDepositPoolError> {
+        let marked = self.tracker.state.marked_spent(id)?;
+        let mut stored = StoredNotes {
+            secret: Self::bjj_secret(key)?,
+            expected: self.tracker.state.expected_amount(id)?,
+            unspent: Vec::new(),
+            spent: Vec::new(),
+        };
+        for note in self.tracker.state.committed_notes(id)? {
             let nullifier = U256::from_be_bytes(fr_to_be_32(&note.note.nullifier()));
-            if self
-                .index
-                .nullifier_spent(format!("{nullifier:#066x}"))
-                .await
-                .map_err(CurvyDepositPoolError::Indexer)?
+            if marked.contains(&committed_note_id(&note))
+                || self
+                    .index
+                    .nullifier_spent(format!("{nullifier:#066x}"))
+                    .await
+                    .map_err(CurvyDepositPoolError::Indexer)?
             {
-                let note_id = U256::from_be_bytes(fr_to_be_32(&note.note.id()));
-                spent_ids.push(format!("{note_id:#066x}"));
+                stored.spent.push(note);
             } else {
-                unspent.push(note);
+                stored.unspent.push(note);
             }
         }
-        if !spent_ids.is_empty() {
-            self.remove_spent_notes_retry(id, &spent_ids)?;
-        }
-        Ok(unspent)
+        Ok(stored)
     }
 
-    fn remove_spent_notes_retry(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyDepositPoolError> {
+    /// Runs the store cleanup `op`, up to three times.
+    fn retry_cleanup<T>(&self, op: impl Fn(&S) -> Result<T, CurvyStateError>) -> Result<T, CurvyDepositPoolError> {
         let mut last_error = None;
         for _ in 0..3 {
-            match self.tracker.state.remove_spent_notes(id, note_ids) {
-                Ok(()) => return Ok(()),
+            match op(&self.tracker.state) {
+                Ok(done) => return Ok(done),
                 Err(error) => last_error = Some(error),
             }
         }
         Err(last_error.expect("at least one cleanup attempt was made").into())
     }
 
-    /// Waits — up to [`CurvyDepositPoolConfig::max_deposit_tracking_time`] — for any committed
-    /// note to appear for `id`, using the same discovery path as
-    /// [`notify_deposit`](DepositPool::notify_deposit). Resolves at once if one is already there.
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyDepositPoolError> {
+        self.retry_cleanup(|state| state.mark_spent(id, note_ids))
+    }
+
+    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyDepositPoolError> {
+        self.retry_cleanup(|state| state.settle_sweep(id, spent_note_ids))
+    }
+
+    /// Whether the allocation `id` owns nothing besides its spent notes `spent_note_ids` and is
+    /// unsettled only because its deposit was never announced. There is nothing to wait for then,
+    /// and its key is kept in case another note arrives.
+    fn is_swept_but_unannounced(
+        &self,
+        id: &PixAddressId,
+        spent_note_ids: &[String],
+    ) -> Result<bool, CurvyDepositPoolError> {
+        let state = &self.tracker.state;
+        let unannounced =
+            state.expected_amount(id)? == ExpectedAmount::Unknown && !state.owns_value_besides(id, spent_note_ids)?;
+        if unannounced {
+            tracing::warn!(
+                allocation = ?id,
+                "swept an allocation whose deposit was never announced; its key is kept in case another note arrives"
+            );
+        }
+        Ok(unannounced)
+    }
+
+    /// Runs `attempt` until it stops failing on lag: the SDK proves a sweep against the tree it
+    /// syncs from the note source, and when the notes come from Curvy's indexer that tree is a
+    /// *finalized* checkpoint, which trails the chain's own note index while a batch settles
+    /// ("index did not reconcile"). That lag is waited out within
+    /// [`CurvyDepositPoolConfig::max_deposit_tracking_time`], the budget an allocation gets.
+    async fn retry_sweep_lag<T, F, Fut>(&self, ids: &[PixAddressId], mut attempt: F) -> Result<T, CurvyDepositPoolError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, A::Error>>,
+    {
+        let deadline = tokio::time::Instant::now() + self.cfg.max_deposit_tracking_time;
+        let poll = tree_lag_poll_interval(self.cfg.max_deposit_tracking_time);
+        let mut waited = 0u32;
+        loop {
+            match attempt().await {
+                Ok(outcome) => {
+                    if waited > 0 {
+                        tracing::info!(
+                            allocations = ?ids,
+                            attempts = waited + 1,
+                            "swept once the committed tree caught up with the chain"
+                        );
+                    }
+                    return Ok(outcome);
+                }
+                Err(error) if is_retryable_lag(&error.to_string()) && tokio::time::Instant::now() + poll < deadline => {
+                    waited += 1;
+                    tracing::info!(
+                        allocations = ?ids,
+                        %error,
+                        attempt = waited,
+                        retry_in = ?poll,
+                        "the committed tree or the chain read behind it is not ready for the sweep yet; waiting"
+                    );
+                    tokio::time::sleep(poll).await;
+                }
+                Err(error) => return Err(CurvyDepositPoolError::Adapter(error.into())),
+            }
+        }
+    }
+
+    /// Watches `id` for a history scan, until the returned watch is dropped. Fails without a scan
+    /// secret: this node cannot look for notes of the allocation then.
+    fn watch_history(&self, id: &PixAddressId, address: BjjPublicKey) -> Result<HistoryWatch, CurvyDepositPoolError> {
+        // An amount no allocation reaches: a scan covers all of the history only while `id` is
+        // watched, and a waiter that resolves ends the watch.
+        self.watch_allocation(id, address, HoprBalance::from(U256::MAX))?
+            .ok_or(CurvyDepositPoolError::MissingScanSecret(*id))
+    }
+
+    /// Has the discovery scan all the index holds for the allocations of `watches` and store the
+    /// notes it finds. Returns whether that finished before `deadline`. The watches are to be
+    /// held until the allocations are settled.
+    ///
+    /// The watcher sees an allocation only while somebody waits for it, so the store may lack a
+    /// note that arrived meanwhile, for example during a proof or while the node was down.
+    async fn scan_history(&self, watches: &[HistoryWatch], deadline: tokio::time::Instant) -> bool {
+        if watches.is_empty() {
+            // The watcher rests while nobody waits.
+            return true;
+        }
+        let scan = async {
+            self.tracker.scanned().await;
+            // A note that commits during a pass can be missed by it: no longer pending, and
+            // beyond the head the pass started from. The next pass covers that note.
+            self.tracker.scanned().await;
+        };
+        tokio::time::timeout_at(deadline, scan).await.is_ok()
+    }
+
+    /// Runs [`scan_history`](Self::scan_history) for the allocation `id` alone and returns its
+    /// watch, or fails with [`StrategyError::CriteriaNotSatisfied`] if there was no time for it.
+    async fn scan_allocation(&self, id: &PixAddressId, address: BjjPublicKey) -> Result<HistoryWatch, StrategyError> {
+        let watch = self.watch_history(id, address)?;
+        if self
+            .scan_history(std::slice::from_ref(&watch), self.tracking_deadline())
+            .await
+        {
+            Ok(watch)
+        } else {
+            tracing::warn!(
+                allocation = ?id,
+                "could not look for other notes of a spent allocation in time; its key is kept for the next sweep"
+            );
+            Err(StrategyError::CriteriaNotSatisfied)
+        }
+    }
+
+    /// The deadline of a wait that starts now.
+    fn tracking_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.cfg.max_deposit_tracking_time
+    }
+
+    /// Sweeps the allocation `id` to `dst`, waiting for a commitment if it has nothing committed
+    /// yet. See [`withdraw_deposit`](DepositPool::withdraw_deposit).
+    ///
+    /// A full sweep counts as done only once a history scan that started after its last
+    /// withdrawal has found no other note. A note it does find is withdrawn as well.
+    async fn sweep(
+        &self,
+        id: &PixAddressId,
+        key: &BjjKeypair,
+        dst: Address,
+        amount: Option<HoprBalance>,
+    ) -> Result<(), StrategyError> {
+        let full = amount.is_none();
+        // The key is routinely recovered before the allocation is committed: the Exit collects
+        // shares while the Entry is still proving and the operator still committing. The pool
+        // owns its retries, so wait for the commitment here, bounded by the same deadline a
+        // deposit gets.
+        let mut deadline = self.tracking_deadline();
+        // The watch of a scan that finished since the last withdrawal.
+        let mut scan: Option<HistoryWatch> = None;
+        let mut withdrawn = false;
+        let mut timed_out = false;
+        loop {
+            let stored = self.stored_notes(id, key).await?;
+            // The deposit may come in several notes. A full sweep takes them together, or what
+            // there is of them when the wait ends.
+            if stored.unspent.iter().any(has_value) && (!full || timed_out || stored.is_complete()) {
+                let outcome = self
+                    .retry_sweep_lag(std::slice::from_ref(id), || {
+                        self.adapter
+                            .withdraw(&stored.secret, stored.unspent.clone(), dst, amount)
+                    })
+                    .await?;
+                #[cfg(all(feature = "telemetry", not(test)))]
+                crate::pix::strategy::METRIC_PIX_LAST_SWEEP.set(
+                    &[&crate::pix::strategy::pool_label(self.cfg.pool_id)],
+                    // Whole wxHOPR, as the gauge's name says; `amount()` is wei.
+                    u128::try_from(outcome.withdrawn.amount())
+                        .map(|wei| wei as f64 / 1e18)
+                        .unwrap_or(f64::MAX),
+                );
+                tracing::info!(allocation = ?id, withdrawn = %outcome.withdrawn, %dst, "swept a Curvy PIX allocation");
+                self.mark_spent(id, &outcome.spent_note_ids)?;
+                // A note may have arrived during the proof, which nobody watched for.
+                let scanned = self.scan_allocation(id, *key.public()).await;
+                if full {
+                    withdrawn = true;
+                    scan = Some(scanned?);
+                    deadline = self.tracking_deadline();
+                    // The rest of a short deposit is not waited for twice; another note is.
+                    timed_out &= !stored.is_complete();
+                    continue;
+                }
+                if scanned.is_ok() {
+                    let mut spent_note_ids = stored.spent_ids();
+                    spent_note_ids.extend(outcome.spent_note_ids);
+                    // What is left is withdrawn by a later call.
+                    self.settle_sweep(id, &spent_note_ids)?;
+                }
+                return Ok(());
+            }
+            // Every note with value is spent, by this sweep or by an earlier withdrawal whose
+            // outcome was lost. Where the latter went is not checked.
+            if full
+                && stored.is_complete()
+                && stored.spent_by(key.public())
+                && !self
+                    .tracker
+                    .state
+                    .owns_value_besides(id, &stored.spent_ids())
+                    .map_err(CurvyDepositPoolError::from)?
+            {
+                if scan.is_none() {
+                    scan = Some(self.scan_allocation(id, *key.public()).await?);
+                    // Read again what the scan has added.
+                    continue;
+                }
+                if self.settle_sweep(id, &stored.spent_ids())? {
+                    if !withdrawn {
+                        tracing::info!(allocation = ?id, "Curvy PIX allocation was already swept");
+                    }
+                    return Ok(());
+                }
+                if self.is_swept_but_unannounced(id, &stored.spent_ids())? {
+                    return Err(StrategyError::CriteriaNotSatisfied);
+                }
+                // A note arrived since the store was read: wait until it is committed.
+            }
+            if timed_out {
+                if withdrawn {
+                    tracing::warn!(
+                        allocation = ?id,
+                        expected = %stored.expected.announced(),
+                        "the swept allocation owns another note or was not paid in full; its key is kept for the next sweep"
+                    );
+                } else {
+                    tracing::debug!(allocation = ?id, "no committed Curvy notes to sweep yet");
+                }
+                return Err(StrategyError::CriteriaNotSatisfied);
+            }
+            // The store is read once more after a timeout.
+            let beyond = stored.committed() + HoprBalance::from(U256::one());
+            let minimum = if full {
+                beyond.max(stored.expected.announced())
+            } else {
+                beyond
+            };
+            timed_out = !self.await_commitment(id, *key.public(), minimum, deadline).await?;
+        }
+    }
+
+    /// Sweeps `group` to `dst` in one multi-owner proof and returns one outcome per allocation.
+    ///
+    /// When every attempt at the proof failed before anything was submitted, each allocation of a
+    /// group of several is swept on its own by [`withdraw_deposit`](DepositPool::withdraw_deposit),
+    /// so one allocation that cannot be withdrawn does not fail the others. Once an attempt may
+    /// have been submitted, the group fails together.
+    ///
+    /// An allocation that owns another note with value once the proof has landed, or that was not
+    /// paid in full, gets no outcome here: it is added to `alone`, for the caller to sweep. One
+    /// whose deposit was never announced fails with [`StrategyError::CriteriaNotSatisfied`].
+    async fn withdraw_owner_group<'k>(
+        &self,
+        group: Vec<(PixAddressId, &'k BjjKeypair, StoredNotes)>,
+        dst: Address,
+        alone: &mut Vec<(PixAddressId, &'k BjjKeypair)>,
+    ) -> Vec<Result<(PixAddressId, ()), StrategyError>> {
+        let ids = group.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+        let owners = group
+            .iter()
+            .map(|(id, _, stored)| (*id, &stored.secret, stored.unspent.clone()))
+            .collect::<Vec<_>>();
+        let maybe_submitted = std::sync::atomic::AtomicBool::new(false);
+        let attempt = || async {
+            let result = self.adapter.withdraw_owners(owners.clone(), dst).await;
+            if let Err(error) = &result
+                && !adapter_error_moved_no_funds(error)
+            {
+                maybe_submitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            result
+        };
+        let outcome = match self.retry_sweep_lag(&ids, attempt).await {
+            Ok(outcome) => outcome,
+            Err(error)
+                if group.len() > 1
+                    && !maybe_submitted.load(std::sync::atomic::Ordering::Relaxed)
+                    && error.moved_no_funds() =>
+            {
+                tracing::warn!(
+                    %error,
+                    allocations = ?ids,
+                    "multi-owner Curvy PIX withdrawal failed before submission; sweeping its allocations one by one"
+                );
+                let mut outcomes = Vec::with_capacity(group.len());
+                for (id, key, ..) in &group {
+                    outcomes.push(
+                        self.withdraw_deposit(id, key, dst, None)
+                            .await
+                            .map(|receipt| (*id, receipt)),
+                    );
+                }
+                return outcomes;
+            }
+            Err(error) => {
+                let error = StrategyError::from(error);
+                tracing::error!(%error, allocations = ?ids, "multi-owner Curvy PIX withdrawal failed");
+                return ids.into_iter().map(|_| Err(clone_error(&error))).collect();
+            }
+        };
+        #[cfg(all(feature = "telemetry", not(test)))]
+        crate::pix::strategy::METRIC_PIX_LAST_SWEEP.set(
+            &[&crate::pix::strategy::pool_label(self.cfg.pool_id)],
+            // Whole wxHOPR, as the gauge's name says; `amount()` is wei.
+            u128::try_from(outcome.withdrawn.amount())
+                .map(|wei| wei as f64 / 1e18)
+                .unwrap_or(f64::MAX),
+        );
+        tracing::info!(
+            allocations = ids.len(),
+            withdrawn = %outcome.withdrawn,
+            %dst,
+            "swept Curvy PIX allocations in one withdrawal"
+        );
+        let mut spent = outcome.spent_note_ids;
+        let mut outcomes = Vec::with_capacity(group.len());
+        // Held until every allocation is settled.
+        let mut watches = Vec::with_capacity(group.len());
+        let mut unsettled = Vec::with_capacity(group.len());
+        for (id, key, stored) in &group {
+            let mut spent_note_ids = stored.spent_ids();
+            if let Some(index) = spent.iter().position(|(owner, _)| owner == id) {
+                spent_note_ids.extend(spent.swap_remove(index).1);
+            }
+            let watch = self
+                .mark_spent(id, &spent_note_ids)
+                .and_then(|()| self.watch_history(id, *key.public()));
+            match watch {
+                Ok(watch) => {
+                    watches.push(watch);
+                    unsettled.push((id, key, spent_note_ids));
+                }
+                Err(error) => {
+                    tracing::error!(allocation = ?id, %error, "could not look for other notes of a swept allocation");
+                    outcomes.push(Err(error.into()));
+                }
+            }
+        }
+        if !self.scan_history(&watches, self.tracking_deadline()).await {
+            tracing::warn!(
+                allocations = ?ids,
+                "could not look for other notes of the swept allocations in time; their keys are kept for the next sweep"
+            );
+            outcomes.extend(unsettled.iter().map(|_| Err(StrategyError::CriteriaNotSatisfied)));
+            return outcomes;
+        }
+        for (id, key, spent_note_ids) in unsettled {
+            match self.settle_sweep(id, &spent_note_ids) {
+                Ok(true) => outcomes.push(Ok((*id, ()))),
+                Ok(false) => match self.is_swept_but_unannounced(id, &spent_note_ids) {
+                    Ok(true) => outcomes.push(Err(StrategyError::CriteriaNotSatisfied)),
+                    Ok(false) => alone.push((*id, *key)),
+                    Err(error) => outcomes.push(Err(error.into())),
+                },
+                Err(error) => outcomes.push(Err(error.into())),
+            }
+        }
+        outcomes
+    }
+
+    /// Waits, until `deadline`, for the committed notes of `id` to be worth `minimum`, using the
+    /// same discovery path as [`notify_deposit`](DepositPool::notify_deposit). Returns whether
+    /// they are, at once if they already were.
     ///
     /// Only possible on the node that generated the allocation's deposit data, since that is
     /// where the scan secret lives; anywhere else there is nothing to wait with.
-    async fn await_commitment(&self, id: &PixAddressId, address: BjjPublicKey) -> Result<(), CurvyDepositPoolError> {
-        let Some(scan_secret) = self.tracker.state.scan_secret(id)? else {
-            return Ok(());
+    async fn await_commitment(
+        &self,
+        id: &PixAddressId,
+        address: BjjPublicKey,
+        minimum: HoprBalance,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, CurvyDepositPoolError> {
+        let Some(receiver) = self.watch_allocation(id, address, minimum)? else {
+            return Ok(false);
         };
-        let receiver = self
-            .tracker
-            .watch(*id, address, scan_secret, HoprBalance::from(U256::one()))?;
-        self.ensure_watcher();
-        match tokio::time::timeout(self.cfg.max_deposit_tracking_time, receiver).await {
-            Ok(Ok(_)) => Ok(()),
+        match tokio::time::timeout_at(deadline, receiver).await {
+            Ok(Ok(_)) => Ok(true),
             Ok(Err(_)) => Err(CurvyDepositPoolError::WatcherStopped),
             Err(_) => {
                 tracing::debug!(allocation = ?id, "gave up waiting for the allocation to be committed");
-                Ok(())
+                Ok(false)
             }
         }
+    }
+
+    /// Has the discovery look for notes of `id`, from where its history can start, until the
+    /// returned receiver resolves or is dropped. It resolves once `minimum` is committed. `None`
+    /// without a scan secret.
+    fn watch_allocation(
+        &self,
+        id: &PixAddressId,
+        address: BjjPublicKey,
+        minimum: HoprBalance,
+    ) -> Result<Option<futures::channel::oneshot::Receiver<HoprBalance>>, CurvyDepositPoolError> {
+        let Some(scan_secret) = self.tracker.state.scan_secret(id)? else {
+            return Ok(None);
+        };
+        let receiver = self.tracker.watch(*id, address, scan_secret, minimum)?;
+        self.ensure_watcher();
+        Ok(Some(receiver))
     }
 
     /// Starts the discovery task if it is not running. Needs a Tokio runtime, which every caller
@@ -1936,6 +2351,57 @@ fn is_lag_worth_waiting_for(error: &(dyn std::error::Error + 'static), poll: Dur
             .is_some_and(|after| sdk::unix_now().is_some_and(|now| (now as f64) + poll.as_secs_f64() < after as f64)),
         None => is_retryable_lag(&error.to_string()),
     }
+}
+
+/// Keeps an allocation watched for a history scan for as long as it is held.
+type HistoryWatch = futures::channel::oneshot::Receiver<HoprBalance>;
+
+/// The committed notes the store has for one allocation, and the key that signs for them.
+///
+/// Spent notes stay in the store until the allocation is empty: they tell that a withdrawal landed
+/// whose outcome was lost, and count towards the expected deposit.
+struct StoredNotes {
+    secret: ScalarSigningKey,
+    /// See [`CurvyDepositState::expected_amount`].
+    expected: ExpectedAmount,
+    unspent: Vec<CommittedCurvyNote>,
+    spent: Vec<CommittedCurvyNote>,
+}
+
+impl StoredNotes {
+    fn spent_ids(&self) -> Vec<String> {
+        self.spent.iter().map(committed_note_id).collect()
+    }
+
+    /// What the notes are worth together, spent ones included.
+    fn committed(&self) -> HoprBalance {
+        self.unspent
+            .iter()
+            .chain(&self.spent)
+            .fold(HoprBalance::zero(), |total, note| total + note.deposit.amount)
+    }
+
+    /// Whether the notes make up the announced deposit. Also true if none was announced: there is
+    /// no amount to wait for then.
+    fn is_complete(&self) -> bool {
+        self.committed() >= self.expected.announced()
+    }
+
+    /// Whether there are spent notes with value, all of them spendable by `owner`.
+    fn spent_by(&self, owner: &BjjPublicKey) -> bool {
+        let mut spent = self.spent.iter().filter(|note| has_value(note)).peekable();
+        spent.peek().is_some() && spent.all(|note| note.deposit.address == *owner)
+    }
+}
+
+/// Whether `note` can be withdrawn: a zero-amount note never is.
+fn has_value(note: &CommittedCurvyNote) -> bool {
+    !note.deposit.amount.is_zero()
+}
+
+/// The id of `note` as the store and the adapters write it: `0x` and 64 hex digits.
+fn committed_note_id(note: &CommittedCurvyNote) -> String {
+    format!("{:#066x}", U256::from_be_bytes(fr_to_be_32(&note.note.id())))
 }
 
 /// How often to re-try an allocation that is waiting for the committed tree: a tenth of the
@@ -2174,7 +2640,7 @@ where
                 // failure, except where the journal tells an item's own outcome apart. An id that
                 // occurs more than once keeps the whole failure: the journal keys its record by id
                 // and cannot tell the entries apart.
-                Err(error) if occurrences[&id] > 1 => Err(clone_error(error)),
+                Err(error) if occurrences[&id] > 1 => Err(repeated_item_error(error)),
                 Err(error) => batch_item_outcome(error, id),
             });
         }
@@ -2186,6 +2652,11 @@ where
 
     /// Registers the allocation with the discovery task and resolves once its notes are committed
     /// and final, or fails after [`CurvyDepositPoolConfig::max_deposit_tracking_time`].
+    ///
+    /// `min_amount` is also the least [`withdraw_deposit`](DepositPool::withdraw_deposit) takes
+    /// the deposit to be worth, in however many notes it comes, for
+    /// [`DEPOSIT_COMPLETION_WINDOW`] from the first call with that amount. A call for another `dst`
+    /// than the first one fails.
     fn notify_deposit(
         &self,
         id: PixAddressId,
@@ -2198,10 +2669,15 @@ where
             .scan_secret(&id)
             .map_err(CurvyDepositPoolError::from)?
             .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
+        // The expected amount is durable before the deposit is waited for: a sweep must not count
+        // the allocation as empty while part of the deposit is still to come. This also refuses
+        // another address than the one announced before, whether or not somebody still waits.
         let receiver = self
             .tracker
-            .watch(id, dst, scan_secret, min_amount)
-            .map_err(CurvyDepositPoolError::from)?;
+            .announce(id, dst, scan_secret, min_amount)
+            .map_err(CurvyDepositPoolError::from)?
+            // Settled since its secret was read.
+            .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
         let timeout = self.cfg.max_deposit_tracking_time;
         self.ensure_watcher();
         Ok(Box::pin(async move {
@@ -2217,7 +2693,19 @@ where
     ///
     /// An allocation with nothing committed yet fails with [`StrategyError::CriteriaNotSatisfied`]
     /// — never `Ok` — because the strategy deletes the persisted recovery key on success, and a
-    /// note that commits later would then be unsweepable.
+    /// note that commits later would then be unsweepable. The same error is returned after a full
+    /// sweep of notes worth less than the deposit announced to
+    /// [`notify_deposit`](DepositPool::notify_deposit): the rest may still come. Such a sweep
+    /// first waits for the rest, up to [`CurvyDepositPoolConfig::max_deposit_tracking_time`].
+    /// Once [`DEPOSIT_COMPLETION_WINDOW`] has passed, what there is counts as the whole deposit.
+    ///
+    /// A full sweep of an allocation whose deposit was never announced, such as one of an earlier
+    /// version, withdraws what there is and fails with [`StrategyError::CriteriaNotSatisfied`]
+    /// until that time has passed since this version first opened its store.
+    ///
+    /// `Ok` for a full sweep covers every note the index shows after the last withdrawal. A payment
+    /// on top of the deposit that the index shows only later cannot be swept, since the key is gone
+    /// by then.
     async fn withdraw_deposit(
         &self,
         id: &PixAddressId,
@@ -2226,106 +2714,77 @@ where
         amount: Option<HoprBalance>,
     ) -> Result<Self::Receipt, Self::Error> {
         self.ensure_reconciled().await?;
-        let secret = Self::bjj_secret(key)?;
-        let committed = self
-            .tracker
-            .state
-            .committed_notes(id)
-            .map_err(CurvyDepositPoolError::from)?;
-        let mut notes = self.reconcile_spent_notes(id, committed).await?;
-        if notes.is_empty() {
-            // The key is routinely recovered before the allocation is committed: the Exit
-            // collects shares while the Entry is still proving and the operator still committing.
-            // The pool owns its retries, so wait for the commitment here — bounded by the same
-            // deadline a deposit gets — rather than failing a sweep that would succeed a few
-            // seconds later.
-            self.await_commitment(id, *key.public()).await?;
-            let committed = self
-                .tracker
-                .state
-                .committed_notes(id)
-                .map_err(CurvyDepositPoolError::from)?;
-            notes = self.reconcile_spent_notes(id, committed).await?;
-        }
-        if notes.is_empty() {
-            tracing::debug!(allocation = ?id, "no committed Curvy notes to sweep yet");
-            return Err(StrategyError::CriteriaNotSatisfied);
-        }
-        // The SDK proves a sweep against the tree it syncs from the note source, and when the
-        // notes come from Curvy's indexer that tree is a *finalized* checkpoint: while a batch is
-        // still settling the chain's own note index runs ahead of it and the SDK refuses to
-        // reconcile the two ("index did not reconcile"). That is the lag an allocation already
-        // waits out, so a sweep waits for it too, within the same budget, rather than fail a
-        // withdrawal that would succeed once the checkpoint catches up.
-        let deadline = tokio::time::Instant::now() + self.cfg.max_deposit_tracking_time;
-        let poll = tree_lag_poll_interval(self.cfg.max_deposit_tracking_time);
-        let mut waited = 0u32;
-        let outcome = loop {
-            match self.adapter.withdraw(&secret, notes.clone(), dst, amount).await {
-                Ok(outcome) => {
-                    if waited > 0 {
-                        tracing::info!(
-                            allocation = ?id,
-                            attempts = waited + 1,
-                            "swept once the committed tree caught up with the chain"
-                        );
-                    }
-                    break outcome;
-                }
-                Err(error) if is_retryable_lag(&error.to_string()) && tokio::time::Instant::now() + poll < deadline => {
-                    waited += 1;
-                    tracing::info!(
-                        allocation = ?id,
-                        %error,
-                        attempt = waited,
-                        retry_in = ?poll,
-                        "the committed tree or the chain read behind it is not ready for the sweep yet; waiting"
-                    );
-                    tokio::time::sleep(poll).await;
-                }
-                Err(error) => return Err(CurvyDepositPoolError::Adapter(error.into()).into()),
-            }
-        };
-        // A zero-amount note is never withdrawn, so it leaves the store with the sweep.
-        let mut removed = outcome.spent_note_ids;
-        removed.extend(
-            notes
-                .iter()
-                .filter(|note| note.deposit.amount.is_zero())
-                .map(|note| format!("{:#066x}", U256::from_be_bytes(fr_to_be_32(&note.note.id())))),
-        );
-        self.remove_spent_notes_retry(id, &removed)?;
-        // Best effort: the secret is useless once the allocation is swept, but a leftover one
-        // costs nothing but bytes.
-        if let Err(error) = self.tracker.state.remove_scan_secret(id) {
-            tracing::debug!(allocation = ?id, %error, "could not remove the swept allocation's scan secret");
-        }
-        #[cfg(all(feature = "telemetry", not(test)))]
-        crate::pix::strategy::METRIC_PIX_LAST_SWEEP.set(
-            &[&crate::pix::strategy::pool_label(self.cfg.pool_id)],
-            // Whole wxHOPR, as the gauge's name says; `amount()` is wei.
-            u128::try_from(outcome.withdrawn.amount())
-                .map(|wei| wei as f64 / 1e18)
-                .unwrap_or(f64::MAX),
-        );
-        tracing::info!(allocation = ?id, withdrawn = %outcome.withdrawn, %dst, "swept a Curvy PIX allocation");
-        Ok(())
+        self.sweep(id, key, dst, amount).await
     }
 
-    /// Sequential rather than concurrent: every sweep is a proof and a transaction from one
-    /// operator account, and concurrent submissions would race on its nonce.
+    /// Packs the allocations into multi-owner withdrawals of up to ten notes each, every note
+    /// signed by its own allocation's key. The withdrawals of one submitted proof land or fail
+    /// together; each allocation is then settled, and reported, on its own. An allocation listed
+    /// more than once is swept once, with one outcome.
+    ///
+    /// Swept on their own by [`withdraw_deposit`](DepositPool::withdraw_deposit), after the
+    /// proofs: an allocation with nothing committed yet or less than its expected deposit, with
+    /// more notes than one proof takes, with only spent notes, or that still owns a note with value
+    /// once its proof has landed.
+    ///
+    /// Proofs run one after another: each is a transaction from one operator account, and
+    /// concurrent submissions would race on its nonce. The notes of a proof are read right before
+    /// it, so it takes what committed while the earlier ones settled.
     async fn withdraw_multiple_deposits(
         &self,
         keys: &[(PixAddressId, BjjKeypair)],
         dst: Address,
     ) -> Result<BatchOutcomes<Self::Receipt, Self::Error>, Self::Error> {
+        self.ensure_reconciled().await?;
         let mut outcomes = Vec::with_capacity(keys.len());
+        let mut alone = Vec::new();
+        // Each with the note count that did not fit an earlier proof, or zero before the first read.
+        let mut waiting = std::collections::VecDeque::with_capacity(keys.len());
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
         for (id, key) in keys {
-            outcomes.push(
-                self.withdraw_deposit(id, key, dst, None)
-                    .await
-                    .map(|receipt| (*id, receipt)),
-            );
+            if seen.insert(*id) {
+                waiting.push_back((*id, key, 0));
+            } else {
+                tracing::warn!(allocation = ?id, "allocation listed twice in one batch withdrawal; sweeping it once");
+            }
+        }
+        while !waiting.is_empty() {
+            let mut group = Vec::new();
+            let mut free = sdk::MAX_WITHDRAWAL_INPUTS;
+            // Too large for what is left of this proof; first in line for the next one.
+            let mut next = std::collections::VecDeque::new();
+            while free > 0
+                && let Some((id, key, known_slots)) = waiting.pop_front()
+            {
+                // Reading the notes asks the index about each one: not for a proof they cannot fit.
+                if known_slots > free {
+                    next.push_back((id, key, known_slots));
+                    continue;
+                }
+                match self.stored_notes(&id, key).await {
+                    Ok(stored) => {
+                        let slots = stored.unspent.iter().filter(|note| has_value(note)).count();
+                        // One still waiting for a part of its deposit must not hold up the others.
+                        if slots == 0 || slots > sdk::MAX_WITHDRAWAL_INPUTS || !stored.is_complete() {
+                            alone.push((id, key));
+                        } else if slots > free {
+                            next.push_back((id, key, slots));
+                        } else {
+                            free -= slots;
+                            group.push((id, key, stored));
+                        }
+                    }
+                    Err(error) => outcomes.push(Err(error.into())),
+                }
+            }
+            next.append(&mut waiting);
+            waiting = next;
+            if !group.is_empty() {
+                outcomes.extend(self.withdraw_owner_group(group, dst, &mut alone).await);
+            }
+        }
+        for (id, key) in alone {
+            outcomes.push(self.sweep(&id, key, dst, None).await.map(|receipt| (id, receipt)));
         }
         Ok(outcomes)
     }
