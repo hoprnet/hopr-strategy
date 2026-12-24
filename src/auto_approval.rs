@@ -10,10 +10,12 @@
 //! `min_allowance_threshold`, calls `approve(HoprChannels, allowance_amount)` on the wxHOPR token
 //! through the Safe module. This **sets** the allowance to `allowance_amount`, it does not add to it.
 //!
-//! By default both values follow the ticket economics: when the strategy starts it reads the
+//! By default both values follow the ticket economics: on every check the strategy reads the
 //! minimum ticket price and winning probability and sets `allowance_amount` to
 //! 3 hops × `max(50, target_open_channels)` channels × 5 tickets single-hop ticket face values
 //! (`ticket_price / win_prob`), at least 750, and `min_allowance_threshold` to a tenth of that.
+//! A zero ticket price needs no allowance. A zero winning probability has no face value, so the
+//! strategy stays `Degraded` until the chain reports a usable one.
 //!
 //! ### Triggers
 //! - every [`ChainEvent::SafeAllowanceChanged`] of the node's Safe that is below the threshold (the allowance also goes
@@ -29,7 +31,7 @@
 //! - `hopr_strategy_auto_approval_failure_count` — incremented on enqueue/confirm failure
 use std::{
     fmt::{Debug, Display, Formatter},
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -111,13 +113,45 @@ struct Limits {
 }
 
 impl Limits {
+    /// The default limits for the current ticket price and winning probability.
+    fn from_economics(
+        price: HoprBalance,
+        win_prob: f64,
+        target_open_channels: Option<usize>,
+    ) -> crate::errors::Result<Self> {
+        // Free tickets need no allowance: a zero threshold is always met.
+        if price.is_zero() {
+            return Ok(Self {
+                threshold: HoprBalance::zero(),
+                amount: HoprBalance::zero(),
+            });
+        }
+        if win_prob.is_nan() || win_prob <= 0.0 {
+            return Err(StrategyError::Other(anyhow::anyhow!(
+                "winning probability {win_prob} has no ticket face value to size the allowance by"
+            )));
+        }
+        let face_value = price.div_f64(win_prob).map_err(StrategyError::other)?;
+        Self::from_face_value(face_value, target_open_channels)
+    }
+
     /// The default limits for a single-hop ticket face value (`ticket_price / win_prob`).
-    fn from_face_value(face_value: HoprBalance, target_open_channels: Option<usize>) -> Self {
+    fn from_face_value(face_value: HoprBalance, target_open_channels: Option<usize>) -> crate::errors::Result<Self> {
         let channels = target_open_channels.map_or(0, |n| n as u64).max(MIN_CHANNELS);
-        let face_values = HOPS * TICKETS_PER_CHANNEL * channels;
-        let amount = HoprBalance::from(face_value.amount().saturating_mul(U256::from(face_values)));
-        let threshold = HoprBalance::from(amount.amount() / U256::from(DEFAULT_THRESHOLD_DIVISOR));
-        Self { threshold, amount }
+        let amount = face_value
+            .amount()
+            .checked_mul(U256::from(HOPS * TICKETS_PER_CHANNEL))
+            .and_then(|a| a.checked_mul(U256::from(channels)))
+            .ok_or_else(|| {
+                StrategyError::Other(anyhow::anyhow!(
+                    "default allowance for {channels} channels of {face_value} overflows"
+                ))
+            })?;
+        let threshold = HoprBalance::from(amount / U256::from(DEFAULT_THRESHOLD_DIVISOR));
+        Ok(Self {
+            threshold,
+            amount: HoprBalance::from(amount),
+        })
     }
 }
 
@@ -155,7 +189,7 @@ pub struct AutoApprovalStrategyConfig {
     /// Must be greater than `min_allowance_threshold`.
     ///
     /// Default (`None`): 3 hops × `max(50, target_open_channels)` channels × 5 tickets single-hop
-    /// ticket face values (`ticket_price / win_prob`), read from the chain when the strategy starts.
+    /// ticket face values (`ticket_price / win_prob`), read from the chain on every check.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub allowance_amount: Option<HoprBalance>,
 
@@ -220,8 +254,8 @@ type PendingApproval = Fuse<BoxFuture<'static, ()>>;
 struct AutoApprovalStrategyInner<N> {
     node: Arc<N>,
     cfg: AutoApprovalStrategyConfig,
-    /// Set from the config, or once from the chain on the first check.
-    limits: OnceLock<Limits>,
+    /// The fixed limits from the config. Without them the limits follow the chain on every check.
+    fixed: Option<Limits>,
     interval: Duration,
     /// `Degraded` while a Safe lookup, allowance read, or approval has failed.
     state: Arc<AtomicStrategyState>,
@@ -233,23 +267,26 @@ where
     N::ChainApi: ChainWriteSafeAllowanceOperations,
 {
     fn new(cfg: AutoApprovalStrategyConfig, interval: Duration, node: Arc<N>) -> Self {
-        let limits = OnceLock::new();
-        if let (Some(threshold), Some(amount)) = (cfg.min_allowance_threshold, cfg.allowance_amount) {
-            let _ = limits.set(Limits { threshold, amount });
-        }
+        let fixed = match (cfg.min_allowance_threshold, cfg.allowance_amount) {
+            (Some(threshold), Some(amount)) => Some(Limits { threshold, amount }),
+            _ => None,
+        };
         Self {
             node,
             cfg,
-            limits,
+            fixed,
             interval,
             state: Arc::new(AtomicStrategyState::new(StrategyState::Running)),
         }
     }
 
-    /// The configured limits, or the default ones computed from the ticket economics on first use.
+    /// The fixed limits, or the default ones for the current ticket economics.
+    ///
+    /// The default is read again on every check, so a ticket price or winning probability
+    /// change after startup resizes the next approval.
     async fn limits(&self) -> crate::errors::Result<Limits> {
-        if let Some(limits) = self.limits.get() {
-            return Ok(*limits);
+        if let Some(limits) = self.fixed {
+            return Ok(limits);
         }
 
         let chain = self.node.chain_api();
@@ -259,16 +296,13 @@ where
             .await
             .map_err(StrategyError::other)?
             .as_f64();
-        let face_value = price.div_f64(win_prob).map_err(StrategyError::other)?;
-        let limits = Limits::from_face_value(face_value, self.cfg.target_open_channels);
-        check_limits(limits)
-            .map_err(|e| StrategyError::Other(anyhow::anyhow!("default allowance from {price} / {win_prob}: {e}")))?;
-
-        info!(
-            %price, win_prob, target_open_channels = ?self.cfg.target_open_channels, threshold = %limits.threshold, amount = %limits.amount,
-            "computed the default safe allowance from the ticket face value"
+        let limits = Limits::from_economics(price, win_prob, self.cfg.target_open_channels)?;
+        debug!(
+            %price, win_prob, target_open_channels = ?self.cfg.target_open_channels,
+            threshold = %limits.threshold, amount = %limits.amount,
+            "default safe allowance from the ticket face value"
         );
-        Ok(*self.limits.get_or_init(|| limits))
+        Ok(limits)
     }
 
     /// Returns the address of the Safe the node is registered with, which funds its channels.
@@ -442,7 +476,7 @@ where
                 Event::Actionable(event) => {
                     if let ActionableEvent::Chain(ChainEvent::SafeAllowanceChanged(owner, allowance)) = *event
                         && safe.is_none_or(|safe| safe == owner)
-                        && self.limits.get().is_none_or(|limits| allowance < limits.threshold)
+                        && self.fixed.is_none_or(|limits| allowance < limits.threshold)
                     {
                         debug!(%owner, %allowance, "safe allowance changed below threshold");
                         self.on_trigger(&mut safe, &mut pending, "allowance changed").await;
@@ -471,15 +505,15 @@ mod tests {
         chain::ChainWriteChannelOperations,
         types::{
             crypto::{keypairs::Keypair, prelude::ChainKeypair},
-            internal::prelude::{ChannelEntry, ChannelStatus},
+            internal::prelude::{ChannelEntry, ChannelStatus, WinningProbability},
             primitive::prelude::{BytesRepresentable, XDaiBalance},
         },
     };
 
     use super::{
         Address, Arc, AtomicStrategyState, AutoApprovalStrategy, AutoApprovalStrategyConfig, AutoApprovalStrategyInner,
-        ChainReadSafeOperations, ChainValues, Duration, HoprBalance, Limits, Ordering, PendingApproval, SafeSelector,
-        StrategyError, StrategyState, StrategyTrait, UnitaryFloatOps,
+        ChainReadSafeOperations, Duration, HoprBalance, Limits, Ordering, PendingApproval, SafeSelector, StrategyError,
+        StrategyState, StrategyTrait, U256,
     };
     use crate::testing::{
         BlokliTestClient, BlokliTestStateBuilder, ChainNode, ChainOp, EventKind, Fault, FullStateEmulator,
@@ -512,6 +546,14 @@ mod tests {
 
     /// A connected node BOB, registered with its Safe, holding an open channel to CHRIS.
     async fn setup(allowance: HoprBalance) -> anyhow::Result<(Connector, Address, ChannelEntry)> {
+        setup_on(allowance, |chain| chain).await
+    }
+
+    /// [`setup`] on a chain adjusted by `chain`, e.g. with another ticket price.
+    async fn setup_on(
+        allowance: HoprBalance,
+        chain: impl FnOnce(BlokliTestStateBuilder) -> BlokliTestStateBuilder,
+    ) -> anyhow::Result<(Connector, Address, ChannelEntry)> {
         let channel = ChannelEntry::builder()
             .between(*BOB, *CHRIS)
             .amount(1)
@@ -520,7 +562,7 @@ mod tests {
             .epoch(0)
             .build()?;
 
-        let client = BlokliTestStateBuilder::default()
+        let client = chain(BlokliTestStateBuilder::default())
             .with_generated_accounts(
                 &[&*BOB, &*CHRIS],
                 false,
@@ -792,35 +834,100 @@ mod tests {
     #[test]
     fn default_limits_are_750_face_values_and_a_tenth_of_that() -> anyhow::Result<()> {
         // piz-palu-prod in December 2026: 0.00000216 wxHOPR / 8.64e-7 = 2.5 wxHOPR per hop.
-        let limits = Limits::from_face_value("2.5 wxHOPR".parse()?, None);
+        let limits = Limits::from_face_value("2.5 wxHOPR".parse()?, None)?;
         assert_eq!(limits.amount, "1875 wxHOPR".parse()?);
         assert_eq!(limits.threshold, "187.5 wxHOPR".parse()?);
         // 50 channels is the floor; more channels raise the allowance.
-        assert_eq!(Limits::from_face_value("2.5 wxHOPR".parse()?, Some(8)), limits);
+        assert_eq!(Limits::from_face_value("2.5 wxHOPR".parse()?, Some(8))?, limits);
         assert_eq!(
-            Limits::from_face_value("2.5 wxHOPR".parse()?, Some(100)).amount,
+            Limits::from_face_value("2.5 wxHOPR".parse()?, Some(100))?.amount,
             "3750 wxHOPR".parse()?
         );
         Ok(())
     }
 
+    #[test]
+    fn default_limits_reject_overflow_and_handle_degenerate_economics() -> anyhow::Result<()> {
+        // A huge channel count is multiplied in U256, so it does not wrap.
+        let face_value: HoprBalance = "2.5 wxHOPR".parse()?;
+        assert_eq!(
+            Limits::from_face_value(face_value, Some(usize::MAX))?.amount.amount(),
+            face_value.amount() * U256::from(15) * U256::from(usize::MAX as u64)
+        );
+        // An allowance beyond U256 is an error, not a saturated maximum approval.
+        assert!(Limits::from_face_value(HoprBalance::from(U256::MAX), None).is_err());
+
+        // Free tickets need no allowance.
+        let free = Limits::from_economics(HoprBalance::zero(), 0.5, None)?;
+        assert!(free.threshold.is_zero() && free.amount.is_zero());
+
+        // No ticket ever wins: there is no face value to size the allowance by.
+        for win_prob in [0.0, f64::NAN] {
+            assert!(Limits::from_economics("1 wxHOPR".parse()?, win_prob, None).is_err());
+        }
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn should_compute_the_default_allowance_from_the_ticket_face_value() -> anyhow::Result<()> {
-        let (connector, safe, _) = setup(HoprBalance::zero()).await?;
-        let price = connector.minimum_ticket_price().await?;
-        let win_prob = connector.minimum_incoming_ticket_win_prob().await?.as_f64();
-        let expected = Limits::from_face_value(price.div_f64(win_prob)?, Some(60)).amount;
+        let (connector, safe, _) = setup_on(HoprBalance::zero(), |chain| {
+            chain
+                .with_ticket_price("0.01 wxHOPR".parse().expect("valid balance"))
+                .with_minimum_win_prob(WinningProbability::try_from_f64(0.5).expect("valid probability"))
+        })
+        .await?;
+        // 0.01 / 0.5 = 0.02 wxHOPR face value × 3 hops × 60 channels × 5 tickets.
+        let expected: HoprBalance = "18 wxHOPR".parse()?;
+        // The ticket price is unavailable at first; a later tick recovers.
+        connector.faults().set(ChainOp::TicketPrice, Fault::Fail);
 
         let cfg = AutoApprovalStrategyConfig {
             target_open_channels: Some(60),
             ..Default::default()
         };
         let mut strategy = AutoApprovalStrategy::new(cfg, INTERVAL).build(Arc::new(ChainNode(connector.clone())))?;
+        let state = strategy.state_handle();
         let handle = tokio::spawn(async move {
             let _ = strategy.run().await;
         });
+        eventually(|| async { state.load(Ordering::Relaxed) == StrategyState::Degraded }).await?;
+        assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 0);
+
+        connector.faults().clear(ChainOp::TicketPrice);
         eventually(|| async { allowance(&connector, safe).await.ok() == Some(expected) }).await?;
         handle.abort();
+        Ok(())
+    }
+
+    /// Runs the default strategy for a few ticks on a chain with the given economics.
+    async fn run_default_on(
+        chain: impl FnOnce(BlokliTestStateBuilder) -> BlokliTestStateBuilder,
+    ) -> anyhow::Result<(Connector, StrategyState)> {
+        let (connector, ..) = setup_on(HoprBalance::zero(), chain).await?;
+        let mut strategy = AutoApprovalStrategy::new(AutoApprovalStrategyConfig::default(), INTERVAL)
+            .build(Arc::new(ChainNode(connector.clone())))?;
+        let state = strategy.state_handle();
+        let handle = tokio::spawn(async move {
+            let _ = strategy.run().await;
+        });
+        tokio::time::sleep(INTERVAL * 3).await;
+        handle.abort();
+        Ok((connector, state.load(Ordering::Relaxed)))
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn should_not_approve_when_tickets_are_free() -> anyhow::Result<()> {
+        let (connector, state) = run_default_on(|chain| chain.with_ticket_price(HoprBalance::zero())).await?;
+        assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 0);
+        assert_eq!(state, StrategyState::Running);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn should_degrade_when_no_ticket_can_win() -> anyhow::Result<()> {
+        let (connector, state) = run_default_on(|chain| chain.with_minimum_win_prob(WinningProbability::NEVER)).await?;
+        assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 0);
+        assert_eq!(state, StrategyState::Degraded);
         Ok(())
     }
 

@@ -55,7 +55,7 @@ in flight.
 - AutoApproval: {}
 ```
 
-By default both values follow the ticket economics. When the strategy starts it reads the minimum ticket price and winning probability and
+By default both values follow the ticket economics. On every check the strategy reads the minimum ticket price and winning probability and
 sets `allowance_amount` to 3 hops × `max(50, target_open_channels)` channels × 5 tickets single-hop ticket face values (a face value is
 `ticket_price / win_prob`), so at least 750 face values, and `min_allowance_threshold` to a tenth of that. Set `target_open_channels` to the
 channel lifecycle's value so the allowance grows with the number of open channels:
@@ -75,6 +75,12 @@ To use fixed values instead, set both (and no `target_open_channels`):
 
 The threshold must be greater than zero and the amount must be greater than the threshold. Pick a threshold at least as large as the biggest
 amount moved into a channel at once.
+
+A zero ticket price needs no allowance, so nothing is approved. A zero winning probability gives no face value, so the strategy stays
+`Degraded` until the chain reports a usable one; set fixed values to avoid depending on the chain values.
+
+Migrating from 15.x: a config that sets only one of `min_allowance_threshold` and `allowance_amount` used to take the default for the other
+and is now rejected. Set both, or remove both to follow the ticket economics.
 
 Construct it with `AutoApprovalStrategy::new(config, interval).build(node)?`. The returned strategy can be passed to `MultiStrategy`.
 
