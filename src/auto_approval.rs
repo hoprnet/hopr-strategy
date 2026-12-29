@@ -119,13 +119,6 @@ impl Limits {
         win_prob: f64,
         target_open_channels: Option<usize>,
     ) -> crate::errors::Result<Self> {
-        // Free tickets need no allowance: a zero threshold is always met.
-        if price.is_zero() {
-            return Ok(Self {
-                threshold: HoprBalance::zero(),
-                amount: HoprBalance::zero(),
-            });
-        }
         if win_prob.is_nan() || win_prob <= 0.0 {
             return Err(StrategyError::Other(anyhow::anyhow!(
                 "winning probability {win_prob} has no ticket face value to size the allowance by"
@@ -291,6 +284,13 @@ where
 
         let chain = self.node.chain_api();
         let price = chain.minimum_ticket_price().await.map_err(StrategyError::other)?;
+        // Free tickets need no allowance, whatever the winning probability: a zero threshold is always met.
+        if price.is_zero() {
+            return Ok(Limits {
+                threshold: HoprBalance::zero(),
+                amount: HoprBalance::zero(),
+            });
+        }
         let win_prob = chain
             .minimum_incoming_ticket_win_prob()
             .await
@@ -857,10 +857,6 @@ mod tests {
         // An allowance beyond U256 is an error, not a saturated maximum approval.
         assert!(Limits::from_face_value(HoprBalance::from(U256::MAX), None).is_err());
 
-        // Free tickets need no allowance.
-        let free = Limits::from_economics(HoprBalance::zero(), 0.5, None)?;
-        assert!(free.threshold.is_zero() && free.amount.is_zero());
-
         // No ticket ever wins: there is no face value to size the allowance by.
         for win_prob in [0.0, f64::NAN] {
             assert!(Limits::from_economics("1 wxHOPR".parse()?, win_prob, None).is_err());
@@ -920,6 +916,8 @@ mod tests {
         let (connector, state) = run_default_on(|chain| chain.with_ticket_price(HoprBalance::zero())).await?;
         assert_eq!(connector.faults().calls(ChainOp::SetSafeAllowance), 0);
         assert_eq!(state, StrategyState::Running);
+        // The winning probability is not needed then, so failing to read it is harmless.
+        assert_eq!(connector.faults().calls(ChainOp::WinProb), 0);
         Ok(())
     }
 
