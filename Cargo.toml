@@ -11,7 +11,7 @@ name         = "hopr-strategy"
 readme       = "README.md"
 repository   = "https://github.com/hoprnet/hopr-strategy"
 rust-version = "1.98"
-version      = "15.0.1"
+version      = "16.0.0"
 
 [lib]
 crate-type = ["rlib"]
@@ -72,6 +72,10 @@ strategy-pix-curvy = [
 ]
 
 [dependencies]
+# Keep cargo-semver-checks' fresh resolution on one alloy macro stack.
+# Otherwise alloy-sol-macro 1.6 (syn 2) can resolve with macro-input 1.8 (syn 3).
+proc-macro-error3 = "=3.1.1"
+
 anyhow              = { workspace = true }
 async-trait         = { workspace = true }
 bytesize            = { workspace = true }
@@ -223,4 +227,7 @@ validator            = "0.21.0"
 zeroize              = "1.9.1"
 
 [package.metadata.cargo-machete]
-ignored = ["humantime-serde"]
+ignored = ["humantime-serde", "proc-macro-error3"]
+
+[package.metadata.cargo-shear]
+ignored = ["proc-macro-error3"]
