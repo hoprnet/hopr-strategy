@@ -11,7 +11,7 @@ name         = "hopr-strategy"
 readme       = "README.md"
 repository   = "https://github.com/hoprnet/hopr-strategy"
 rust-version = "1.98"
-version      = "15.0.0"
+version      = "15.0.1"
 
 [lib]
 crate-type = ["rlib"]
@@ -72,6 +72,8 @@ strategy-pix-curvy = [
 ]
 
 [dependencies]
+# Keep fresh dependency resolution on one alloy macro stack.
+proc-macro-error3   = "=3.1.1"
 anyhow              = { workspace = true }
 async-trait         = { workspace = true }
 bytesize            = { workspace = true }
