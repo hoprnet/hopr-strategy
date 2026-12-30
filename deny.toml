@@ -29,3 +29,5 @@ allow = [
 [sources]
 unknown-git      = "deny"
 unknown-registry = "deny"
+# blokli-client pin, until its interface field is released.
+allow-git = ["https://github.com/hoprnet/blokli-client"]
