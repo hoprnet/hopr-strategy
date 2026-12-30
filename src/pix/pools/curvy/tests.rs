@@ -1935,6 +1935,8 @@ struct RecordingAdapter {
     withdrawals: parking_lot::Mutex<Vec<(Address, usize)>>,
     /// How many upcoming `withdraw` calls answer "the index did not reconcile with the chain".
     sweep_lag_failures: parking_lot::Mutex<usize>,
+    /// What the upcoming `withdraw` calls fail with, in order.
+    withdraw_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
     /// Every `withdraw` call, successful or not.
     withdraw_attempts: parking_lot::Mutex<usize>,
     consistent: parking_lot::Mutex<bool>,
@@ -2028,6 +2030,9 @@ impl CurvySdkAdapter for RecordingAdapter {
         _amount: Option<HoprBalance>,
     ) -> Result<CurvyWithdrawalOutcome, Self::Error> {
         *self.withdraw_attempts.lock() += 1;
+        if let Some(error) = self.withdraw_failures.lock().pop_front() {
+            return Err(error);
+        }
         {
             let mut lagging = self.sweep_lag_failures.lock();
             if *lagging > 0 {
@@ -2355,15 +2360,22 @@ async fn harness_with_budgets(
     tracking_time: Duration,
     funding_time: Duration,
 ) -> anyhow::Result<Harness> {
+    harness_with_config(
+        adapter,
+        CurvyDepositPoolConfig {
+            max_deposit_tracking_time: tracking_time,
+            max_funding_time: funding_time,
+            token: Some(4),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn harness_with_config(adapter: RecordingAdapter, cfg: CurvyDepositPoolConfig) -> anyhow::Result<Harness> {
     let dir = tempfile::tempdir()?;
     let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), TEST_PASSWORD)?;
     let node = test_node().await?;
-    let cfg = CurvyDepositPoolConfig {
-        max_deposit_tracking_time: tracking_time,
-        max_funding_time: funding_time,
-        token: Some(4),
-        ..Default::default()
-    };
     let pool = CurvyDepositPool::with_parts(
         node,
         cfg,
@@ -2556,6 +2568,141 @@ async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Re
     assert!(matches!(result, Err(StrategyError::CriteriaNotSatisfied)), "{result:?}");
     assert!(harness.adapter.withdrawals.lock().is_empty());
     assert!(pool.state().committed_notes(&id)?.is_empty());
+    Ok(())
+}
+
+/// The SDK's unknown outcome, worded like the transient failures the sweep otherwise retries.
+fn unknown_withdrawal_outcome() -> RsSdkCurvyAdapterError {
+    RsSdkCurvyAdapterError::WithdrawalOutcomeUnknown(anyhow::anyhow!("transport: connection reset"))
+}
+
+struct CommittedDeposit {
+    harness: Harness,
+    id: PixAddressId,
+    owner: BjjKeypair,
+    nullifier: String,
+}
+
+impl CommittedDeposit {
+    async fn new(submission: CurvySubmission, grace: Duration) -> anyhow::Result<Self> {
+        let cfg = CurvyDepositPoolConfig {
+            max_deposit_tracking_time: Duration::from_secs(5),
+            direct_shield_settle_grace: grace,
+            submission,
+            token: Some(4),
+            ..Default::default()
+        };
+        let harness = harness_with_config(RecordingAdapter::consistent(), cfg).await?;
+        let id = pix_id(1);
+        let owner = BjjKeypair::random();
+        let data = harness.pool.generate_deposit_data(&id).await?;
+        let (pending, note_id) = pending_note_for(data.scan_key(), owner.public(), 10, 4, "12", 5)?;
+        harness.index.pending.lock().push(pending);
+        let notification = harness.pool.notify_deposit(id, *owner.public(), ten())?;
+        harness.index.committed.lock().push(completion(&note_id, 6));
+        notification.await?;
+        let note = &harness.pool.state().committed_notes(&id)?[0];
+        let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
+        Ok(Self {
+            harness,
+            id,
+            owner,
+            nullifier: format!("{nullifier:#066x}"),
+        })
+    }
+
+    async fn sweep(&self) -> Result<(), StrategyError> {
+        self.harness
+            .pool
+            .withdraw_deposit(&self.id, &self.owner, Address::from(SAFE), None)
+            .await
+    }
+
+    fn fail_next_sweep(&self, error: RsSdkCurvyAdapterError) {
+        self.harness.adapter.withdraw_failures.lock().push_back(error);
+    }
+
+    fn sweep_attempts(&self) -> usize {
+        *self.harness.adapter.withdraw_attempts.lock()
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_withdrawal_outcome_is_not_resent_and_its_late_landing_completes_the_replay() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, Duration::from_secs(30)).await?;
+    deposit.fail_next_sweep(unknown_withdrawal_outcome());
+    assert!(deposit.sweep().await.is_err());
+    assert_eq!(deposit.sweep_attempts(), 1, "not retried within the call");
+
+    let index_the_first_transaction = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let spent = &deposit.harness.index.spent_nullifiers;
+        spent.lock().insert(deposit.nullifier.clone());
+    };
+    let (replayed, ()) = tokio::join!(deposit.sweep(), index_the_first_transaction);
+
+    replayed?;
+    assert_eq!(
+        deposit.sweep_attempts(),
+        1,
+        "the first transaction landed, nothing is resent"
+    );
+    let state = deposit.harness.pool.state();
+    assert!(state.committed_notes(&deposit.id)?.is_empty());
+    assert_eq!(state.withdrawal_sent_at(&deposit.id)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_never_lands_is_resent_after_the_grace() -> anyhow::Result<()> {
+    let grace = Duration::from_secs(3);
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, grace).await?;
+    deposit.fail_next_sweep(unknown_withdrawal_outcome());
+    assert!(deposit.sweep().await.is_err());
+
+    let early = tokio::time::timeout(Duration::from_secs(1), deposit.sweep()).await;
+    assert!(early.is_err(), "still waiting within the grace: {early:?}");
+    assert_eq!(deposit.sweep_attempts(), 1);
+
+    tokio::time::timeout(2 * grace, deposit.sweep()).await??;
+    assert_eq!(deposit.sweep_attempts(), 2);
+    assert_eq!(deposit.harness.pool.state().withdrawal_sent_at(&deposit.id)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_known_not_to_have_landed_is_resent_without_waiting() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, Duration::from_secs(30)).await?;
+    deposit.fail_next_sweep(sdk_failure("pix-withdraw-10-owner: tx 0x01 reverted"));
+    assert!(deposit.sweep().await.is_err());
+    assert_eq!(deposit.harness.pool.state().withdrawal_sent_at(&deposit.id)?, None);
+
+    tokio::time::timeout(Duration::from_secs(5), deposit.sweep()).await??;
+    assert_eq!(deposit.sweep_attempts(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relayed_withdrawal_leaves_deduplication_to_the_relayer() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Relayer, Duration::from_secs(30)).await?;
+    deposit.fail_next_sweep(sdk_failure("the relayer gave up"));
+    assert!(deposit.sweep().await.is_err());
+    assert_eq!(deposit.harness.pool.state().withdrawal_sent_at(&deposit.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_sent_withdrawal_survives_a_reopen_but_not_a_wipe() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("curvy-pix.redb");
+    let id = pix_id(1);
+    RedbCurvyDepositState::open(&path, TEST_PASSWORD)?.record_withdrawal_sent(&id, 1_700_000_000)?;
+
+    let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+    assert_eq!(state.withdrawal_sent_at(&id)?, Some(1_700_000_000));
+    assert_eq!(state.withdrawal_sent_at(&pix_id(2))?, None);
+    state.wipe_chain_state()?;
+    assert_eq!(state.withdrawal_sent_at(&id)?, None);
     Ok(())
 }
 

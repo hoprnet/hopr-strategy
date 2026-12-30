@@ -710,6 +710,9 @@ pub enum RsSdkCurvyAdapterError {
         source: anyhow::Error,
         out_of_funding: bool,
     },
+    /// The withdrawal was sent from this node, and whether it landed is not known.
+    #[error("the outcome of a Curvy withdrawal is unknown: {0}")]
+    WithdrawalOutcomeUnknown(anyhow::Error),
     #[error("the requested withdrawal is {requested}, but only {available} is stored")]
     InsufficientNotes { requested: u128, available: u128 },
     #[error(
@@ -4017,7 +4020,11 @@ where
                 (CurvySubmission::Operator, _) => {
                     let (amount, ledger) = client
                         .submit_pix_withdrawal(&request, &self.config.operator_private_key, self.config.route)
-                        .await?;
+                        .await
+                        .map_err(|error| match curvy_sdk::ambiguous_submission(&error) {
+                            Some(_) => RsSdkCurvyAdapterError::WithdrawalOutcomeUnknown(error),
+                            None => error.into(),
+                        })?;
                     for entry in &ledger {
                         tracing::info!(tx = %entry.tx_hash, notes = chunk.len(), amount, "withdrew Curvy PIX notes");
                     }
