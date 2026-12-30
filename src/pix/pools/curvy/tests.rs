@@ -28,7 +28,7 @@ use curvy_core::{
 };
 use hopr_api::{
     ChainKeypair,
-    chain::{DepositPool, PoolTransferSource},
+    chain::{DepositPool, PixDepositSecret, PoolTransferSource},
     node::{HasChainApi, PixAddressId, PixDepositData, PixPoolId},
     types::{
         chain::prelude::{CurvyErc777Payload, CurvyNote, Erc777Payload},
@@ -52,6 +52,7 @@ use super::{
 };
 use crate::{
     errors::StrategyError,
+    pix::{recovery_store::PixRecoveryStore, strategy::replay_pending_recoveries},
     testing::{BlokliTestStateBuilder, ChainNode, create_test_blokli_connector},
 };
 
@@ -1758,6 +1759,8 @@ struct ScriptedIndex {
     /// row and treats the whole index as final.
     head: parking_lot::Mutex<Option<(u64, u64)>>,
     spent_nullifiers: parking_lot::Mutex<HashSet<String>>,
+    /// Fails every `nullifier_spent` call, as an endpoint outage.
+    fail_nullifiers: AtomicBool,
     known_notes: parking_lot::Mutex<Option<HashSet<String>>>,
     /// How many times `note_known` has been called.
     note_known_calls: std::sync::atomic::AtomicUsize,
@@ -1894,6 +1897,9 @@ impl CurvyIndexSource for ScriptedIndex {
     }
 
     async fn nullifier_spent(&self, nullifier: String) -> Result<bool, String> {
+        if self.fail_nullifiers.load(Ordering::SeqCst) {
+            return Err("nullifier endpoint unavailable".to_owned());
+        }
         Ok(self.spent_nullifiers.lock().contains(&nullifier))
     }
 
@@ -1937,6 +1943,8 @@ struct RecordingAdapter {
     sweep_lag_failures: parking_lot::Mutex<usize>,
     /// What the upcoming `withdraw` calls fail with, in order.
     withdraw_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
+    /// Makes `withdraw` never answer, as a submission the process does not live to see through.
+    withdraw_hangs: AtomicBool,
     /// Every `withdraw` call, successful or not.
     withdraw_attempts: parking_lot::Mutex<usize>,
     consistent: parking_lot::Mutex<bool>,
@@ -2030,6 +2038,9 @@ impl CurvySdkAdapter for RecordingAdapter {
         _amount: Option<HoprBalance>,
     ) -> Result<CurvyWithdrawalOutcome, Self::Error> {
         *self.withdraw_attempts.lock() += 1;
+        if self.withdraw_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if let Some(error) = self.withdraw_failures.lock().pop_front() {
             return Err(error);
         }
@@ -2622,6 +2633,12 @@ impl CommittedDeposit {
         self.harness.adapter.withdraw_failures.lock().push_back(error);
     }
 
+    async fn land_after(&self, delay: Duration) {
+        tokio::time::sleep(delay).await;
+        let spent = &self.harness.index.spent_nullifiers;
+        spent.lock().insert(self.nullifier.clone());
+    }
+
     fn sweep_attempts(&self) -> usize {
         *self.harness.adapter.withdraw_attempts.lock()
     }
@@ -2634,12 +2651,7 @@ async fn an_unknown_withdrawal_outcome_is_not_resent_and_its_late_landing_comple
     assert!(deposit.sweep().await.is_err());
     assert_eq!(deposit.sweep_attempts(), 1, "not retried within the call");
 
-    let index_the_first_transaction = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let spent = &deposit.harness.index.spent_nullifiers;
-        spent.lock().insert(deposit.nullifier.clone());
-    };
-    let (replayed, ()) = tokio::join!(deposit.sweep(), index_the_first_transaction);
+    let (replayed, ()) = tokio::join!(deposit.sweep(), deposit.land_after(Duration::from_secs(1)));
 
     replayed?;
     assert_eq!(
@@ -2650,6 +2662,62 @@ async fn an_unknown_withdrawal_outcome_is_not_resent_and_its_late_landing_comple
     let state = deposit.harness.pool.state();
     assert!(state.committed_notes(&deposit.id)?.is_empty());
     assert_eq!(state.withdrawal_sent_at(&deposit.id)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_interrupted_by_a_crash_is_not_resent_while_it_can_land() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, Duration::from_secs(30)).await?;
+    let hangs = &deposit.harness.adapter.withdraw_hangs;
+    hangs.store(true, Ordering::SeqCst);
+    let crashed = tokio::time::timeout(Duration::from_millis(500), deposit.sweep()).await;
+    assert!(crashed.is_err(), "dropped mid-submission: {crashed:?}");
+    hangs.store(false, Ordering::SeqCst);
+
+    let (replayed, ()) = tokio::join!(deposit.sweep(), deposit.land_after(Duration::from_secs(1)));
+    replayed?;
+    assert_eq!(deposit.sweep_attempts(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawal_is_not_resent_while_its_nullifiers_cannot_be_checked() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, Duration::from_secs(3)).await?;
+    deposit.fail_next_sweep(unknown_withdrawal_outcome());
+    assert!(deposit.sweep().await.is_err());
+
+    let index_goes_down = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        deposit.harness.index.fail_nullifiers.store(true, Ordering::SeqCst);
+    };
+    let (replayed, ()) = tokio::join!(deposit.sweep(), index_goes_down);
+
+    let error = replayed.expect_err("the grace ended without an answer").to_string();
+    assert!(error.contains("nullifier endpoint unavailable"), "{error}");
+    assert_eq!(deposit.sweep_attempts(), 1);
+    assert!(deposit.harness.pool.state().withdrawal_sent_at(&deposit.id)?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_startup_replay_drops_the_recovery_key_once_the_first_withdrawal_lands() -> anyhow::Result<()> {
+    let deposit = CommittedDeposit::new(CurvySubmission::Operator, Duration::from_secs(30)).await?;
+    let dir = tempfile::tempdir()?;
+    let store = PixRecoveryStore::open(dir.path().join("pix.redb"), TEST_PASSWORD)?;
+    store.insert(&deposit.id, &PixDepositSecret(deposit.owner.secret().clone()))?;
+    deposit.fail_next_sweep(unknown_withdrawal_outcome());
+    assert!(deposit.sweep().await.is_err());
+
+    let replay = replay_pending_recoveries(
+        &deposit.harness.pool,
+        store.clone(),
+        moka::sync::Cache::new(1),
+        Address::from(SAFE),
+    );
+    tokio::join!(replay, deposit.land_after(Duration::from_secs(1)));
+
+    assert_eq!(deposit.sweep_attempts(), 1);
+    assert!(!store.contains(&deposit.id)?);
     Ok(())
 }
 

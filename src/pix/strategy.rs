@@ -2733,7 +2733,7 @@ where
 /// stop the strategy consuming PIX events for as long as that takes. `in_flight_sweeps` is a
 /// [`Cache`], whose clones share state, so the guard still excludes a concurrent sweep of the
 /// same id from the event loop.
-async fn replay_pending_recoveries<D, K>(
+pub(super) async fn replay_pending_recoveries<D, K>(
     pool: D,
     store: PixRecoveryStore,
     in_flight_sweeps: Cache<PixAddressId, ()>,
