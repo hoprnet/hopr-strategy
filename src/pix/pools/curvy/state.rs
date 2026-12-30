@@ -73,6 +73,9 @@ pub(super) const LEGACY_SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::S
 const REPLAY_FLOOR_KEY_SIZE: usize = PixAddressId::SIZE + 1;
 const REPLAY_FLOORS_TABLE: TableDefinition<[u8; REPLAY_FLOOR_KEY_SIZE], Vec<u8>> =
     TableDefinition::new("curvy_pix_replay_floors");
+/// When an allocation's withdrawal was last sent from this node (Unix seconds), until its outcome is known.
+const SENT_WITHDRAWALS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], u64> =
+    TableDefinition::new("curvy_pix_sent_withdrawals");
 /// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
 /// floor sits this far before the pending cursor, and a cursor whose block was reorganised away is
 /// rescanned from this far before it, so that a reorganisation cannot place an event just before
@@ -491,6 +494,26 @@ pub trait CurvyDepositState: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Remembers that a withdrawal of `id` is about to be sent, `at` being Unix seconds. Must be
+    /// durable before the transaction can leave the node. A store that keeps the defaults of these
+    /// three methods may resend, on the next start, a withdrawal that is still landing.
+    fn record_withdrawal_sent(&self, id: &PixAddressId, at: u64) -> Result<(), CurvyStateError> {
+        let _ = (id, at);
+        Ok(())
+    }
+
+    /// When the withdrawal of `id` whose outcome is still unknown was sent, if there is one.
+    fn withdrawal_sent_at(&self, id: &PixAddressId) -> Result<Option<u64>, CurvyStateError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Forgets the withdrawal of `id` once its outcome is known.
+    fn clear_withdrawal_sent(&self, id: &PixAddressId) -> Result<(), CurvyStateError> {
+        let _ = id;
+        Ok(())
+    }
+
     /// Drops everything that describes a particular chain — cursors, notes and scan secrets — so
     /// the store can be reused against a chain that knows none of it. See
     /// [`CurvyDepositPool`](super::CurvyDepositPool) for when that is decided.
@@ -553,6 +576,7 @@ impl RedbCurvyDepositState {
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.open_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)?;
         Ok(Self {
             db: Arc::new(db),
@@ -893,6 +917,33 @@ impl CurvyDepositState for RedbCurvyDepositState {
             .transpose()
     }
 
+    fn record_withdrawal_sent(&self, id: &PixAddressId, at: u64) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let mut table = write.open_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
+            table.insert(id_bytes(id), at).map_err(state_db_error)?;
+        }
+        write.commit().map_err(state_db_error)
+    }
+
+    fn withdrawal_sent_at(&self, id: &PixAddressId) -> Result<Option<u64>, CurvyStateError> {
+        let read = self.db.begin_read().map_err(state_db_error)?;
+        let table = read.open_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
+        Ok(table
+            .get(id_bytes(id))
+            .map_err(state_db_error)?
+            .map(|value| value.value()))
+    }
+
+    fn clear_withdrawal_sent(&self, id: &PixAddressId) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let mut table = write.open_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
+            table.remove(id_bytes(id)).map_err(state_db_error)?;
+        }
+        write.commit().map_err(state_db_error)
+    }
+
     fn wipe_chain_state(&self) -> Result<(), CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
         write.delete_table(CURSOR_TABLE).map_err(state_db_error)?;
@@ -900,11 +951,13 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.delete_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.delete_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.delete_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.delete_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.open_table(SENT_WITHDRAWALS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)
     }
 }

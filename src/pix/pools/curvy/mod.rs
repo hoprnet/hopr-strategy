@@ -542,6 +542,9 @@ pub struct CurvyDepositPoolConfig {
     /// direct shield again while the mempool may still land the first copy, which pays `top_up`
     /// twice. Raise it to close that gap at the cost of a longer wait before a lost shield is
     /// replaced.
+    ///
+    /// Under `submission: operator` it also bounds how long the next sweep of an allocation waits for
+    /// an earlier withdrawal whose outcome is unknown, before it proves and sends that withdrawal again.
     #[default(default_direct_shield_settle_grace())]
     #[serde(with = "humantime_serde", default = "default_direct_shield_settle_grace")]
     #[validate(custom(function = "validate_min_1sec"))]
@@ -1742,6 +1745,44 @@ where
         Err(last_error.expect("at least one cleanup attempt was made").into())
     }
 
+    /// Waits for a withdrawal sent at `sent_at` to spend `notes`, until its grace ends, and returns
+    /// the notes still unspent then: those are safe to send again.
+    async fn await_sent_withdrawal(
+        &self,
+        id: &PixAddressId,
+        mut notes: Vec<CommittedCurvyNote>,
+        sent_at: u64,
+    ) -> Result<Vec<CommittedCurvyNote>, CurvyDepositPoolError> {
+        let grace = self.cfg.direct_shield_settle_grace;
+        let elapsed = Duration::from_secs(sdk::unix_now().map_or(0, |now| now.saturating_sub(sent_at)));
+        let deadline = tokio::time::Instant::now() + grace.saturating_sub(elapsed);
+        let poll = tree_lag_poll_interval(grace);
+        while !notes.is_empty() && tokio::time::Instant::now() < deadline {
+            tracing::debug!(allocation = ?id, "waiting for an earlier Curvy withdrawal to land");
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + poll)).await;
+            match self.reconcile_spent_notes(id, notes.clone()).await {
+                Ok(unspent) => notes = unspent,
+                Err(error) if tokio::time::Instant::now() < deadline => {
+                    tracing::debug!(allocation = ?id, %error, "could not check an earlier Curvy withdrawal yet");
+                }
+                // Never resend on an unanswered check.
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(notes)
+    }
+
+    /// Best effort: what is left of a swept allocation costs nothing but bytes.
+    fn forget_swept_allocation(&self, id: &PixAddressId) {
+        let state = &self.tracker.state;
+        if let Err(error) = state
+            .clear_withdrawal_sent(id)
+            .and_then(|()| state.remove_scan_secret(id))
+        {
+            tracing::debug!(allocation = ?id, %error, "could not remove the swept allocation's leftovers");
+        }
+    }
+
     /// Waits — up to [`CurvyDepositPoolConfig::max_deposit_tracking_time`] — for any committed
     /// note to appear for `id`, using the same discovery path as
     /// [`notify_deposit`](DepositPool::notify_deposit). Resolves at once if one is already there.
@@ -1909,6 +1950,14 @@ fn is_transient_chain_read(message: &str) -> bool {
 /// the chain read behind it failing transiently.
 fn is_retryable_lag(message: &str) -> bool {
     is_tree_lag(message) || is_transient_chain_read(message)
+}
+
+/// Whether a withdrawal failed without telling if its transaction landed.
+fn is_ambiguous_withdrawal(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<RsSdkCurvyAdapterError>(),
+        Some(RsSdkCurvyAdapterError::WithdrawalOutcomeUnknown(_))
+    )
 }
 
 /// Whether a funding error is a shield settling, or confirmed and not yet indexed: the chain or
@@ -2233,6 +2282,19 @@ where
             .committed_notes(id)
             .map_err(CurvyDepositPoolError::from)?;
         let mut notes = self.reconcile_spent_notes(id, committed).await?;
+        let sent_at = self
+            .tracker
+            .state
+            .withdrawal_sent_at(id)
+            .map_err(CurvyDepositPoolError::from)?;
+        if let Some(sent_at) = sent_at {
+            notes = self.await_sent_withdrawal(id, notes, sent_at).await?;
+            if notes.is_empty() {
+                self.forget_swept_allocation(id);
+                tracing::info!(allocation = ?id, %dst, "an earlier Curvy withdrawal landed; nothing left to sweep");
+                return Ok(());
+            }
+        }
         if notes.is_empty() {
             // The key is routinely recovered before the allocation is committed: the Exit
             // collects shares while the Entry is still proving and the operator still committing.
@@ -2260,7 +2322,14 @@ where
         let deadline = tokio::time::Instant::now() + self.cfg.max_deposit_tracking_time;
         let poll = tree_lag_poll_interval(self.cfg.max_deposit_tracking_time);
         let mut waited = 0u32;
+        let self_submitted = self.cfg.submission == CurvySubmission::Operator;
         let outcome = loop {
+            if self_submitted {
+                self.tracker
+                    .state
+                    .record_withdrawal_sent(id, sdk::unix_now().unwrap_or_default())
+                    .map_err(CurvyDepositPoolError::from)?;
+            }
             match self.adapter.withdraw(&secret, notes.clone(), dst, amount).await {
                 Ok(outcome) => {
                     if waited > 0 {
@@ -2271,6 +2340,11 @@ where
                         );
                     }
                     break outcome;
+                }
+                // Ahead of the lag retry: its text can read as transient, and a retry would send again.
+                Err(error) if is_ambiguous_withdrawal(&error) => {
+                    tracing::warn!(allocation = ?id, %error, "not retrying a Curvy withdrawal that may still land");
+                    return Err(CurvyDepositPoolError::Adapter(error.into()).into());
                 }
                 Err(error) if is_retryable_lag(&error.to_string()) && tokio::time::Instant::now() + poll < deadline => {
                     waited += 1;
@@ -2283,7 +2357,16 @@ where
                     );
                     tokio::time::sleep(poll).await;
                 }
-                Err(error) => return Err(CurvyDepositPoolError::Adapter(error.into()).into()),
+                Err(error) => {
+                    // An earlier withdrawal may still have landed, so only this call's own record is dropped.
+                    if self_submitted
+                        && sent_at.is_none()
+                        && let Err(error) = self.tracker.state.clear_withdrawal_sent(id)
+                    {
+                        tracing::warn!(allocation = ?id, %error, "could not clear a failed withdrawal's record");
+                    }
+                    return Err(CurvyDepositPoolError::Adapter(error.into()).into());
+                }
             }
         };
         // A zero-amount note is never withdrawn, so it leaves the store with the sweep.
@@ -2295,11 +2378,7 @@ where
                 .map(|note| format!("{:#066x}", U256::from_be_bytes(fr_to_be_32(&note.note.id())))),
         );
         self.remove_spent_notes_retry(id, &removed)?;
-        // Best effort: the secret is useless once the allocation is swept, but a leftover one
-        // costs nothing but bytes.
-        if let Err(error) = self.tracker.state.remove_scan_secret(id) {
-            tracing::debug!(allocation = ?id, %error, "could not remove the swept allocation's scan secret");
-        }
+        self.forget_swept_allocation(id);
         #[cfg(all(feature = "telemetry", not(test)))]
         crate::pix::strategy::METRIC_PIX_LAST_SWEEP.set(
             &[&crate::pix::strategy::pool_label(self.cfg.pool_id)],
