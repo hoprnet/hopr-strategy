@@ -72,8 +72,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CommittedCurvyNote, CurvyNoteSource, CurvyShielding, CurvySubmission, CurvyWithdrawalOutcome,
-    NOTE_CHECK_CONCURRENCY, Url,
+    CommittedCurvyNote, CurvyNoteSource, CurvyOwnersWithdrawalOutcome, CurvyShielding, CurvySubmission,
+    CurvyWithdrawalOutcome, NOTE_CHECK_CONCURRENCY, Url,
     detect::{bjj_point, scan_public_key_dec},
     indexer, notes_cache,
     relayer::{self, RelayClient},
@@ -91,7 +91,7 @@ const MAX_ALLOCATIONS_PER_PROOF: usize = 7;
 /// The pending-commitment circuit's batch: the most note ids one commit proof takes.
 const MAX_COMMITMENTS_PER_PROOF: usize = curvy_sdk::MAX_COMMIT_NOTES;
 /// The PIX withdrawal profile takes at most ten notes.
-const MAX_WITHDRAWAL_INPUTS: usize = 10;
+pub(super) const MAX_WITHDRAWAL_INPUTS: usize = 10;
 /// An aggregation spends one or two committed input notes.
 const MAX_ALLOCATION_INPUTS: usize = 2;
 /// How many times, and how far apart, to look for a confirmed shield's note.
@@ -505,6 +505,18 @@ pub trait CurvySdkAdapter: Send + Sync + 'static {
         amount: Option<HoprBalance>,
     ) -> Result<CurvyWithdrawalOutcome, Self::Error>;
 
+    /// Withdraws every committed note of several owners to `dst` in one proof, each note signed
+    /// by its own owner's secret.
+    ///
+    /// Zero-amount notes are left out; every owner must keep at least one note, and the rest,
+    /// across all owners, must fit one proof's ten input slots. The owners succeed or fail
+    /// together.
+    async fn withdraw_owners(
+        &self,
+        owners: Vec<(PixAddressId, &ScalarSigningKey, Vec<CommittedCurvyNote>)>,
+        dst: Address,
+    ) -> Result<CurvyOwnersWithdrawalOutcome, Self::Error>;
+
     /// Whether the chain still knows the notes this adapter believes it owns.
     ///
     /// `false` can mean the endpoint is behind. It never authorizes discarding recovery state.
@@ -705,7 +717,7 @@ pub enum RsSdkCurvyAdapterError {
     },
     /// A failure raised before this call submitted anything, such as a fee lookup the relayer
     /// could not answer, so it proves the call moved no funds.
-    #[error("Curvy allocation failed before anything was submitted: {source}")]
+    #[error("Curvy operation failed before anything was submitted: {source}")]
     BeforeSubmission {
         source: anyhow::Error,
         out_of_funding: bool,
@@ -3973,19 +3985,31 @@ where
         })
     }
 
+    /// Withdraws `spends` to `destination`, ten notes per proof, each note signed by the secret
+    /// paired with it.
     async fn withdraw_notes(
         &self,
-        secret: &ScalarSigningKey,
-        notes: Vec<OwnedNote>,
+        spends: Vec<(&ScalarSigningKey, OwnedNote)>,
         destination: Address,
     ) -> Result<CurvyWithdrawalOutcome, RsSdkCurvyAdapterError> {
         let _chain = self.chain.lock().await;
         let (client, endpoints) = self.client().await?;
         let mut spent_note_ids = Vec::new();
         let mut withdrawn = 0_u128;
-        for chunk in notes.chunks(MAX_WITHDRAWAL_INPUTS) {
-            let spends = chunk.iter().map(|note| (secret, note)).collect::<Vec<_>>();
-            let request = off_runtime_workers(client.build_pix_withdrawal(&spends, &destination.to_string())).await?;
+        for chunk in spends.chunks(MAX_WITHDRAWAL_INPUTS) {
+            let spends = chunk.iter().map(|(secret, note)| (*secret, note)).collect::<Vec<_>>();
+            let request =
+                match off_runtime_workers(client.build_pix_withdrawal(&spends, &destination.to_string())).await {
+                    Ok(request) => request,
+                    // No proof of this call was handed to the relayer or the chain yet.
+                    Err(source) if spent_note_ids.is_empty() => {
+                        return Err(RsSdkCurvyAdapterError::BeforeSubmission {
+                            source,
+                            out_of_funding: false,
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
+                };
             // No fee note here, unlike an aggregation: the vault reimburses the submitter's gas
             // on chain, which is why the relayer does not price withdrawals at all.
             let amount = match (self.config.submission, self.relay.as_ref()) {
@@ -4025,7 +4049,7 @@ where
                 }
             };
             withdrawn = withdrawn.saturating_add(amount);
-            spent_note_ids.extend(chunk.iter().map(note_id));
+            spent_note_ids.extend(chunk.iter().map(|(_, note)| note_id(note)));
         }
         Ok(CurvyWithdrawalOutcome {
             spent_note_ids,
@@ -4119,8 +4143,41 @@ where
         dst: Address,
         amount: Option<HoprBalance>,
     ) -> Result<CurvyWithdrawalOutcome, Self::Error> {
-        self.withdraw_notes(secret, Self::select_notes(notes, amount)?, dst)
-            .await
+        let spends = Self::select_notes(notes, amount)?
+            .into_iter()
+            .map(|note| (secret, note))
+            .collect();
+        self.withdraw_notes(spends, dst).await
+    }
+
+    async fn withdraw_owners(
+        &self,
+        owners: Vec<(PixAddressId, &ScalarSigningKey, Vec<CommittedCurvyNote>)>,
+        dst: Address,
+    ) -> Result<CurvyOwnersWithdrawalOutcome, Self::Error> {
+        let mut spends = Vec::new();
+        let mut spent_note_ids = Vec::with_capacity(owners.len());
+        for (id, secret, notes) in owners {
+            let selected = Self::select_notes(notes, None)?;
+            if selected.is_empty() {
+                return Err(RsSdkCurvyAdapterError::InvalidValue(format!(
+                    "allocation {id:?} has no note with value to withdraw"
+                )));
+            }
+            spent_note_ids.push((id, selected.iter().map(note_id).collect()));
+            spends.extend(selected.into_iter().map(|note| (secret, note)));
+        }
+        if spends.is_empty() || spends.len() > MAX_WITHDRAWAL_INPUTS {
+            return Err(RsSdkCurvyAdapterError::InvalidValue(format!(
+                "a multi-owner withdrawal takes between one and {MAX_WITHDRAWAL_INPUTS} notes, got {}",
+                spends.len()
+            )));
+        }
+        let outcome = self.withdraw_notes(spends, dst).await?;
+        Ok(CurvyOwnersWithdrawalOutcome {
+            spent_note_ids,
+            withdrawn: outcome.withdrawn,
+        })
     }
 
     async fn chain_state_is_consistent(&self) -> Result<bool, Self::Error> {
@@ -9686,6 +9743,50 @@ mod tests {
             adapter.store.allocation(&record.id)?.unwrap().stage,
             StoredAllocationStage::Completed
         );
+        Ok(())
+    }
+
+    /// A multi-owner withdrawal past one proof's slots is refused before anything reaches the
+    /// chain: the endpoint here answers nothing.
+    #[tokio::test]
+    async fn a_multi_owner_withdrawal_takes_at_most_ten_notes() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, "http://127.0.0.1:1".parse()?)?;
+        let secret = ScalarSigningKey::from_decimal("7")?;
+        let owners = (1..=11_u64)
+            .map(|amount| {
+                let note = fixture(amount);
+                (note.deposit.id, &secret, vec![note])
+            })
+            .collect::<Vec<_>>();
+        let error = adapter
+            .withdraw_owners(owners, Address::default())
+            .await
+            .err()
+            .expect("eleven notes do not fit one proof");
+        assert!(error.to_string().contains("between one and 10 notes"), "{error}");
+        Ok(())
+    }
+
+    /// An owner whose notes all carry no value is refused before anything reaches the chain: the
+    /// endpoint here answers nothing.
+    #[tokio::test]
+    async fn a_multi_owner_withdrawal_refuses_an_owner_with_nothing_to_withdraw() -> anyhow::Result<()> {
+        let state = RedbCurvyDepositState::in_memory()?;
+        let adapter = test_adapter(&state, "http://127.0.0.1:1".parse()?)?;
+        let secret = ScalarSigningKey::from_decimal("7")?;
+        let empty = fixture(0);
+        let funded = fixture(5);
+        let owners = vec![
+            (empty.deposit.id, &secret, vec![empty]),
+            (funded.deposit.id, &secret, vec![funded]),
+        ];
+        let error = adapter
+            .withdraw_owners(owners, Address::default())
+            .await
+            .err()
+            .expect("an owner with nothing to withdraw is refused");
+        assert!(error.to_string().contains("no note with value to withdraw"), "{error}");
         Ok(())
     }
 
