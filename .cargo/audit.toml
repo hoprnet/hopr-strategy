@@ -8,14 +8,13 @@
 # nothing else does. Each comment records the path that keeps the ignore alive plus what unblocks
 # removing it; a path that no longer resolves means the entry goes.
 ignore = [
-  "RUSTSEC-2024-0388", # `derivative` unmaintained; ark-ff 0.4.2 -> ruint -> alloy-primitives/alloy-trie -> alloy. Blocked on an alloy bump.
-  "RUSTSEC-2024-0436", # `paste` unmaintained; syn-solidity -> alloy-sol-macro-input -> alloy. Blocked on an alloy bump.
-  "RUSTSEC-2026-0173", # `proc-macro-error2` unmaintained; two paths: aquamarine -> hopr-types, and alloy-sol-macro-expander -> alloy-sol-types. Needs both upstreams to move.
-  "RUSTSEC-2026-0253", # `lru` <0.18.2 use-after-free if a key's `Drop` panics in `pop()`; pinned at 0.16.4 by alloy-provider 2.1.1. 0.18.2 is semver-incompatible, so this needs an alloy bump.
-  "RUSTSEC-2026-0387", # `crypto-bigint` 0.5.5 timing variability; elliptic-curve 0.13.8/ecdsa 0.16.9 -> k256 0.13.4 -> alloy-signer-local/alloy-signer -> alloy, which pins this older k256. The same advisory's other instance (crypto-bigint 0.7.5, via hopr-types' own k256 0.14.0) is fixed directly in this change by bumping crypto-bigint to 0.7.10. Needs an alloy bump for this one.
-  "RUSTSEC-2026-0542", # `humantime` unmaintained; humantime-serde 1.1.1 (its latest release) -> hopr-strategy, for the config durations. Needs a different duration (de)serializer.
-  "RUSTSEC-2026-0543", # `chrono` unmaintained; used directly by blokli-client, hopr-api, hopr-types and serde_with. Needs those upstreams to move off it.
-  "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3: blocked by blokli-client 0.38.2 -> hopr-types 5.0.0 -> multiaddr 0.18.2 -> libp2p-identity 0.2.14 -> ed25519-dalek 2.2.0; 5.1.0 is also present. Remove when hopr-types 5.0.0 leaves the lock.
+  "RUSTSEC-2024-0388", # `derivative` 2.2.0 unmaintained; pulled by ark-ff 0.3.0/0.4.2 (via ruint 1.21.1 <- alloy-primitives 1.7.3) and ark-crypto-primitives 0.6.1 (via curvy-prover 0.1.5 -> ark-groth16 0.6.0). Remove when alloy/ruint and the curvy ark stack drop it.
+  "RUSTSEC-2024-0436", # `paste` 1.0.15 unmaintained; pulled by alloy-primitives 1.7.3/syn-solidity 1.7.3 and ark-ff 0.3.0/0.4.2/0.5.0 (via ruint 1.21.1 and the curvy ark stack). Remove when both upstreams drop it.
+  "RUSTSEC-2026-0173", # `proc-macro-error2` 2.0.1 unmaintained; pulled by alloy-sol-macro 1.6.0/alloy-sol-macro-expander 1.6.0 (alloy-sol-types) and aquamarine 0.6.0 (hopr-types). Remove when both upstreams drop it.
+  "RUSTSEC-2026-0253", # `lru` <0.18.2 use-after-free if a key's `Drop` panics in `pop()`; 0.16.4 is pinned by alloy-provider 1.8.3 <- alloy 1.8.3 <- curvy-abi 0.2.4, while alloy-provider 2.8.0 uses lru 0.18.5. Remove when curvy-abi moves to alloy 2.x.
+  "RUSTSEC-2026-0387", # `crypto-bigint` 0.5.5 timing variability; pulled by elliptic-curve 0.13.8 <- k256 0.13.4 <- alloy-signer/alloy-signer-local 1.8.3 and 2.8.0. The 0.7.12 instance (via hopr-types' k256 0.14.0) is patched. Remove when alloy moves to k256 0.14/elliptic-curve 0.14.
+  "RUSTSEC-2026-0542", # `humantime` 2.4.0 unmaintained; pulled by humantime-serde 1.1.1 (its latest release) for the config durations. Needs a different duration (de)serializer.
+  "RUSTSEC-2026-0543", # `chrono` 0.4.46 unmaintained; used directly by hopr-strategy, blokli-client, hopr-api, hopr-types 5.0.0/7.1.0 and serde_with 3.25.0. Remove when those upstreams move off it.
 ]
 informational_warnings = ["unmaintained"]
 severity_threshold = "low"
